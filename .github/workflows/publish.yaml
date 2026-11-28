@@ -84,7 +84,7 @@ jobs:
           cargo build --release --features "mysql"
       # Uses the `docker/login-action` action to log in to the Container registry registry using the account and password that will publish the packages. Once published, the packages are scoped to the account defined here.
       - name: Install cargo-about
-        uses: sutr-app/portable-binary-release/install-cargo-about@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
+        uses: sutr-app/portable-binary-release/install-cargo-about@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
       # Shipped in the image under /usr/share/doc/jobworkerp-rs/.
       - name: Generate license listing
         run: bash scripts/generate-third-party-licenses.sh THIRD-PARTY-LICENSES.txt
@@ -199,7 +199,7 @@ jobs:
       #          args: --release
       # Uses the `docker/login-action` action to log in to the Container registry registry using the account and password that will publish the packages. Once published, the packages are scoped to the account defined here.
       - name: Install cargo-about
-        uses: sutr-app/portable-binary-release/install-cargo-about@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
+        uses: sutr-app/portable-binary-release/install-cargo-about@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
       # Shipped in the image under /usr/share/doc/jobworkerp-rs/.
       - name: Generate license listing
         run: bash scripts/generate-third-party-licenses.sh THIRD-PARTY-LICENSES.txt

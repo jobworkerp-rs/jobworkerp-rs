@@ -62,7 +62,7 @@ jobs:
           toolchain: stable
 
       - name: Install cargo-about
-        uses: sutr-app/portable-binary-release/install-cargo-about@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
+        uses: sutr-app/portable-binary-release/install-cargo-about@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
 
       - name: Generate license listing
         run: |
@@ -127,7 +127,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends mold
 
       - name: Install protoc
-        uses: sutr-app/portable-binary-release/install-protoc@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
+        uses: sutr-app/portable-binary-release/install-protoc@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -186,7 +186,7 @@ jobs:
       # documented floor; macOS binaries link only system libraries. Each
       # binary must report "<name> <release version>".
       - name: Verify binaries
-        uses: sutr-app/portable-binary-release/verify-binary@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
+        uses: sutr-app/portable-binary-release/verify-binary@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
         with:
           files: ${{ steps.built.outputs.files }}
           kind: executable
