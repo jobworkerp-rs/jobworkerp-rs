@@ -1,28 +1,43 @@
+mod exec_slot;
+mod execution;
+mod labels;
+mod method;
+mod result;
+#[cfg(test)]
+mod stream_tests;
+
 use super::cancellation_helper::{CancelMonitoringHelper, UseCancelMonitoringHelper};
-use super::{RunnerSpec, RunnerTrait};
-use crate::jobworkerp::runner::{DockerArgs, DockerResult, DockerRunnerSettings};
+use super::client_feed::open_client_feed;
+use super::terminal_session::{TerminalSize, stream_timeout};
+use super::{FeedData, RunnerSpec, RunnerTrait};
+use crate::jobworkerp::runner::{DockerArgs, DockerRunnerSettings};
 use crate::schema_to_json_string;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use bollard::container::{AttachContainerResults, LogOutput};
-use bollard::exec::{CreateExecOptions, StartExecResults};
+use bollard::container::AttachContainerResults;
+use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{
     AttachContainerOptions, CreateContainerOptions, CreateImageOptionsBuilder,
-    RemoveContainerOptions, StartContainerOptions, StopContainerOptions,
+    ResizeContainerTTYOptions, StartContainerOptions, StopContainerOptions,
 };
 use bollard::{API_DEFAULT_VERSION, Docker};
-use futures::TryStreamExt;
+use exec_slot::ExecSlot;
+use execution::{
+    ContainerGuard, ExecGuard, ExecutionClock, ExecutionTarget, StartedExecution, kill_container,
+    remove_container_forced, spawn_on_current_runtime,
+};
 use futures::stream::BoxStream;
+use futures::{TryFutureExt, TryStreamExt};
 use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};
 use jobworkerp_base::error::JobWorkerError;
-use proto::DEFAULT_METHOD_NAME;
-use proto::jobworkerp::data::{
-    JobData, JobId, JobResult, ResultOutputItem, RunnerType, StreamingOutputType,
-};
+use labels::{JobContext, container_labels};
+use method::Method;
+use proto::jobworkerp::data::{JobData, JobId, JobResult, ResultOutputItem};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tokio_stream::StreamExt;
+use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 // Default timeout: 1 hour (in seconds)
@@ -349,6 +364,84 @@ where
     }
 }
 
+/// Runner name, as `RunnerType::Docker`; also the origin of stream errors and a container label.
+const RUNNER_NAME: &str = "DOCKER";
+/// Method that streams the output; `run` (the default method) returns it at once.
+pub const METHOD_RUN_STREAM: &str = "run_stream";
+/// Method that runs the command on a terminal, writing client stream input to its stdin.
+pub use super::terminal_session::METHOD_RUN_WITH_CLIENT;
+const EXEC_MODE: &str = "exec";
+const RUN_MODE: &str = "run";
+
+fn cancelled(message: &str) -> anyhow::Error {
+    tracing::info!("{}", message);
+    JobWorkerError::CancelledError(message.to_string()).into()
+}
+
+/// Awaits a Docker call unless the job is cancelled first.
+async fn or_cancel<T, E>(
+    cancel: &CancellationToken,
+    call: impl std::future::Future<Output = std::result::Result<T, E>>,
+    cancelled_message: &str,
+) -> Result<T>
+where
+    E: Into<anyhow::Error>,
+{
+    tokio::select! {
+        result = call => result.map_err(Into::into),
+        _ = cancel.cancelled() => Err(cancelled(cancelled_message)),
+    }
+}
+
+fn loaded_docker(docker: &Option<Docker>) -> Result<Docker> {
+    docker
+        .clone()
+        .ok_or_else(|| anyhow!("docker instance is not found"))
+}
+
+/// Client input of a `run_with_client` execution, which runs on a terminal.
+struct ClientSession {
+    feed: mpsc::Receiver<FeedData>,
+    size: Option<TerminalSize>,
+}
+
+/// Decodes and validates the arguments of a `run` call.
+fn prepare_run(arg: &[u8], using: Option<&str>) -> Result<DockerArgs> {
+    method::ensure_run_method(using)?;
+    let args = ProstMessageCodec::deserialize_message::<DockerArgs>(arg)?;
+    method::validate_args(&args, Method::Run)?;
+    Ok(args)
+}
+
+/// Decodes and validates the arguments of a streaming call, with its overall
+/// time limit and, for `run_with_client`, the client input registered before.
+fn prepare_stream(
+    arg: &[u8],
+    using: Option<&str>,
+    default_stream_timeout_ms: Option<u64>,
+    feed: &mut Option<mpsc::Receiver<FeedData>>,
+) -> Result<(
+    DockerArgs,
+    Option<std::time::Duration>,
+    Option<ClientSession>,
+)> {
+    let method = method::streaming_method(using)?;
+    let args = ProstMessageCodec::deserialize_message::<DockerArgs>(arg)?;
+    let size = method::validate_args(&args, method)?;
+    let timeout = stream_timeout(args.stream_timeout_ms, default_stream_timeout_ms)?;
+    let session = if method == Method::RunWithClient {
+        let feed = feed.take().ok_or_else(|| {
+            super::invalid(
+                "the DOCKER run_with_client method requires client input; request it with EnqueueWithClientStream",
+            )
+        })?;
+        Some(ClientSession { feed, size })
+    } else {
+        None
+    };
+    Ok((args, timeout, session))
+}
+
 //
 // run with docker tty and exec with shell
 //
@@ -360,6 +453,13 @@ pub struct DockerExecRunner {
     cancel_helper: Option<CancelMonitoringHelper>,
     // Current Docker API timeout in seconds
     current_timeout_sec: u64,
+    // Settings of the resident container, kept to recreate it when it cannot be restarted
+    create_options: Option<CreateRunnerOptions<String>>,
+    default_stream_timeout_ms: Option<u64>,
+    // Shared with the output streams so that unfinished execs are stopped
+    exec_slot: Arc<ExecSlot>,
+    // Client input registered for the next run_with_client execution
+    feed_receiver: Option<mpsc::Receiver<FeedData>>,
 }
 
 impl DockerExecRunner {
@@ -370,17 +470,18 @@ impl DockerExecRunner {
             instant_id: "".to_string(),
             cancel_helper: None,
             current_timeout_sec: DEFAULT_DOCKER_TIMEOUT_SEC,
+            create_options: None,
+            default_stream_timeout_ms: None,
+            exec_slot: Arc::default(),
+            feed_receiver: None,
         }
     }
 
     /// Constructor with cancellation monitoring (DI integration version)
     pub fn new_with_cancel_monitoring(cancel_helper: CancelMonitoringHelper) -> Self {
-        DockerExecRunner {
-            docker: None,
-            instant_id: "".to_string(),
-            cancel_helper: Some(cancel_helper),
-            current_timeout_sec: DEFAULT_DOCKER_TIMEOUT_SEC,
-        }
+        let mut runner = Self::new();
+        runner.cancel_helper = Some(cancel_helper);
+        runner
     }
 
     /// Unified cancellation token retrieval
@@ -407,6 +508,7 @@ impl DockerExecRunner {
             Ok(_d) => {
                 let mut config = image_options.to_docker_exec_config();
                 config.tty = Some(true);
+                config.labels = Some(container_labels(EXEC_MODE, None));
 
                 let id = docker
                     .create_container(None::<CreateContainerOptions>, config)
@@ -421,30 +523,134 @@ impl DockerExecRunner {
 
                 self.docker = Some(docker);
                 self.instant_id = id;
+                self.create_options = Some(image_options.clone());
                 Ok(())
             }
             Err(e) => Err(JobWorkerError::DockerError(e).into()),
         }
     }
 
-    fn trans_exec_arg(&self, arg: DockerArgs) -> CreateExecOptions<String> {
-        let c: CreateExecOptions<String> = CreateExecOptions {
-            cmd: if arg.cmd.is_empty() {
-                None
-            } else {
-                Some(arg.cmd)
-            },
-            user: arg.user,
+    fn trans_exec_arg(&self, arg: &DockerArgs) -> CreateExecOptions<String> {
+        CreateExecOptions {
+            cmd: (!arg.cmd.is_empty()).then(|| arg.cmd.clone()),
+            user: arg.user.clone(),
             privileged: None,
-            env: if arg.env.is_empty() {
-                None
-            } else {
-                Some(arg.env)
-            },
-            working_dir: arg.working_dir,
+            env: (!arg.env.is_empty()).then(|| arg.env.clone()),
+            working_dir: arg.working_dir.clone(),
             ..Default::default()
+        }
+    }
+
+    /// Restarts the resident container after its process was killed (the
+    /// container ID and file system are kept), recreating it only when it
+    /// cannot be started.
+    async fn restart_container(&mut self) -> Result<()> {
+        let docker = loaded_docker(&self.docker)?;
+        let Err(e) = docker
+            .start_container(&self.instant_id, None::<StartContainerOptions>)
+            .await
+        else {
+            return Ok(());
         };
-        c
+        tracing::warn!(
+            "failed to restart Docker exec container {}: {}; recreating it",
+            self.instant_id,
+            e
+        );
+        if let Err(e) = remove_container_forced(&docker, &self.instant_id).await {
+            tracing::debug!(
+                "failed to remove Docker exec container {}: {}",
+                self.instant_id,
+                e
+            );
+        }
+        let options = self
+            .create_options
+            .clone()
+            .ok_or_else(|| anyhow!("Docker exec container settings are not loaded"))?;
+        self.create(&options, self.current_timeout_sec).await
+    }
+
+    /// Makes the resident container ready for a new exec: an exec left running
+    /// by an earlier job is stopped and the container restarted.
+    async fn prepare_container(&mut self) -> Result<()> {
+        let Some(docker) = self.docker.clone() else {
+            return Ok(());
+        };
+        let slot = self.exec_slot.clone();
+        let kill = kill_container(docker, self.instant_id.clone());
+        slot.recover(kill, || self.restart_container()).await
+    }
+
+    /// Starts an exec in the resident container, after stopping and
+    /// restarting it if an earlier exec was left running.
+    async fn start(
+        &mut self,
+        args: &DockerArgs,
+        cancel: &CancellationToken,
+        session: Option<ClientSession>,
+    ) -> Result<StartedExecution> {
+        self.prepare_container().await?;
+        let clock = ExecutionClock::start();
+        let docker = loaded_docker(&self.docker)?;
+        let mut options = self.trans_exec_arg(args);
+        options.attach_stdout = Some(true);
+        options.attach_stderr = Some(true);
+        if session.is_some() {
+            options.attach_stdin = Some(true);
+            options.tty = Some(true);
+        }
+
+        if cancel.is_cancelled() {
+            return Err(cancelled(
+                "Docker exec execution was cancelled before create_exec",
+            ));
+        }
+        let exec_id = or_cancel(
+            cancel,
+            docker.create_exec(&self.instant_id, options),
+            "Docker exec creation was cancelled",
+        )
+        .await?
+        .id;
+        // Guarded before the start: once requested, the daemon may run the
+        // exec even if the call is then cancelled, dropped or fails.
+        let guard = ExecGuard::new(
+            self.exec_slot.clone(),
+            docker.clone(),
+            self.instant_id.clone(),
+            exec_id.clone(),
+        );
+        let start_options = session.is_some().then(|| StartExecOptions {
+            tty: true,
+            ..Default::default()
+        });
+        let started = or_cancel(
+            cancel,
+            docker.start_exec(&exec_id, start_options),
+            "Docker exec start was cancelled",
+        )
+        .await?;
+        let StartExecResults::Attached { output, input } = started else {
+            tracing::error!("unexpected error: cannot attach container (exec)");
+            return Err(anyhow!("unexpected error: cannot attach container (exec)"));
+        };
+        // The size is only an initial setting, and a command that already
+        // exited cannot be resized, so a failure does not fail the job.
+        if let Some(size) = session.as_ref().and_then(|session| session.size) {
+            let resize = ResizeExecOptions {
+                height: size.rows,
+                width: size.cols,
+            };
+            if let Err(e) = docker.resize_exec(&exec_id, resize).await {
+                tracing::warn!("failed to set the terminal size of Docker exec {exec_id}: {e}");
+            }
+        }
+        let started = StartedExecution::new(output, ExecutionTarget::Exec(guard), clock);
+        Ok(match session {
+            Some(session) => started.with_client_feed(session.feed, input, cancel),
+            None => started,
+        })
     }
 }
 
@@ -455,30 +661,25 @@ impl Default for DockerExecRunner {
 }
 impl RunnerSpec for DockerExecRunner {
     fn name(&self) -> String {
-        RunnerType::Docker.as_str_name().to_string()
+        RUNNER_NAME.to_string()
     }
     fn runner_settings_proto(&self) -> String {
         include_str!("../../protobuf/jobworkerp/runner/docker_runner.proto").to_string()
     }
     fn method_proto_map(&self) -> HashMap<String, proto::jobworkerp::data::MethodSchema> {
-        let mut schemas = HashMap::new();
-        schemas.insert(
-            DEFAULT_METHOD_NAME.to_string(),
-            proto::jobworkerp::data::MethodSchema {
-                args_proto: include_str!("../../protobuf/jobworkerp/runner/docker_args.proto")
-                    .to_string(),
-                result_proto: include_str!("../../protobuf/jobworkerp/runner/docker_result.proto")
-                    .to_string(),
-                description: Some("Execute command in Docker container (exec mode)".to_string()),
-                output_type: StreamingOutputType::NonStreaming as i32,
-                ..Default::default()
-            },
-        );
-        schemas
+        method::method_schemas(EXEC_MODE)
     }
 
     fn settings_schema(&self) -> String {
         schema_to_json_string!(DockerRunnerSettings, "settings_schema")
+    }
+
+    fn collect_stream(
+        &self,
+        stream: BoxStream<'static, ResultOutputItem>,
+        using: Option<&str>,
+    ) -> super::CollectStreamFuture {
+        method::collect_stream(stream, using)
     }
 }
 #[async_trait]
@@ -487,6 +688,7 @@ impl RunnerTrait for DockerExecRunner {
     async fn load(&mut self, settings: Vec<u8>) -> Result<()> {
         let op = ProstMessageCodec::deserialize_message::<DockerRunnerSettings>(&settings)?;
         let timeout_sec = op.timeout_sec.unwrap_or(DEFAULT_DOCKER_TIMEOUT_SEC);
+        self.default_stream_timeout_ms = op.default_stream_timeout_ms;
         self.create(&op.into(), timeout_sec).await
     }
 
@@ -494,146 +696,50 @@ impl RunnerTrait for DockerExecRunner {
         &mut self,
         arg: &[u8],
         metadata: HashMap<String, String>,
-        _using: Option<&str>,
+        using: Option<&str>,
     ) -> (Result<Vec<u8>>, HashMap<String, String>) {
-        // Set up cancellation token using helper
         let cancellation_token = self.get_cancellation_token().await;
-
         let result = async {
-            if let Some(docker) = self.docker.as_ref() {
-                let started_at = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let start_time = std::time::Instant::now();
-
-                let req = ProstMessageCodec::deserialize_message::<DockerArgs>(arg)?;
-                let mut c: CreateExecOptions<String> = self.trans_exec_arg(req.clone());
-                // for log
-                c.attach_stdout = Some(true);
-                c.attach_stderr = Some(true);
-
-                if cancellation_token.is_cancelled() {
-                    tracing::info!("Docker exec execution was cancelled before create_exec");
-                    return Err(JobWorkerError::CancelledError("Docker exec execution was cancelled before create_exec".to_string()).into());
-                }
-
-                // non interactive
-                let exec = tokio::select! {
-                    exec_result = docker.create_exec(&self.instant_id, c) => {
-                        exec_result?.id
-                    }
-                    _ = cancellation_token.cancelled() => {
-                        tracing::info!("Docker exec creation was cancelled");
-                        return Err(JobWorkerError::CancelledError("Docker exec creation was cancelled".to_string()).into());
-                    }
-                };
-
-                let mut stdout_buf = Vec::<u8>::new();
-                let mut stderr_buf = Vec::<u8>::new();
-                let start_result = tokio::select! {
-                    start_result = docker.start_exec(&exec, None) => start_result,
-                    _ = cancellation_token.cancelled() => {
-                        tracing::info!("Docker exec start was cancelled");
-                        return Err(JobWorkerError::CancelledError("Docker exec start was cancelled".to_string()).into());
-                    }
-                };
-
-                match start_result? { StartExecResults::Attached { mut output, .. } => {
-                    loop {
-                        tokio::select! {
-                            msg_result = output.next() => {
-                                match msg_result {
-                                    Some(Ok(log_output)) => {
-                                        match &log_output {
-                                            LogOutput::StdOut { message } => {
-                                                stdout_buf.extend_from_slice(message);
-                                            }
-                                            LogOutput::StdErr { message } => {
-                                                stderr_buf.extend_from_slice(message);
-                                            }
-                                            LogOutput::Console { message } => {
-                                                stdout_buf.extend_from_slice(message);
-                                            }
-                                            LogOutput::StdIn { .. } => {}
-                                        }
-                                    }
-                                    Some(Err(e)) => {
-                                        tracing::error!("Docker output stream error: {}", e);
-                                        break;
-                                    }
-                                    None => break, // Stream ended
-                                }
-                            }
-                            _ = cancellation_token.cancelled() => {
-                                tracing::info!("Docker exec output reading was cancelled");
-                                return Err(JobWorkerError::CancelledError("Docker exec output reading was cancelled".to_string()).into());
-                            }
-                        }
-                    }
-
-                    // Get exec exit code
-                    let exec_inspect = docker.inspect_exec(&exec).await.ok();
-                    let exit_code = exec_inspect.and_then(|i| i.exit_code.map(|c| c as i32));
-                    let execution_time_ms = start_time.elapsed().as_millis() as u64;
-
-                    // Check if non-zero exit code should be treated as error
-                    if req.treat_nonzero_as_error {
-                        let is_success = match exit_code {
-                            Some(code) => {
-                                if req.success_exit_codes.is_empty() {
-                                    code == 0
-                                } else {
-                                    req.success_exit_codes.contains(&code)
-                                }
-                            }
-                            None => false, // signal terminated = error
-                        };
-
-                        if !is_success {
-                            return Err(JobWorkerError::RuntimeError(format!(
-                                "Docker exec exited with code {:?}. stderr: {}",
-                                exit_code,
-                                String::from_utf8_lossy(&stderr_buf)
-                            )).into());
-                        }
-                    }
-
-                    let docker_result = DockerResult {
-                        exit_code,
-                        stdout: Some(String::from_utf8_lossy(&stdout_buf).to_string()),
-                        stderr: Some(String::from_utf8_lossy(&stderr_buf).to_string()),
-                        container_id: Some(self.instant_id.clone()),
-                        execution_time_ms: Some(execution_time_ms),
-                        started_at: Some(started_at),
-                    };
-
-                    ProstMessageCodec::serialize_message(&docker_result)
-                } _ => {
-                    tracing::error!("unexpected error: cannot attach container (exec)");
-                    Err(anyhow!("unexpected error: cannot attach container (exec)"))
-                }}
-            } else {
-                Err(anyhow!("docker instance is not found"))
-            }
+            let req = prepare_run(arg, using)?;
+            let started = self.start(&req, &cancellation_token, None).await?;
+            let docker_result = started.collect_result(cancellation_token, &req).await?;
+            ProstMessageCodec::serialize_message(&docker_result)
         }
         .await;
-
         (result, metadata)
     }
+
     async fn run_stream(
         &mut self,
         arg: &[u8],
-        _metadata: HashMap<String, String>,
-        _using: Option<&str>,
+        metadata: HashMap<String, String>,
+        using: Option<&str>,
     ) -> Result<BoxStream<'static, ResultOutputItem>> {
-        // Set up cancellation token for pre-execution cancellation check
-        let _cancellation_token = self.get_cancellation_token().await;
+        let cancellation_token = self.get_cancellation_token().await;
+        let (req, timeout, session) = prepare_stream(
+            arg,
+            using,
+            self.default_stream_timeout_ms,
+            &mut self.feed_receiver,
+        )?;
+        let started = self.start(&req, &cancellation_token, session).await?;
+        Ok(started.into_result_stream(cancellation_token, timeout, req, metadata))
+    }
 
-        // default implementation (return empty)
-        let _ = arg;
-        // Clear cancellation token even on error (no-op with new approach)
-        Err(anyhow::anyhow!("not implemented"))
+    fn supports_client_stream(&self, using: Option<&str>) -> bool {
+        Method::is_client_stream(using)
+    }
+
+    fn setup_client_stream_channel(
+        &mut self,
+        using: Option<&str>,
+    ) -> Option<mpsc::Sender<FeedData>> {
+        self.supports_client_stream(using)
+            .then(|| open_client_feed(&mut self.feed_receiver))
+    }
+
+    fn skip_stream_idle_timeout(&self, using: Option<&str>) -> bool {
+        self.supports_client_stream(using)
     }
 }
 
@@ -643,11 +749,15 @@ impl RunnerTrait for DockerExecRunner {
 #[derive(Debug)]
 pub struct DockerRunner {
     docker: Option<Docker>,
-    current_container_id: Option<String>,
     // Helper for dependency injection integration (optional for backward compatibility)
     cancel_helper: Option<CancelMonitoringHelper>,
     // Current Docker API timeout in seconds
     current_timeout_sec: u64,
+    default_stream_timeout_ms: Option<u64>,
+    // Job of the next container, used for its labels
+    job_context: Option<JobContext>,
+    // Client input registered for the next run_with_client execution
+    feed_receiver: Option<mpsc::Receiver<FeedData>>,
 }
 
 impl DockerRunner {
@@ -655,19 +765,19 @@ impl DockerRunner {
     pub fn new() -> Self {
         DockerRunner {
             docker: None,
-            current_container_id: None,
             cancel_helper: None,
             current_timeout_sec: DEFAULT_DOCKER_TIMEOUT_SEC,
+            default_stream_timeout_ms: None,
+            job_context: None,
+            feed_receiver: None,
         }
     }
 
     /// Constructor with cancellation monitoring (DI integration version)
     pub fn new_with_cancel_monitoring(cancel_helper: CancelMonitoringHelper) -> Self {
         DockerRunner {
-            docker: None,
-            current_container_id: None,
             cancel_helper: Some(cancel_helper),
-            current_timeout_sec: DEFAULT_DOCKER_TIMEOUT_SEC,
+            ..Self::new()
         }
     }
 
@@ -770,6 +880,113 @@ impl DockerRunner {
             ..Default::default()
         }
     }
+
+    /// Creates, attaches and starts a container for one execution. The
+    /// returned execution owns the container, so it is removed even when the
+    /// runner is dropped first (non-static runners are dropped right after
+    /// `run_stream` returns).
+    async fn start(
+        &mut self,
+        arg: &DockerArgs,
+        cancel: &CancellationToken,
+        session: Option<ClientSession>,
+    ) -> Result<StartedExecution> {
+        let clock = ExecutionClock::start();
+        let create_option = CreateRunnerOptions::new(arg.image.clone());
+        // Get timeout from DockerArgs, fallback to current settings timeout
+        let timeout_sec = arg.timeout_sec.unwrap_or(self.current_timeout_sec);
+        // Reconnect if timeout changed or docker not initialized
+        if self.docker.is_none() || timeout_sec != self.current_timeout_sec {
+            self.create(&create_option, timeout_sec).await?;
+        }
+        let docker = loaded_docker(&self.docker)?;
+        if cancel.is_cancelled() {
+            return Err(cancelled(
+                "Docker execution was cancelled before create_image",
+            ));
+        }
+
+        // Check if image exists locally, pull only if not present
+        let image_name = arg.image.clone().unwrap_or_default();
+        if image_name.is_empty() {
+            return Err(JobWorkerError::InvalidParameter(
+                "Docker image name is required but was not provided or is empty".to_string(),
+            )
+            .into());
+        }
+        if docker.inspect_image(&image_name).await.is_ok() {
+            tracing::info!("Image {} found locally, skipping pull", &image_name);
+        } else {
+            tracing::info!("Image {} not found locally, pulling...", &image_name);
+            or_cancel(
+                cancel,
+                docker
+                    .create_image(Some(create_option.to_docker()), None, None)
+                    .try_collect::<Vec<_>>()
+                    .map_err(JobWorkerError::DockerError),
+                "Docker image creation was cancelled",
+            )
+            .await?;
+        }
+
+        let mut config = self.trans_docker_arg_to_config(arg);
+        config.attach_stdout = Some(true);
+        config.attach_stderr = Some(true);
+        config.labels = Some(container_labels(RUN_MODE, self.job_context));
+        if session.is_some() {
+            config.open_stdin = Some(true);
+            config.stdin_once = Some(true);
+            config.tty = Some(true);
+            config.attach_stdin = Some(true);
+        }
+
+        let created = or_cancel(
+            cancel,
+            docker.create_container(None::<CreateContainerOptions>, config),
+            "Docker container creation was cancelled",
+        )
+        .await?;
+        tracing::info!("container id: {}", &created.id);
+        let guard = ContainerGuard::new(docker.clone(), created.id);
+
+        // Attach before start so that no output is missed.
+        let attach_options = AttachContainerOptions {
+            stdin: session.is_some(),
+            stdout: true,
+            stderr: true,
+            stream: true,
+            ..Default::default()
+        };
+        let AttachContainerResults { output, input } = or_cancel(
+            cancel,
+            docker.attach_container(guard.id(), Some(attach_options)),
+            "Docker container attach was cancelled",
+        )
+        .await?;
+        or_cancel(
+            cancel,
+            docker.start_container(guard.id(), None::<StartContainerOptions>),
+            "Docker container start was cancelled",
+        )
+        .await?;
+        // The size is only an initial setting, and a container that already
+        // exited cannot be resized, so a failure does not fail the job.
+        if let Some(size) = session.as_ref().and_then(|session| session.size) {
+            let resize = ResizeContainerTTYOptions {
+                h: size.rows.into(),
+                w: size.cols.into(),
+            };
+            let id = guard.id();
+            if let Err(e) = docker.resize_container_tty(id, resize).await {
+                tracing::warn!("failed to set the terminal size of Docker container {id}: {e}");
+            }
+        }
+        let started = StartedExecution::new(output, ExecutionTarget::Container(guard), clock);
+        Ok(match session {
+            Some(session) => started.with_client_feed(session.feed, input, cancel),
+            None => started,
+        })
+    }
 }
 
 impl Default for DockerRunner {
@@ -780,29 +997,24 @@ impl Default for DockerRunner {
 
 impl RunnerSpec for DockerRunner {
     fn name(&self) -> String {
-        RunnerType::Docker.as_str_name().to_string()
+        RUNNER_NAME.to_string()
     }
     fn runner_settings_proto(&self) -> String {
         include_str!("../../protobuf/jobworkerp/runner/docker_runner.proto").to_string()
     }
     fn method_proto_map(&self) -> HashMap<String, proto::jobworkerp::data::MethodSchema> {
-        let mut schemas = HashMap::new();
-        schemas.insert(
-            DEFAULT_METHOD_NAME.to_string(),
-            proto::jobworkerp::data::MethodSchema {
-                args_proto: include_str!("../../protobuf/jobworkerp/runner/docker_args.proto")
-                    .to_string(),
-                result_proto: include_str!("../../protobuf/jobworkerp/runner/docker_result.proto")
-                    .to_string(),
-                description: Some("Execute command in Docker container (run mode)".to_string()),
-                output_type: StreamingOutputType::NonStreaming as i32,
-                ..Default::default()
-            },
-        );
-        schemas
+        method::method_schemas(RUN_MODE)
     }
     fn settings_schema(&self) -> String {
         schema_to_json_string!(DockerRunnerSettings, "settings_schema")
+    }
+
+    fn collect_stream(
+        &self,
+        stream: BoxStream<'static, ResultOutputItem>,
+        using: Option<&str>,
+    ) -> super::CollectStreamFuture {
+        method::collect_stream(stream, using)
     }
 }
 
@@ -812,235 +1024,56 @@ impl RunnerTrait for DockerRunner {
     async fn load(&mut self, settings: Vec<u8>) -> Result<()> {
         let op = ProstMessageCodec::deserialize_message::<DockerRunnerSettings>(&settings)?;
         let timeout_sec = op.timeout_sec.unwrap_or(DEFAULT_DOCKER_TIMEOUT_SEC);
+        self.default_stream_timeout_ms = op.default_stream_timeout_ms;
         self.create(&op.into(), timeout_sec).await
     }
     async fn run(
         &mut self,
         args: &[u8],
         metadata: HashMap<String, String>,
-        _using: Option<&str>,
+        using: Option<&str>,
     ) -> (Result<Vec<u8>>, HashMap<String, String>) {
-        // Set up cancellation token using helper
         let cancellation_token = self.get_cancellation_token().await;
-
         let result = async {
-            let started_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let start_time = std::time::Instant::now();
-
-            let arg = ProstMessageCodec::deserialize_message::<DockerArgs>(args)?;
-            let create_option = CreateRunnerOptions::new(arg.image.clone());
-            // Get timeout from DockerArgs, fallback to current settings timeout
-            let timeout_sec = arg.timeout_sec.unwrap_or(self.current_timeout_sec);
-
-            // Reconnect if timeout changed or docker not initialized
-            if self.docker.is_none() || timeout_sec != self.current_timeout_sec {
-                self.create(&create_option, timeout_sec).await?;
-            }
-            if let Some(docker) = self.docker.as_ref() {
-                if cancellation_token.is_cancelled() {
-                    tracing::info!("Docker execution was cancelled before create_image");
-                    return Err(JobWorkerError::CancelledError("Docker execution was cancelled before create_image".to_string()).into());
-                }
-
-                // Check if image exists locally, pull only if not present
-                let image_name = arg.image.clone().unwrap_or_default();
-                if image_name.is_empty() {
-                    return Err(JobWorkerError::InvalidParameter(
-                        "Docker image name is required but was not provided or is empty".to_string(),
-                    )
-                    .into());
-                }
-                let image_exists = docker.inspect_image(&image_name).await.is_ok();
-
-                if !image_exists {
-                    tracing::info!("Image {} not found locally, pulling...", &image_name);
-                    tokio::select! {
-                        result = docker
-                            .create_image(Some(create_option.to_docker()), None, None)
-                            .try_collect::<Vec<_>>() => {
-                            result.map_err(JobWorkerError::DockerError)?;
-                        }
-                        _ = cancellation_token.cancelled() => {
-                            tracing::info!("Docker image creation was cancelled");
-                            return Err(JobWorkerError::CancelledError("Docker image creation was cancelled".to_string()).into());
-                        }
-                    }
-                } else {
-                    tracing::info!("Image {} found locally, skipping pull", &image_name);
-                }
-
-                let mut config = self.trans_docker_arg_to_config(&arg);
-                // to output log
-                config.attach_stdout = Some(true);
-                config.attach_stderr = Some(true);
-
-                let created = tokio::select! {
-                    result = docker.create_container(None::<CreateContainerOptions>, config) => result?,
-                    _ = cancellation_token.cancelled() => {
-                        tracing::info!("Docker container creation was cancelled");
-                        return Err(JobWorkerError::CancelledError("Docker container creation was cancelled".to_string()).into());
-                    }
-                };
-                let id = created.id;
-                tracing::info!("container id: {}", &id);
-
-                // Store container ID for potential cancellation
-                self.current_container_id = Some(id.clone());
-
-                let attach_result = tokio::select! {
-                    result = docker.attach_container(
-                        &id,
-                        Some(AttachContainerOptions {
-                            stdout: true,
-                            stderr: true,
-                            stream: true,
-                            ..Default::default()
-                        }),
-                    ) => result?,
-                    _ = cancellation_token.cancelled() => {
-                        tracing::info!("Docker container attach was cancelled");
-                        return Err(JobWorkerError::CancelledError("Docker container attach was cancelled".to_string()).into());
-                    }
-                };
-
-                let AttachContainerResults {
-                    mut output,
-                    input: _,
-                } = attach_result;
-
-                tokio::select! {
-                    result = docker.start_container(&id, None::<StartContainerOptions>) => result?,
-                    _ = cancellation_token.cancelled() => {
-                        tracing::info!("Docker container start was cancelled");
-                        return Err(JobWorkerError::CancelledError("Docker container start was cancelled".to_string()).into());
-                    }
-                }
-
-                let mut stdout_buf = Vec::<u8>::new();
-                let mut stderr_buf = Vec::<u8>::new();
-                // pipe docker attach output into stdout/stderr
-                loop {
-                    tokio::select! {
-                        output_result = output.next() => {
-                            match output_result {
-                                Some(Ok(log_output)) => {
-                                    match &log_output {
-                                        LogOutput::StdOut { message } => {
-                                            tracing::info!("{}", String::from_utf8_lossy(message));
-                                            stdout_buf.extend_from_slice(message);
-                                        }
-                                        LogOutput::StdErr { message } => {
-                                            tracing::info!("{}", String::from_utf8_lossy(message));
-                                            stderr_buf.extend_from_slice(message);
-                                        }
-                                        LogOutput::Console { message } => {
-                                            tracing::info!("{}", String::from_utf8_lossy(message));
-                                            stdout_buf.extend_from_slice(message);
-                                        }
-                                        LogOutput::StdIn { .. } => {}
-                                    }
-                                }
-                                Some(Err(e)) => {
-                                    tracing::error!("Docker output stream error: {}", e);
-                                    break;
-                                }
-                                None => break, // Stream ended
-                            }
-                        }
-                        _ = cancellation_token.cancelled() => {
-                            tracing::info!("Docker output reading was cancelled");
-                            return Err(JobWorkerError::CancelledError("Docker output reading was cancelled".to_string()).into());
-                        }
-                    }
-                }
-
-                // Get container exit code before removal
-                let container_inspect = docker.inspect_container(&id, None).await.ok();
-                let exit_code = container_inspect
-                    .and_then(|i| i.state)
-                    .and_then(|s| s.exit_code.map(|c| c as i32));
-                let execution_time_ms = start_time.elapsed().as_millis() as u64;
-
-                // Check if non-zero exit code should be treated as error
-                if arg.treat_nonzero_as_error {
-                    let is_success = match exit_code {
-                        Some(code) => {
-                            if arg.success_exit_codes.is_empty() {
-                                code == 0
-                            } else {
-                                arg.success_exit_codes.contains(&code)
-                            }
-                        }
-                        None => false, // signal terminated = error
-                    };
-
-                    if !is_success {
-                        // Container cleanup before returning error
-                        docker
-                            .remove_container(
-                                &id,
-                                Some(RemoveContainerOptions {
-                                    force: true,
-                                    ..Default::default()
-                                }),
-                            )
-                            .await?;
-
-                        return Err(JobWorkerError::RuntimeError(format!(
-                            "Docker container exited with code {:?}. stderr: {}",
-                            exit_code,
-                            String::from_utf8_lossy(&stderr_buf)
-                        )).into());
-                    }
-                }
-
-                // remove container if persist to running
-                docker
-                    .remove_container(
-                        &id,
-                        Some(RemoveContainerOptions {
-                            force: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await?;
-
-                let docker_result = DockerResult {
-                    exit_code,
-                    stdout: Some(String::from_utf8_lossy(&stdout_buf).to_string()),
-                    stderr: Some(String::from_utf8_lossy(&stderr_buf).to_string()),
-                    container_id: Some(id),
-                    execution_time_ms: Some(execution_time_ms),
-                    started_at: Some(started_at),
-                };
-
-                ProstMessageCodec::serialize_message(&docker_result)
-            } else {
-                Err(anyhow!("docker instance is not found"))
-            }
+            let arg = prepare_run(args, using)?;
+            let started = self.start(&arg, &cancellation_token, None).await?;
+            let docker_result = started.collect_result(cancellation_token, &arg).await?;
+            ProstMessageCodec::serialize_message(&docker_result)
         }
         .await;
-
-        // Clear container ID after execution completes
-        self.current_container_id = None;
         (result, metadata)
     }
     async fn run_stream(
         &mut self,
         arg: &[u8],
-        _metadata: HashMap<String, String>,
-        _using: Option<&str>,
+        metadata: HashMap<String, String>,
+        using: Option<&str>,
     ) -> Result<BoxStream<'static, ResultOutputItem>> {
-        // Set up cancellation token for pre-execution cancellation check
-        let _cancellation_token = self.get_cancellation_token().await;
+        let cancellation_token = self.get_cancellation_token().await;
+        let (arg, timeout, session) = prepare_stream(
+            arg,
+            using,
+            self.default_stream_timeout_ms,
+            &mut self.feed_receiver,
+        )?;
+        let started = self.start(&arg, &cancellation_token, session).await?;
+        Ok(started.into_result_stream(cancellation_token, timeout, arg, metadata))
+    }
 
-        // default implementation (return empty)
-        let _ = arg;
-        // Clear cancellation token even on error (no-op with new approach)
-        Err(anyhow::anyhow!("not implemented"))
+    fn supports_client_stream(&self, using: Option<&str>) -> bool {
+        Method::is_client_stream(using)
+    }
+
+    fn setup_client_stream_channel(
+        &mut self,
+        using: Option<&str>,
+    ) -> Option<mpsc::Sender<FeedData>> {
+        self.supports_client_stream(using)
+            .then(|| open_client_feed(&mut self.feed_receiver))
+    }
+
+    fn skip_stream_idle_timeout(&self, using: Option<&str>) -> bool {
+        self.supports_client_stream(using)
     }
 }
 
@@ -1051,7 +1084,7 @@ impl super::cancellation::CancelMonitoring for DockerExecRunner {
     async fn setup_cancellation_monitoring(
         &mut self,
         job_id: JobId,
-        _job_data: &JobData,
+        job_data: &JobData,
     ) -> Result<Option<JobResult>> {
         tracing::debug!(
             "Setting up cancellation monitoring for DockerExecRunner job {}",
@@ -1060,28 +1093,28 @@ impl super::cancellation::CancelMonitoring for DockerExecRunner {
 
         // Clear branching based on helper availability
         if let Some(helper) = &mut self.cancel_helper {
-            helper.setup_monitoring_impl(job_id, _job_data).await
+            helper.setup_monitoring_impl(job_id, job_data).await
         } else {
             tracing::trace!("No cancel helper available, continuing with normal execution");
             Ok(None) // Continue with normal execution
         }
     }
 
-    /// Cleanup cancellation monitoring
+    /// Cleanup cancellation monitoring. Also runs when a pooled runner is
+    /// reused, after the pool cancelled the previous job's token.
     async fn cleanup_cancellation_monitoring(&mut self) -> Result<()> {
         tracing::trace!("Cleaning up cancellation monitoring for DockerExecRunner");
-
-        // Clear the cancellation helper (no-op with new approach)
-
-        // Clear instant_id if needed (though it might be used for container identification)
-        // self.instant_id = String::new(); // Note: Keeping this as it might be needed for container lifecycle
-
+        self.feed_receiver = None;
+        if let Some(helper) = &mut self.cancel_helper {
+            helper.cleanup_monitoring_impl().await?;
+        }
         Ok(())
     }
 
-    /// Signals cancellation token for DockerExecRunner
+    /// Signals the cancellation token and stops a running exec. The pool calls
+    /// this whenever the runner is reused, so without a running exec it only
+    /// cancels the token; it never fails because the pool unwraps the result.
     async fn request_cancellation(&mut self) -> Result<()> {
-        // Signal cancellation token
         if let Some(helper) = &self.cancel_helper {
             let token = helper.get_cancellation_token().await;
             if !token.is_cancelled() {
@@ -1091,12 +1124,16 @@ impl super::cancellation::CancelMonitoring for DockerExecRunner {
         } else {
             tracing::warn!("DockerExecRunner: no cancellation helper available");
         }
-
-        // DockerExecRunner-specific command execution cleanup
-        // Commands running via docker exec are automatically stopped by cancellation token
-        // Additional cleanup is typically not needed
-        tracing::debug!("DockerExecRunner: exec command will be stopped via cancellation token");
-
+        if let Some(docker) = self.docker.clone()
+            && self
+                .exec_slot
+                .abort(None, kill_container(docker, self.instant_id.clone()))
+        {
+            tracing::info!(
+                "DockerExecRunner: stopping the running exec by killing container {}",
+                self.instant_id
+            );
+        }
         Ok(())
     }
 }
@@ -1109,66 +1146,43 @@ impl UseCancelMonitoringHelper for DockerExecRunner {
 
 impl Drop for DockerExecRunner {
     fn drop(&mut self) {
-        // Clean up Docker container when DockerExecRunner is dropped
-        if let Some(docker) = self.docker.take() {
-            let container_id = std::mem::take(&mut self.instant_id);
-            if !container_id.is_empty() {
-                // Check if Tokio runtime is available before spawning
-                match tokio::runtime::Handle::try_current() {
-                    Ok(handle) => {
-                        // Spawn a background task to stop and remove the container
-                        handle.spawn(async move {
-                            // Graceful stop (SIGTERM with 10 second timeout)
-                            if let Err(e) = docker
-                                .stop_container(
-                                    &container_id,
-                                    Some(StopContainerOptions {
-                                        t: Some(10),
-                                        ..Default::default()
-                                    }),
-                                )
-                                .await
-                            {
-                                tracing::warn!(
-                                    "DockerExecRunner Drop: failed to stop container {}: {}",
-                                    container_id,
-                                    e
-                                );
-                            }
-
-                            // Force remove
-                            if let Err(e) = docker
-                                .remove_container(
-                                    &container_id,
-                                    Some(RemoveContainerOptions {
-                                        force: true,
-                                        ..Default::default()
-                                    }),
-                                )
-                                .await
-                            {
-                                tracing::warn!(
-                                    "DockerExecRunner Drop: failed to remove container {}: {}",
-                                    container_id,
-                                    e
-                                );
-                            }
-
-                            tracing::info!(
-                                "DockerExecRunner Drop: container {} stopped and removed",
-                                container_id
-                            );
-                        });
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            "DockerExecRunner Drop: no Tokio runtime available, skipping cleanup for container {}",
-                            container_id
-                        );
-                    }
-                }
-            }
+        // Clean up the resident container when DockerExecRunner is dropped
+        let Some(docker) = self.docker.take() else {
+            return;
+        };
+        let container_id = std::mem::take(&mut self.instant_id);
+        if container_id.is_empty() {
+            return;
         }
+        let what = format!("clean up Docker exec container {container_id}");
+        spawn_on_current_runtime(
+            async move {
+                // Graceful stop (SIGTERM with 10 second timeout), then force remove
+                let stop = StopContainerOptions {
+                    t: Some(10),
+                    ..Default::default()
+                };
+                if let Err(e) = docker.stop_container(&container_id, Some(stop)).await {
+                    tracing::warn!(
+                        "DockerExecRunner Drop: failed to stop container {}: {}",
+                        container_id,
+                        e
+                    );
+                }
+                if let Err(e) = remove_container_forced(&docker, &container_id).await {
+                    tracing::warn!(
+                        "DockerExecRunner Drop: failed to remove container {}: {}",
+                        container_id,
+                        e
+                    );
+                }
+                tracing::info!(
+                    "DockerExecRunner Drop: container {} stopped and removed",
+                    container_id
+                );
+            },
+            &what,
+        );
     }
 }
 
@@ -1179,16 +1193,20 @@ impl super::cancellation::CancelMonitoring for DockerRunner {
     async fn setup_cancellation_monitoring(
         &mut self,
         job_id: JobId,
-        _job_data: &JobData,
+        job_data: &JobData,
     ) -> Result<Option<JobResult>> {
         tracing::debug!(
             "Setting up cancellation monitoring for DockerRunner job {}",
             job_id.value
         );
+        self.job_context = Some(JobContext {
+            job_id: job_id.value,
+            worker_id: job_data.worker_id.map(|id| id.value),
+        });
 
         // Clear branching based on helper availability
         if let Some(helper) = &mut self.cancel_helper {
-            helper.setup_monitoring_impl(job_id, _job_data).await
+            helper.setup_monitoring_impl(job_id, job_data).await
         } else {
             tracing::trace!("No cancel helper available, continuing with normal execution");
             Ok(None) // Continue with normal execution
@@ -1198,18 +1216,17 @@ impl super::cancellation::CancelMonitoring for DockerRunner {
     /// Cleanup cancellation monitoring
     async fn cleanup_cancellation_monitoring(&mut self) -> Result<()> {
         tracing::trace!("Cleaning up cancellation monitoring for DockerRunner");
-
-        // Clear the cancellation helper (no-op with new approach)
-
-        // Clear current container ID if needed
-        self.current_container_id = None;
-
+        self.job_context = None;
+        self.feed_receiver = None;
+        if let Some(helper) = &mut self.cancel_helper {
+            helper.cleanup_monitoring_impl().await?;
+        }
         Ok(())
     }
 
-    /// Cancels containers and cleans up resources for DockerRunner
+    /// Signals the cancellation token. The container of a running execution is
+    /// removed by the execution itself when it observes the cancellation or is dropped.
     async fn request_cancellation(&mut self) -> Result<()> {
-        // 1. Signal cancellation token
         if let Some(helper) = &self.cancel_helper {
             let token = helper.get_cancellation_token().await;
             if !token.is_cancelled() {
@@ -1217,50 +1234,6 @@ impl super::cancellation::CancelMonitoring for DockerRunner {
                 tracing::debug!("DockerRunner: cancellation token signaled");
             }
         }
-
-        // 2. DockerRunner-specific container stop and removal
-        if let Some(container_id) = self.current_container_id.clone() {
-            if let Some(docker) = self.docker.as_ref() {
-                // Graceful stop (SIGTERM)
-                if let Err(e) = docker
-                    .stop_container(
-                        &container_id,
-                        Some(StopContainerOptions {
-                            t: Some(10),
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                {
-                    tracing::warn!("Failed to stop container {}: {}", container_id, e);
-                }
-
-                // Force remove
-                if let Err(e) = docker
-                    .remove_container(
-                        &container_id,
-                        Some(RemoveContainerOptions {
-                            force: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                {
-                    tracing::warn!("Failed to remove container {}: {}", container_id, e);
-                }
-
-                tracing::info!(
-                    "DockerRunner: container {} stopped and removed",
-                    container_id
-                );
-            }
-
-            // Clear container ID
-            self.current_container_id = None;
-        } else {
-            tracing::warn!("DockerRunner: no container to stop");
-        }
-
         Ok(())
     }
 }
@@ -1271,77 +1244,16 @@ impl UseCancelMonitoringHelper for DockerRunner {
     }
 }
 
-impl Drop for DockerRunner {
-    fn drop(&mut self) {
-        // Clean up Docker container when DockerRunner is dropped
-        if let Some(docker) = self.docker.take()
-            && let Some(container_id) = self.current_container_id.take()
-        {
-            // Check if Tokio runtime is available before spawning
-            match tokio::runtime::Handle::try_current() {
-                Ok(handle) => {
-                    // Spawn a background task to stop and remove the container
-                    handle.spawn(async move {
-                        // Graceful stop (SIGTERM with 10 second timeout)
-                        if let Err(e) = docker
-                            .stop_container(
-                                &container_id,
-                                Some(StopContainerOptions {
-                                    t: Some(10),
-                                    ..Default::default()
-                                }),
-                            )
-                            .await
-                        {
-                            tracing::warn!(
-                                "DockerRunner Drop: failed to stop container {}: {}",
-                                container_id,
-                                e
-                            );
-                        }
-
-                        // Force remove
-                        if let Err(e) = docker
-                            .remove_container(
-                                &container_id,
-                                Some(RemoveContainerOptions {
-                                    force: true,
-                                    ..Default::default()
-                                }),
-                            )
-                            .await
-                        {
-                            tracing::warn!(
-                                "DockerRunner Drop: failed to remove container {}: {}",
-                                container_id,
-                                e
-                            );
-                        }
-
-                        tracing::info!(
-                            "DockerRunner Drop: container {} stopped and removed",
-                            container_id
-                        );
-                    });
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        "DockerRunner Drop: no Tokio runtime available, skipping cleanup for container {}",
-                        container_id
-                    );
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::jobworkerp::runner::DockerResult;
     use crate::runner::cancellation::{
         CancelMonitoring, CancellationSetupResult, RunnerCancellationManager,
     };
     use async_trait::async_trait;
+    use proto::DEFAULT_METHOD_NAME;
+    use proto::jobworkerp::data::RunnerType;
     use proto::jobworkerp::data::{JobData, JobId};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1926,75 +1838,264 @@ mod test {
         eprintln!("=== Docker Runner pre-execution cancellation test completed ===");
     }
 
-    /// Test that DockerExecRunner run_stream returns unimplemented error
-    #[tokio::test]
-    async fn test_docker_exec_stream_not_implemented() {
-        eprintln!("=== Testing Docker Exec Runner stream is not implemented ===");
-
-        let mut runner = DockerExecRunner::new();
-
-        use crate::jobworkerp::runner::DockerArgs;
-        let arg = DockerArgs {
-            cmd: vec!["echo".to_string(), "test".to_string()],
-            ..Default::default()
-        };
-        let serialized_args = ProstMessageCodec::serialize_message(&arg).unwrap();
-
-        let stream_result = runner
-            .run_stream(&serialized_args, HashMap::new(), None)
-            .await;
-
-        match stream_result {
-            Ok(_stream) => {
-                panic!("Docker exec stream should be unimplemented");
-            }
-            Err(e) => {
-                eprintln!("Docker exec stream returned error as expected: {e}");
-                let err_str = e.to_string().to_lowercase();
-                assert!(
-                    err_str.contains("not implemented") || err_str.contains("unimplemented"),
-                    "Error should indicate not implemented: {e}"
-                );
-            }
-        }
-
-        eprintln!("✓ Docker exec stream not implemented test completed");
+    /// Counts cleanups so tests can see that pooled runners reset their monitoring.
+    #[derive(Debug, Default)]
+    struct CleanupCountingManager {
+        cleanups: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    /// Test that DockerRunner run_stream returns unimplemented error
+    #[async_trait]
+    impl RunnerCancellationManager for CleanupCountingManager {
+        async fn setup_monitoring(
+            &mut self,
+            _job_id: &JobId,
+            _job_data: &JobData,
+        ) -> Result<CancellationSetupResult> {
+            Ok(CancellationSetupResult::MonitoringStarted)
+        }
+        async fn cleanup_monitoring(&mut self) -> Result<()> {
+            self.cleanups.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn get_token(&self) -> CancellationToken {
+            CancellationToken::new()
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
     #[tokio::test]
-    async fn test_docker_runner_stream_not_implemented() {
-        eprintln!("=== Testing Docker Runner stream is not implemented ===");
+    async fn pooled_runners_clear_cancellation_state_on_reset() {
+        // The pool cancels the previous job's token when reusing a runner; the
+        // reset must clear it, or the next job starts already cancelled.
+        let cleanups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let helper = || {
+            CancelMonitoringHelper::new(Box::new(CleanupCountingManager {
+                cleanups: cleanups.clone(),
+            }))
+        };
+        DockerExecRunner::new_with_cancel_monitoring(helper())
+            .reset_for_pooling()
+            .await
+            .unwrap();
+        DockerRunner::new_with_cancel_monitoring(helper())
+            .reset_for_pooling()
+            .await
+            .unwrap();
+        assert_eq!(cleanups.load(Ordering::SeqCst), 2);
+    }
 
-        let mut runner = DockerRunner::new();
-
-        use crate::jobworkerp::runner::DockerArgs;
-        let arg = DockerArgs {
-            image: Some("busybox:latest".to_string()),
+    #[tokio::test]
+    async fn run_stream_without_a_loaded_container_fails_without_panicking() {
+        let mut runner = DockerExecRunner::new();
+        let arg = ProstMessageCodec::serialize_message(&DockerArgs {
             cmd: vec!["echo".to_string(), "test".to_string()],
             ..Default::default()
+        })
+        .unwrap();
+        let error = runner
+            .run_stream(&arg, HashMap::new(), Some(METHOD_RUN_STREAM))
+            .await
+            .err()
+            .expect("no container is loaded");
+        assert!(
+            error.to_string().contains("docker instance is not found"),
+            "{error:#}"
+        );
+    }
+
+    /// Docker API stand-in that creates execs but never answers their start;
+    /// it fires `on_start` once the start is requested, so the job is
+    /// cancelled exactly while `start_exec` is in flight.
+    async fn docker_hanging_on_exec_start(on_start: CancellationToken) -> Docker {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let on_start = on_start.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let request_line = String::from_utf8_lossy(&head)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    if request_line.contains("/exec/") && request_line.contains("/start") {
+                        on_start.cancel();
+                        futures::future::pending::<()>().await;
+                    }
+                    let body = r#"{"Id":"exec-1"}"#;
+                    let response = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Docker::connect_with_http(&format!("http://{addr}"), 5, API_DEFAULT_VERSION).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_an_exec_starts_restarts_the_container_before_the_next_job() {
+        let token = CancellationToken::new();
+        let mut runner = DockerExecRunner::new();
+        runner.docker = Some(docker_hanging_on_exec_start(token.clone()).await);
+        runner.instant_id = "resident".to_string();
+        let args = DockerArgs {
+            cmd: vec!["sleep".to_string(), "300".to_string()],
+            ..Default::default()
         };
-        let serialized_args = ProstMessageCodec::serialize_message(&arg).unwrap();
+        let error = runner
+            .start(&args, &token, None)
+            .await
+            .err()
+            .expect("cancelled while starting");
+        assert!(
+            matches!(
+                error.downcast_ref::<JobWorkerError>(),
+                Some(JobWorkerError::CancelledError(m)) if m.contains("start")
+            ),
+            "{error:#}"
+        );
 
-        let stream_result = runner
-            .run_stream(&serialized_args, HashMap::new(), None)
-            .await;
+        // The daemon may already run the exec, so the container is reset.
+        assert!(runner.exec_slot.restarts_before_next_exec().await);
+    }
 
-        match stream_result {
-            Ok(_stream) => {
-                panic!("Docker runner stream should be unimplemented");
-            }
-            Err(e) => {
-                eprintln!("Docker runner stream returned error as expected: {e}");
-                let err_str = e.to_string().to_lowercase();
-                assert!(
-                    err_str.contains("not implemented") || err_str.contains("unimplemented"),
-                    "Error should indicate not implemented: {e}"
-                );
-            }
+    #[tokio::test]
+    async fn methods_reject_wrong_streaming_mode_and_invalid_arguments() {
+        let invalid = |result: Result<()>| {
+            let error = result.expect_err("must be rejected");
+            assert!(
+                matches!(
+                    error.downcast_ref::<JobWorkerError>(),
+                    Some(JobWorkerError::InvalidParameter(_))
+                ),
+                "{error:#}"
+            );
+        };
+        let arg = |stream_timeout_ms| {
+            ProstMessageCodec::serialize_message(&DockerArgs {
+                image: Some("busybox:latest".to_string()),
+                cmd: vec!["echo".to_string()],
+                stream_timeout_ms,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let mut runner = DockerRunner::new();
+        // Validation happens before any Docker call, so no daemon is needed.
+        for (using, stream_timeout_ms) in [
+            (None, None),
+            (Some(DEFAULT_METHOD_NAME), None),
+            (Some("unknown"), None),
+            (Some(METHOD_RUN_STREAM), Some(0)),
+        ] {
+            invalid(
+                runner
+                    .run_stream(&arg(stream_timeout_ms), HashMap::new(), using)
+                    .await
+                    .map(|_| ()),
+            );
         }
+        for (using, stream_timeout_ms) in [
+            (Some(METHOD_RUN_STREAM), None),
+            (Some(METHOD_RUN_WITH_CLIENT), None),
+            (None, Some(1000)),
+        ] {
+            invalid(
+                runner
+                    .run(&arg(stream_timeout_ms), HashMap::new(), using)
+                    .await
+                    .0
+                    .map(|_| ()),
+            );
+        }
+    }
 
-        eprintln!("✓ Docker runner stream not implemented test completed");
+    #[test]
+    fn runner_name_matches_the_runner_type() {
+        assert_eq!(RUNNER_NAME, RunnerType::Docker.as_str_name());
+        assert_eq!(DockerRunner::new().name(), RUNNER_NAME);
+    }
+
+    fn runner_types() -> [Box<dyn crate::runner::cancellation::CancellableRunner + Send + Sync>; 2]
+    {
+        [
+            Box::new(DockerRunner::new()),
+            Box::new(DockerExecRunner::new()),
+        ]
+    }
+
+    #[test]
+    fn both_runner_types_declare_the_three_methods() {
+        for runner in runner_types() {
+            let schemas = runner.method_proto_map();
+            let mut names: Vec<_> = schemas.keys().map(String::as_str).collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    DEFAULT_METHOD_NAME,
+                    METHOD_RUN_STREAM,
+                    METHOD_RUN_WITH_CLIENT
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_run_with_client_takes_client_input_until_the_runner_returns_to_the_pool() {
+        for mut runner in runner_types() {
+            for using in [None, Some(METHOD_RUN_STREAM)] {
+                assert!(!runner.supports_client_stream(using));
+                assert!(!runner.skip_stream_idle_timeout(using));
+                assert!(runner.setup_client_stream_channel(using).is_none());
+            }
+            assert!(runner.supports_client_stream(Some(METHOD_RUN_WITH_CLIENT)));
+            assert!(runner.skip_stream_idle_timeout(Some(METHOD_RUN_WITH_CLIENT)));
+            let feed = runner
+                .setup_client_stream_channel(Some(METHOD_RUN_WITH_CLIENT))
+                .unwrap();
+            assert!(!feed.is_closed(), "the runner keeps the client input");
+            runner.cleanup_cancellation_monitoring().await.unwrap();
+            assert!(feed.is_closed(), "a pooled runner drops stale client input");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_with_client_without_registered_client_input_is_rejected() {
+        let arg = ProstMessageCodec::serialize_message(&DockerArgs {
+            image: Some("busybox:latest".to_string()),
+            cmd: vec!["cat".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        // Rejected before any Docker call, so no daemon is needed.
+        for mut runner in runner_types() {
+            let error = runner
+                .run_stream(&arg, HashMap::new(), Some(METHOD_RUN_WITH_CLIENT))
+                .await
+                .err()
+                .expect("no client input was registered");
+            assert!(
+                matches!(
+                    error.downcast_ref::<JobWorkerError>(),
+                    Some(JobWorkerError::InvalidParameter(m)) if m.contains("EnqueueWithClientStream")
+                ),
+                "{error:#}"
+            );
+        }
     }
 
     /// Test request_cancellation for DockerExecRunner
@@ -2098,7 +2199,7 @@ mod test {
         eprintln!("=== DockerExecRunner Drop test completed ===");
     }
 
-    /// Test that DockerRunner Drop stops and removes the container
+    /// Test that an unfinished run-mode execution removes its container when dropped
     #[tokio::test]
     #[ignore = "Requires Docker daemon"]
     async fn test_docker_runner_drop_stops_container() {
@@ -2132,13 +2233,9 @@ mod test {
 
             eprintln!("Container {} created and running", container_id);
 
-            // Create runner with the container ID set
-            let mut runner = DockerRunner::new();
-            runner.docker = Some(docker);
-            runner.current_container_id = Some(container_id.clone());
-
-            // Drop runner here - should trigger cleanup
-            drop(runner);
+            // An execution that is not finished owns its container through
+            // the guard; dropping it must remove the container.
+            drop(execution::ContainerGuard::new(docker, container_id.clone()));
         }
 
         // Wait for the background cleanup task to complete

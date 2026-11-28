@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package jobworkerp.runner;
+
+// # Arguments of the COMMAND `run_with_client` method
+// Starts a process on a terminal (pty) and feeds it the client-streaming input.
+// Kept apart from CommandArgs so that the `run` method, which is offered as an
+// LLM/MCP tool, does not show fields it cannot use.
+message CommandSessionArgs {
+  // # shell command name or command with args (e.g. "sh" or "python3 -i").
+  // # when args is empty, split by POSIX shell quoting rules. Quote paths with spaces.
+  string command = 1;
+  // # arguments. when specified, command is used as-is without splitting.
+  repeated string args = 2;
+  // # working directory for the command
+  string working_dir = 3;
+  // # if true, non-zero exit code will be treated as an error
+  bool treat_nonzero_as_error = 4;
+  // # exit codes to treat as success (default: [0] when treat_nonzero_as_error is true)
+  repeated int32 success_exit_codes = 5;
+  // # whether to monitor memory usage of the started process
+  // # only the started process is measured, not the processes it starts
+  bool with_memory_monitoring = 6;
+  // # initial terminal rows (1-65535). set together with tty_cols.
+  optional uint32 tty_rows = 7;
+  // # initial terminal columns (1-65535). set together with tty_rows.
+  optional uint32 tty_cols = 8;
+  // # limit of the whole session in milliseconds. must be positive.
+  // # unset falls back to CommandRunnerSettings.default_stream_timeout_ms (no limit when both are unset).
+  optional uint64 stream_timeout_ms = 9;
+}

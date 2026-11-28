@@ -19,6 +19,7 @@ use crate::proto::jobworkerp::function::service::{
 };
 use crate::service::error_handle::handle_error;
 use app::app::function::function_set::{FunctionSetApp, FunctionSetAppImpl};
+use app::app::function::stream_result::ResultStreamMode;
 use app::app::function::{FunctionApp, FunctionAppImpl};
 use app::module::AppModule;
 use async_stream::stream;
@@ -325,6 +326,7 @@ impl<T: FunctionGrpc + FunctionRequestValidator + Tracing + Send + Debug + Sync 
                         uniq_key,
                         timeout_sec,
                         streaming,
+                        ResultStreamMode::Chunks,
                     );
 
                     for await result in result_stream {
@@ -341,6 +343,7 @@ impl<T: FunctionGrpc + FunctionRequestValidator + Tracing + Send + Debug + Sync 
                         uniq_key,
                         timeout_sec,
                         streaming,
+                        ResultStreamMode::Chunks,
                     );
 
                     for await result in result_stream {

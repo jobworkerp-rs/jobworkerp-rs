@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package jobworkerp.runner;
+
+// Result of the DOCKER `run_stream` and `run_with_client` methods: each
+// streamed item is either an output chunk or the final exit.
+message DockerStreamResult {
+  oneof result {
+    DockerStreamOutput output = 1;
+    DockerStreamExit exit = 2;
+  }
+}
+
+// # Output Chunk
+// Raw output as it arrives; not split into lines and not required to be UTF-8.
+message DockerStreamOutput {
+  // "stdout" or "stderr"; always "stdout" for `run_with_client`, whose
+  // terminal merges both
+  string stream = 1;
+  bytes data = 2;
+}
+
+// # Exit
+message DockerStreamExit {
+  // Exit code of the process (unset when it could not be determined).
+  // Optional so that exit code 0 is kept in the JSON representation.
+  optional int32 exit_code = 1;
+  // Execution time in milliseconds
+  uint64 execution_time_ms = 2;
+  // Container the command ran in
+  string container_id = 3;
+  // Unix time (seconds) when the execution started
+  uint64 started_at = 4;
+  // Whole output of the command, decoded as UTF-8 (invalid sequences become U+FFFD).
+  // Set only when the stream is collected into a single result; the exit item
+  // in a live stream leaves these unset because the output was already
+  // delivered as chunks.
+  optional string stdout = 5;
+  optional string stderr = 6;
+}

@@ -159,7 +159,8 @@ There are two Dockerfiles available for the all-in-one image:
 # First build the Rust binary locally
 $ cargo build --release
 # Generate the third-party license listing the image ships
-# (needs cargo-about: scripts/install-cargo-about.sh, then set CARGO_ABOUT)
+# (needs cargo-about: scripts/install-cargo-about.sh of
+#  https://github.com/sutr-app/portable-binary-release, then set CARGO_ABOUT)
 $ bash scripts/generate-third-party-licenses.sh THIRD-PARTY-LICENSES.txt
 # Then build the Docker image
 $ docker build -t jobworkerp-all-in-one .
@@ -191,6 +192,8 @@ Set `AUTH_TOKEN` for deployments that expose gRPC. Protected gRPC requests must 
 | 8001 | AG-UI Server | `http://localhost:8001/ag-ui/run` |
 
 Proxy access via nginx is also available: `http://localhost:8080/mcp`, `http://localhost:8080/ag-ui/`
+
+The Admin UI calls gRPC-Web on port 9000, which is a different origin, so the image sets `GRPC_WEB_ALLOWED_ORIGINS=http://localhost:8080`. If you open the Admin UI through another host name or port, set `GRPC_WEB_ALLOWED_ORIGINS` to that origin (e.g. `-e GRPC_WEB_ALLOWED_ORIGINS=http://myhost:8080`). See [gRPC-Web API](manual/en/src/grpc-web-api.md) for details.
 
 > **Note**: `Dockerfile.full` takes longer to build but is convenient for local development and testing as it doesn't require a local Rust toolchain.
 
@@ -430,9 +433,11 @@ before upgrading an existing database.
 | **Storage Settings** | STORAGE_TYPE | Standalone: Single instance, Scalable: Multiple instances | Standalone |
 | | JOB_QUEUE_EXPIRE_JOB_RESULT_SECONDS | Retention time for completed results when `worker.broadcast_results=true`; it does not limit active result streams or Direct response waits | 3600 |
 | | JOB_QUEUE_FETCH_INTERVAL | Interval for periodic fetch of jobs stored in RDB | 1000 |
+| | JOB_QUEUE_FEED_RETENTION_SECONDS | Retention (seconds) of client streaming input sent before the runner starts, counted from the last send. 0 uses the default; capped at 31536000 (one year). See the streaming chapter of the manual for details | 3600 |
 | | STORAGE_RESTORE_AT_STARTUP | Flag for restoring jobs after crashes | false |
 | **gRPC Settings** | GRPC_ADDR | gRPC server address:port | [::1]:9000 |
 | | USE_GRPC_WEB | Whether to use gRPC web on the gRPC server (boolean) | false |
+| | GRPC_WEB_ALLOWED_ORIGINS | Comma-separated origins allowed to call gRPC-Web from browsers (CORS). `*` allows every origin (development only). Unset allows no cross-origin access. Only used when USE_GRPC_WEB is true | (unset) |
 | | AUTH_TOKEN | Token required by protected gRPC RPCs via `jobworkerp-auth` metadata when set | - |
 | **MCP Settings** | MCP_CONFIG | Path to MCP server configuration file | mcp-settings.toml |
 | **Worker Instance Settings** | WORKER_INSTANCE_ENABLED | Enable/disable worker instance registration | true |

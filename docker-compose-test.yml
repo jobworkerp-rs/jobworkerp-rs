@@ -20,7 +20,7 @@ services:
       - MYSQL_USER=mysql
       - MYSQL_PASSWORD=mysqlpw
   redis-cluster:
-    image: grokzen/redis-cluster:7.0.10
+    image: grokzen/redis-cluster:7.2.5
     hostname: 127.0.0.1
     # health check settings
     #    options: >

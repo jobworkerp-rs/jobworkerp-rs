@@ -15,8 +15,7 @@ const BLPOP_TIMEOUT_SECS: f64 = 5.0;
 /// and forwards it to the runner's feed channel (Scalable mode).
 ///
 /// Uses a dedicated connection with no response timeout since BLPOP blocks.
-/// On successful completion (final feed received), DEL is called to clean up the Redis key.
-/// On error or early termination (receiver dropped), DEL is skipped to let TTL expire naturally.
+/// The key is deleted by the worker when the job ends (`unregister_feed_sender`).
 ///
 /// Returns a JoinHandle for the background task. The task self-terminates when is_final is received or the sender is closed.
 pub fn spawn_redis_feed_bridge(
@@ -28,21 +27,8 @@ pub fn spawn_redis_feed_bridge(
     let job_id = *job_id;
 
     tokio::spawn(async move {
-        let success = match bridge_loop(&redis_client, &job_id, &feed_sender).await {
-            Ok(completed) => completed,
-            Err(e) => {
-                tracing::warn!("Feed bridge error for job {}: {:?}", job_id.value, e);
-                false
-            }
-        };
-
-        // Only cleanup Redis key on success; on error, let TTL expire naturally
-        // to avoid deleting data that a retry might need.
-        if success {
-            let buf_key = job_feed_buf_key(&job_id);
-            if let Ok(mut conn) = redis_client.get_multiplexed_async_connection().await {
-                let _: Result<(), _> = conn.del(&buf_key).await;
-            }
+        if let Err(e) = bridge_loop(&redis_client, &job_id, &feed_sender).await {
+            tracing::warn!("Feed bridge error for job {}: {:?}", job_id.value, e);
         }
     })
 }
@@ -179,30 +165,5 @@ mod tests {
         assert!(!result.unwrap());
 
         cleanup_key(&client, &job_id).await;
-    }
-
-    #[tokio::test]
-    async fn test_bridge_cleanup_deletes_key() {
-        let client = make_client();
-        let job_id = JobId { value: 800003 };
-        cleanup_key(&client, &job_id).await;
-
-        let (tx, _rx) = mpsc::channel::<FeedData>(16);
-
-        // Push final message
-        rpush_feed(&client, &job_id, vec![], true).await;
-
-        // Use spawn_redis_feed_bridge which does cleanup
-        let handle = spawn_redis_feed_bridge(&client, &job_id, tx);
-        handle.await.unwrap();
-
-        // Verify key was deleted
-        let key = job_feed_buf_key(&job_id);
-        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
-        let exists: bool = conn.exists(&key).await.unwrap();
-        assert!(
-            !exists,
-            "Redis key should be deleted after bridge completes"
-        );
     }
 }

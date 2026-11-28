@@ -16,37 +16,35 @@ pub trait FunctionSpecConverter {
             .unwrap_or(StreamingOutputType::NonStreaming as i32)
     }
 
+    /// Runner specs, or None when no method of the runner can run as a function.
+    fn callable_runner_specs(runner: RunnerWithSchema) -> Option<FunctionSpecs> {
+        let declared = declares_methods(&runner);
+        offered_specs(declared, Self::convert_runner_to_function_specs(runner))
+    }
+
+    /// Worker specs (all methods, or only `using`), or None when nothing
+    /// requested can run as a function.
+    fn callable_worker_specs(
+        worker_id: WorkerId,
+        worker_data: WorkerData,
+        runner: RunnerWithSchema,
+        using: Option<&str>,
+    ) -> Result<Option<FunctionSpecs>> {
+        match using {
+            Some(using) => {
+                Self::convert_worker_using_to_function_specs(worker_id, worker_data, runner, using)
+            }
+            None => {
+                let declared = declares_methods(&runner);
+                Self::convert_worker_to_function_specs(worker_id, worker_data, runner)
+                    .map(|specs| offered_specs(declared, specs))
+            }
+        }
+    }
+
     fn convert_runner_to_function_specs(runner: RunnerWithSchema) -> FunctionSpecs {
         let runner_data = runner.data.as_ref();
-
-        let method_schemas = runner_data
-            .and_then(|d| d.method_proto_map.as_ref())
-            .map(|proto_map| {
-                proto_map
-                    .schemas
-                    .iter()
-                    .map(|(name, proto_schema)| {
-                        let json_schema = runner
-                            .method_json_schema_map
-                            .as_ref()
-                            .and_then(|m| m.schemas.get(name));
-
-                        (
-                            name.clone(),
-                            proto::jobworkerp::function::data::MethodSchema {
-                                description: proto_schema.description.clone(),
-                                arguments_schema: json_schema
-                                    .map(|s| s.args_schema.clone())
-                                    .unwrap_or_else(|| "{}".to_string()),
-                                result_schema: json_schema.and_then(|s| s.result_schema.clone()),
-                                output_type: Self::get_method_output_type(runner_data, name),
-                                annotations: None, // MCP annotations can be added here if needed
-                            },
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let method_schemas = function_method_schemas(&runner);
 
         FunctionSpecs {
             runner_type: runner_data
@@ -117,35 +115,7 @@ pub trait FunctionSpecConverter {
             );
             schemas
         } else {
-            runner_data
-                .and_then(|d| d.method_proto_map.as_ref())
-                .map(|proto_map| {
-                    proto_map
-                        .schemas
-                        .iter()
-                        .map(|(name, proto_schema)| {
-                            let json_schema = runner
-                                .method_json_schema_map
-                                .as_ref()
-                                .and_then(|m| m.schemas.get(name));
-
-                            (
-                                name.clone(),
-                                proto::jobworkerp::function::data::MethodSchema {
-                                    description: proto_schema.description.clone(),
-                                    arguments_schema: json_schema
-                                        .map(|s| s.args_schema.clone())
-                                        .unwrap_or_else(|| "{}".to_string()),
-                                    result_schema: json_schema
-                                        .and_then(|s| s.result_schema.clone()),
-                                    output_type: Self::get_method_output_type(runner_data, name),
-                                    annotations: None,
-                                },
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+            function_method_schemas(&runner)
         };
 
         Ok(FunctionSpecs {
@@ -167,26 +137,18 @@ pub trait FunctionSpecConverter {
     ///
     /// Returns a FunctionSpecs with a single tool (the specified using).
     /// Works for MCP servers, Plugins, and all other runners with method_json_schema_map.
-    /// Returns error if the runner doesn't support usings or the using doesn't exist.
+    /// Returns error if the runner doesn't support usings or the using doesn't exist,
+    /// and None if the method is a client streaming method (not a function).
     fn convert_runner_using_to_function_specs(
         runner: RunnerWithSchema,
         using: &str,
-    ) -> Result<FunctionSpecs> {
-        let runner_data = runner
-            .data
-            .as_ref()
-            .ok_or_else(|| JobWorkerError::NotFound("Runner data not found".to_string()))?;
-
-        let proto_schema = runner_data
-            .method_proto_map
-            .as_ref()
-            .and_then(|map| map.schemas.get(using))
-            .ok_or_else(|| {
-                JobWorkerError::NotFound(format!(
-                    "Method '{}' not found in runner '{}'",
-                    using, runner_data.name
-                ))
-            })?;
+    ) -> Result<Option<FunctionSpecs>> {
+        let Some((runner_data, proto_schema)) = offered_method(&runner, using, |data| {
+            format!("Method '{}' not found in runner '{}'", using, data.name)
+        })?
+        else {
+            return Ok(None);
+        };
 
         let json_schema = runner
             .method_json_schema_map
@@ -207,7 +169,7 @@ pub trait FunctionSpecConverter {
             },
         );
 
-        Ok(FunctionSpecs {
+        Ok(Some(FunctionSpecs {
             runner_type: runner_data.runner_type,
             runner_id: runner.id,
             worker_id: None,
@@ -220,35 +182,30 @@ pub trait FunctionSpecConverter {
             methods: Some(proto::jobworkerp::function::data::MethodSchemaMap {
                 schemas: method_schemas,
             }),
-        })
+        }))
     }
 
     /// Convert Worker + specific using to FunctionSpecs
     ///
     /// Returns a FunctionSpecs with a single tool (the specified using).
     /// Works for Workers backed by MCP servers, Plugins, and all other runners with method_json_schema_map.
-    /// Returns error if the runner doesn't support usings or the using doesn't exist.
+    /// Returns error if the runner doesn't support usings or the using doesn't exist,
+    /// and None if the method is a client streaming method (not a function).
     fn convert_worker_using_to_function_specs(
         worker_id: WorkerId,
         worker_data: WorkerData,
         runner: RunnerWithSchema,
         using: &str,
-    ) -> Result<FunctionSpecs> {
-        let runner_data = runner
-            .data
-            .as_ref()
-            .ok_or_else(|| JobWorkerError::NotFound("Runner data not found".to_string()))?;
-
-        let proto_schema = runner_data
-            .method_proto_map
-            .as_ref()
-            .and_then(|map| map.schemas.get(using))
-            .ok_or_else(|| {
-                JobWorkerError::NotFound(format!(
-                    "Method '{}' not found in Worker '{}' (runner '{}')",
-                    using, worker_data.name, runner_data.name
-                ))
-            })?;
+    ) -> Result<Option<FunctionSpecs>> {
+        let Some((runner_data, proto_schema)) = offered_method(&runner, using, |data| {
+            format!(
+                "Method '{}' not found in Worker '{}' (runner '{}')",
+                using, worker_data.name, data.name
+            )
+        })?
+        else {
+            return Ok(None);
+        };
 
         // For workflow runners with "run" method, extract summary and input_schema
         // from the workflow definition stored in runner_settings
@@ -258,6 +215,10 @@ pub trait FunctionSpecConverter {
             None
         };
 
+        let json_schema = runner
+            .method_json_schema_map
+            .as_ref()
+            .and_then(|map| map.schemas.get(using));
         let (description, arguments_schema) = if let Some(wf_schema) = workflow_override {
             let summary = wf_schema
                 .get("document")
@@ -274,10 +235,6 @@ pub trait FunctionSpecConverter {
                 .unwrap_or_else(|| "{}".to_string());
             (summary, args_str)
         } else {
-            let json_schema = runner
-                .method_json_schema_map
-                .as_ref()
-                .and_then(|map| map.schemas.get(using));
             (
                 proto_schema.description.clone(),
                 json_schema
@@ -286,10 +243,6 @@ pub trait FunctionSpecConverter {
             )
         };
 
-        let json_schema = runner
-            .method_json_schema_map
-            .as_ref()
-            .and_then(|map| map.schemas.get(using));
         let result_schema = json_schema.and_then(|s| s.result_schema.clone());
 
         let mut method_schemas = std::collections::HashMap::new();
@@ -304,7 +257,7 @@ pub trait FunctionSpecConverter {
             },
         );
 
-        Ok(FunctionSpecs {
+        Ok(Some(FunctionSpecs {
             runner_type: runner_data.runner_type,
             runner_id: runner.id,
             worker_id: Some(worker_id),
@@ -315,7 +268,7 @@ pub trait FunctionSpecConverter {
             methods: Some(proto::jobworkerp::function::data::MethodSchemaMap {
                 schemas: method_schemas,
             }),
-        })
+        }))
     }
 
     /// Extract workflow schema from runner_settings bytes.
@@ -364,6 +317,94 @@ pub trait FunctionSpecConverter {
             }
         }
     }
+}
+
+// Functions have no client input feed, so methods that require one (client
+// streaming methods) are not offered as functions: they would always be
+// rejected when called (see `ensure_callable_as_function`, which also resolves
+// unknown names to the default method like enqueue validation does; listing
+// only needs the declared names).
+
+/// The runner data and the schema of method `using`, or None when it is a
+/// client streaming method. A missing runner or method is an error, with
+/// `not_found` describing the method.
+fn offered_method<'a>(
+    runner: &'a RunnerWithSchema,
+    using: &str,
+    not_found: impl FnOnce(&RunnerData) -> String,
+) -> Result<Option<(&'a RunnerData, &'a proto::jobworkerp::data::MethodSchema)>> {
+    let runner_data = runner
+        .data
+        .as_ref()
+        .ok_or_else(|| JobWorkerError::NotFound("Runner data not found".to_string()))?;
+    let schema = runner_data
+        .method_proto_map
+        .as_ref()
+        .and_then(|map| map.schemas.get(using))
+        .ok_or_else(|| JobWorkerError::NotFound(not_found(runner_data)))?;
+    if schema.require_client_stream {
+        // The caller logs the skipped target; this only adds the reason.
+        tracing::debug!(
+            "method '{}' requires client stream input and is not offered as a function",
+            using
+        );
+        return Ok(None);
+    }
+    Ok(Some((runner_data, schema)))
+}
+
+fn declares_methods(runner: &RunnerWithSchema) -> bool {
+    runner
+        .data
+        .as_ref()
+        .and_then(|data| data.method_proto_map.as_ref())
+        .is_some_and(|map| !map.schemas.is_empty())
+}
+
+/// None when every declared method was left out as a client streaming
+/// method. A runner that declares no methods is always listed.
+fn offered_specs(declared: bool, specs: FunctionSpecs) -> Option<FunctionSpecs> {
+    let has_methods = specs
+        .methods
+        .as_ref()
+        .is_some_and(|methods| !methods.schemas.is_empty());
+    (has_methods || !declared).then_some(specs)
+}
+
+/// Methods offered as functions.
+fn function_method_schemas(
+    runner: &RunnerWithSchema,
+) -> std::collections::HashMap<String, proto::jobworkerp::function::data::MethodSchema> {
+    runner
+        .data
+        .as_ref()
+        .and_then(|d| d.method_proto_map.as_ref())
+        .map(|proto_map| {
+            proto_map
+                .schemas
+                .iter()
+                .filter(|(_, proto_schema)| !proto_schema.require_client_stream)
+                .map(|(name, proto_schema)| {
+                    let json_schema = runner
+                        .method_json_schema_map
+                        .as_ref()
+                        .and_then(|m| m.schemas.get(name));
+                    (
+                        name.clone(),
+                        proto::jobworkerp::function::data::MethodSchema {
+                            description: proto_schema.description.clone(),
+                            arguments_schema: json_schema
+                                .map(|s| s.args_schema.clone())
+                                .unwrap_or_else(|| "{}".to_string()),
+                            result_schema: json_schema.and_then(|s| s.result_schema.clone()),
+                            output_type: proto_schema.output_type,
+                            annotations: None, // MCP annotations can be added here if needed
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -578,6 +619,7 @@ mod tests {
             runner,
             "run",
         )
+        .unwrap()
         .unwrap();
 
         // Name should be the raw worker name (tool name combining is done by ToolConverter)
@@ -623,6 +665,7 @@ mod tests {
             runner,
             "run",
         )
+        .unwrap()
         .unwrap();
 
         let methods = specs.methods.unwrap();
@@ -631,6 +674,182 @@ mod tests {
             method.description.as_deref(),
             Some("Execute workflow with pre-configured definition"),
             "Non-workflow worker should use runner's method description"
+        );
+    }
+
+    const CLIENT_STREAM_METHOD: &str = "run_with_client";
+
+    fn add_method(runner: &mut RunnerWithSchema, name: &str, require_client_stream: bool) {
+        let data = runner.data.as_mut().unwrap();
+        data.method_proto_map.as_mut().unwrap().schemas.insert(
+            name.to_string(),
+            MethodSchema {
+                output_type: StreamingOutputType::Streaming as i32,
+                require_client_stream,
+                ..Default::default()
+            },
+        );
+        runner
+            .method_json_schema_map
+            .as_mut()
+            .unwrap()
+            .schemas
+            .insert(
+                name.to_string(),
+                MethodJsonSchema {
+                    args_schema: "{}".to_string(),
+                    result_schema: None,
+                    client_stream_data_schema: None,
+                },
+            );
+    }
+
+    fn runner_with_client_stream_method() -> RunnerWithSchema {
+        let mut runner = make_runner_with_schema(RunnerType::Command);
+        add_method(&mut runner, CLIENT_STREAM_METHOD, true);
+        runner
+    }
+
+    fn method_names(specs: &FunctionSpecs) -> Vec<String> {
+        let mut names: Vec<String> = specs
+            .methods
+            .as_ref()
+            .unwrap()
+            .schemas
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn runner_specs_omit_methods_that_require_client_stream() {
+        let specs =
+            TestConverter::convert_runner_to_function_specs(runner_with_client_stream_method());
+        assert_eq!(method_names(&specs), vec![DEFAULT_METHOD_NAME.to_string()]);
+    }
+
+    #[test]
+    fn worker_specs_omit_methods_that_require_client_stream() {
+        let worker_data = WorkerData {
+            name: "command-worker".to_string(),
+            runner_id: Some(RunnerId { value: 1 }),
+            ..Default::default()
+        };
+        let specs = TestConverter::convert_worker_to_function_specs(
+            WorkerId { value: 700 },
+            worker_data,
+            runner_with_client_stream_method(),
+        )
+        .unwrap();
+        assert_eq!(method_names(&specs), vec![DEFAULT_METHOD_NAME.to_string()]);
+    }
+
+    #[test]
+    fn specs_keep_streaming_methods_without_client_stream() {
+        let mut runner = runner_with_client_stream_method();
+        add_method(&mut runner, "run_stream", false);
+        let specs = TestConverter::convert_runner_to_function_specs(runner);
+        assert_eq!(
+            method_names(&specs),
+            vec![DEFAULT_METHOD_NAME.to_string(), "run_stream".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_runner_with_only_client_stream_methods_has_nothing_callable() {
+        let mut client_only = make_runner_with_schema(RunnerType::Plugin);
+        client_only
+            .data
+            .as_mut()
+            .unwrap()
+            .method_proto_map
+            .as_mut()
+            .unwrap()
+            .schemas
+            .clear();
+        add_method(&mut client_only, CLIENT_STREAM_METHOD, true);
+        assert!(TestConverter::callable_runner_specs(client_only).is_none());
+
+        let mixed = TestConverter::callable_runner_specs(runner_with_client_stream_method());
+        assert_eq!(
+            method_names(&mixed.unwrap()),
+            vec![DEFAULT_METHOD_NAME.to_string()]
+        );
+
+        // A runner that declares no methods is always listed.
+        let mut empty = make_runner_with_schema(RunnerType::Plugin);
+        empty.data.as_mut().unwrap().method_proto_map = None;
+        assert!(TestConverter::callable_runner_specs(empty).is_some());
+    }
+
+    #[test]
+    fn worker_specs_are_not_offered_for_client_stream_only_requests() {
+        let worker = || WorkerData {
+            name: "command-worker".to_string(),
+            runner_id: Some(RunnerId { value: 1 }),
+            ..Default::default()
+        };
+        let id = WorkerId { value: 800 };
+        let runner = runner_with_client_stream_method;
+
+        let specs = TestConverter::callable_worker_specs(
+            id,
+            worker(),
+            runner(),
+            Some(CLIENT_STREAM_METHOD),
+        )
+        .unwrap();
+        assert!(
+            specs.is_none(),
+            "a client streaming method is not a function"
+        );
+
+        let specs =
+            TestConverter::callable_worker_specs(id, worker(), runner(), Some(DEFAULT_METHOD_NAME))
+                .unwrap()
+                .unwrap();
+        assert_eq!(method_names(&specs), vec![DEFAULT_METHOD_NAME.to_string()]);
+
+        let mut client_only = runner();
+        client_only
+            .data
+            .as_mut()
+            .unwrap()
+            .method_proto_map
+            .as_mut()
+            .unwrap()
+            .schemas
+            .remove(DEFAULT_METHOD_NAME);
+        let specs = TestConverter::callable_worker_specs(id, worker(), client_only, None).unwrap();
+        assert!(
+            specs.is_none(),
+            "a worker with nothing callable is not listed"
+        );
+
+        let specs = TestConverter::callable_worker_specs(id, worker(), runner(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(method_names(&specs), vec![DEFAULT_METHOD_NAME.to_string()]);
+    }
+
+    #[test]
+    fn a_runner_method_is_offered_unless_it_is_a_client_stream_method() {
+        let runner = runner_with_client_stream_method;
+        assert!(
+            TestConverter::convert_runner_using_to_function_specs(runner(), CLIENT_STREAM_METHOD)
+                .unwrap()
+                .is_none()
+        );
+        let specs =
+            TestConverter::convert_runner_using_to_function_specs(runner(), DEFAULT_METHOD_NAME)
+                .unwrap()
+                .unwrap();
+        assert_eq!(method_names(&specs), vec![DEFAULT_METHOD_NAME.to_string()]);
+        // An unknown name is still an error, not a skipped method.
+        assert!(
+            TestConverter::convert_runner_using_to_function_specs(runner(), "unknown").is_err()
         );
     }
 }

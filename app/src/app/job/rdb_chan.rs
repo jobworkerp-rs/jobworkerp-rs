@@ -1,9 +1,10 @@
 use super::super::JobBuilder;
-use super::super::worker::{UseWorkerApp, WorkerApp};
+use super::super::worker::{TempWorkerJob, UseWorkerApp, WorkerApp};
 use super::{
     JobApp, JobCacheKeys, JobCancellationLifecycle, PendingCancellationDisposition,
-    PendingStatusPublication, remove_pending_rdb_job, remove_unpublished_rdb_only_job,
-    resolve_and_validate_job_params, resolve_job_params, subscribe_stream_if_requested,
+    PendingStatusPublication, abandon_unqueued_job, publish_rdb_job_pending,
+    remove_pending_rdb_job, remove_unpublished_rdb_job, resolve_and_validate_job_params,
+    resolve_job_params, subscribe_stream_if_requested,
 };
 use crate::app::job_result::stream_for_successful_result;
 use crate::app::{UseWorkerConfig, WorkerConfig};
@@ -269,267 +270,10 @@ impl RdbChanJobAppImpl {
         Ok(())
     }
 
+    /// `enqueue_job_with_channel`, accepting client-streaming methods only
+    /// when `client_stream` is set (EnqueueWithClientStream).
     #[allow(clippy::too_many_arguments)]
-    async fn enqueue_job_with_worker(
-        &self,
-        metadata: Arc<HashMap<String, String>>,
-        worker: &Worker,
-        args: Vec<u8>,
-        uniq_key: Option<String>,
-        run_after_time: i64,
-        priority: i32,
-        timeout: u64,
-        reserved_job_id: Option<JobId>,
-        streaming_type: StreamingType,
-        using: Option<String>,
-        overrides: Option<JobExecutionOverrides>,
-    ) -> Result<(
-        JobId,
-        Option<JobResult>,
-        Option<BoxStream<'static, ResultOutputItem>>,
-    )> {
-        if let Worker {
-            id: Some(wid),
-            data: Some(w),
-        } = worker
-        {
-            // Check streaming output type only; client stream validation is the gRPC layer's responsibility
-            // The worker data is already resolved, so validate against it directly
-            // instead of re-fetching the worker from the store.
-            let request_streaming = streaming_type != StreamingType::None;
-            self.worker_app()
-                .check_worker_data_streaming(wid, w, request_streaming, None, using.as_deref())
-                .await?;
-
-            let resolved = resolve_and_validate_job_params(w, overrides.as_ref())?;
-            let job_data = JobData {
-                worker_id: Some(*wid),
-                args,
-                uniq_key,
-                enqueue_time: datetime::now_millis(),
-                grabbed_until_time: None,
-                run_after_time,
-                retried: 0u32,
-                priority,
-                timeout,
-                streaming_type: streaming_type as i32,
-                using,
-                overrides,
-            };
-            // TODO validate argument types
-            // self.validate_worker_and_job_args(w, job_data.args.as_ref())?;
-            // cannot wait for direct response
-            if run_after_time > 0 && resolved.response_type == ResponseType::Direct as i32 {
-                return Err(JobWorkerError::InvalidParameter(format!(
-                    "run_after_time must be 0 for worker response_type=Direct: {:?}",
-                    job_data
-                ))
-                .into());
-            }
-            let jid = reserved_job_id.unwrap_or(JobId {
-                value: self.id_generator().generate_id()?,
-            });
-            // job fetched by rdb (periodic job) should be positive run_after_time
-            let data = if (w.periodic_interval > 0 || w.queue_type == QueueType::DbOnly as i32)
-                && job_data.run_after_time == 0
-            {
-                // make job_data.run_after_time datetime::now_millis() and create job by db
-                JobData {
-                    run_after_time: datetime::now_millis(), // set now millis
-                    ..job_data
-                }
-            } else {
-                job_data
-            };
-            if resolved.response_type == ResponseType::Direct as i32 {
-                // use chan only for direct response (not restore)
-                // TODO create backup for queue_type == RdbChan ?
-                let job = Job {
-                    id: Some(jid),
-                    data: Some(data.to_owned()),
-                    metadata: (*metadata).clone(),
-                };
-
-                let result = self.enqueue_job_sync(&job, w).await?;
-
-                // Async RDB indexing for Direct response jobs
-                self.index_job_status_async(
-                    jid,
-                    JobProcessingStatus::Pending,
-                    *wid,
-                    w.channel.clone(),
-                    priority,
-                    data.enqueue_time,
-                    request_streaming,
-                    resolved.broadcast_results,
-                );
-
-                Ok(result)
-            } else if w.periodic_interval > 0 || self.is_run_after_job_data(&data) {
-                let job = Job {
-                    id: Some(jid),
-                    data: Some(data.clone()),
-                    metadata: (*metadata).clone(),
-                };
-                // enqueue rdb only
-                if self.rdb_job_repository().create(&job).await? {
-                    self.job_processing_status_repository()
-                        .upsert_status(&jid, &JobProcessingStatus::Pending)
-                        .await?;
-
-                    // Async RDB indexing for periodic/scheduled jobs
-                    self.index_job_status_async(
-                        jid,
-                        JobProcessingStatus::Pending,
-                        *wid,
-                        w.channel.clone(),
-                        priority,
-                        data.enqueue_time,
-                        request_streaming,
-                        resolved.broadcast_results,
-                    );
-
-                    Ok((jid, None, None))
-                } else {
-                    Err(
-                        JobWorkerError::RuntimeError(format!("cannot create record: {:?}", job))
-                            .into(),
-                    )
-                }
-            } else {
-                // normal job
-                let job = Job {
-                    id: Some(jid),
-                    data: Some(data.clone()),
-                    metadata: (*metadata).clone(),
-                };
-                if w.queue_type == QueueType::WithBackup as i32 {
-                    // instant job (store rdb for backup, and enqueue to chan)
-                    match self.rdb_job_repository().create(&job).await {
-                        Ok(_id) => {
-                            let result = self.enqueue_job_sync(&job, w).await?;
-
-                            // Async RDB indexing for WithBackup jobs
-                            self.index_job_status_async(
-                                jid,
-                                JobProcessingStatus::Pending,
-                                *wid,
-                                w.channel.clone(),
-                                priority,
-                                data.enqueue_time,
-                                request_streaming,
-                                resolved.broadcast_results,
-                            );
-
-                            Ok(result)
-                        }
-                        Err(e) => Err(e),
-                    }
-                } else if w.queue_type == QueueType::DbOnly as i32 {
-                    // use only rdb queue
-                    let created = self.rdb_job_repository().create(&job).await?;
-                    if created {
-                        // Async RDB indexing for DbOnly jobs
-                        self.index_job_status_async(
-                            jid,
-                            JobProcessingStatus::Pending,
-                            *wid,
-                            w.channel.clone(),
-                            priority,
-                            data.enqueue_time,
-                            request_streaming,
-                            resolved.broadcast_results,
-                        );
-
-                        Ok((job.id.unwrap(), None, None))
-                    } else {
-                        // storage error?
-                        Err(JobWorkerError::RuntimeError(format!(
-                            "cannot create record: {:?}",
-                            job
-                        ))
-                        .into())
-                    }
-                } else {
-                    // instant job (enqueue to chan only)
-                    let result = self.enqueue_job_sync(&job, w).await?;
-
-                    // Async RDB indexing for Normal (chan-only) jobs
-                    self.index_job_status_async(
-                        jid,
-                        JobProcessingStatus::Pending,
-                        *wid,
-                        w.channel.clone(),
-                        priority,
-                        data.enqueue_time,
-                        request_streaming,
-                        resolved.broadcast_results,
-                    );
-
-                    Ok(result)
-                }
-            }
-        } else {
-            Err(JobWorkerError::WorkerNotFound(format!(
-                "illegal worker structure with empty: {:?}",
-                worker
-            ))
-            .into())
-        }
-    }
-}
-
-#[async_trait]
-impl JobCancellationLifecycle for RdbChanJobAppImpl {
-    async fn broadcast_cancelled_job(&self, id: &JobId) -> Result<()> {
-        self.broadcast_job_cancellation(id).await
-    }
-
-    async fn remove_pending_rdb_queue_entry(
-        &self,
-        id: &JobId,
-    ) -> Result<PendingCancellationDisposition> {
-        // RDB dispatch does not yet claim the live status before execution.
-        // Removing the queued row prevents a cancelled job from being fetched.
-        // RDB-only jobs finalize below; backup jobs retain CANCELLING for chan delivery.
-        remove_pending_rdb_job(self.rdb_job_repository(), self.worker_app(), id, |job| {
-            self.is_run_after_job(job)
-        })
-        .await
-    }
-
-    async fn cancel_unpublished_rdb_job(&self, id: &JobId) -> Result<bool> {
-        remove_unpublished_rdb_only_job(self.rdb_job_repository(), self.worker_app(), id, |job| {
-            self.is_run_after_job(job)
-        })
-        .await
-    }
-
-    async fn record_pending_cancellation_completion(&self, id: &JobId) {
-        if let Some(index_repo) = self.job_status_index_repository.as_ref()
-            && let Err(error) = index_repo.mark_deleted_by_job_id(id).await
-        {
-            tracing::warn!(
-                "Failed to mark cancelled RDB-only job {} as deleted in index: {error:?}",
-                id.value
-            );
-        }
-    }
-
-    async fn record_cancelling_index(&self, id: &JobId) {
-        if let Some(index_repo) = self.job_status_index_repository.as_ref()
-            && let Err(error) = index_repo
-                .update_status_by_job_id(id, &JobProcessingStatus::Cancelling)
-                .await
-        {
-            tracing::warn!("Failed to index CANCELLING for job {}: {error:?}", id.value);
-        }
-    }
-}
-
-#[async_trait]
-impl JobApp for RdbChanJobAppImpl {
-    async fn enqueue_job_with_worker(
+    async fn enqueue_job_with_channel_checked(
         &self,
         metadata: Arc<HashMap<String, String>>,
         worker: Worker,
@@ -542,159 +286,7 @@ impl JobApp for RdbChanJobAppImpl {
         streaming_type: StreamingType,
         using: Option<String>,
         overrides: Option<JobExecutionOverrides>,
-    ) -> Result<(
-        JobId,
-        Option<JobResult>,
-        Option<BoxStream<'static, ResultOutputItem>>,
-    )> {
-        RdbChanJobAppImpl::enqueue_job_with_worker(
-            self,
-            metadata,
-            &worker,
-            args,
-            uniq_key,
-            run_after_time,
-            priority,
-            timeout,
-            reserved_job_id,
-            streaming_type,
-            using,
-            overrides,
-        )
-        .await
-    }
-
-    async fn enqueue_job_with_temp_worker<'a>(
-        &'a self,
-        meta: Arc<HashMap<String, String>>,
-        worker_data: WorkerData,
-        args: Vec<u8>,
-        uniq_key: Option<String>,
-        run_after_time: i64,
-        priority: i32,
-        timeout: u64,
-        reserved_job_id: Option<JobId>,
-        streaming_type: StreamingType,
-        with_random_name: bool,
-        using: Option<String>,
-        overrides: Option<JobExecutionOverrides>,
-    ) -> Result<(
-        JobId,
-        Option<JobResult>,
-        Option<BoxStream<'static, ResultOutputItem>>,
-    )> {
-        let wid = self
-            .worker_app()
-            .create_temp(worker_data.clone(), with_random_name)
-            .await?;
-        let worker = Worker {
-            id: Some(wid),
-            data: Some(worker_data),
-        };
-        self.enqueue_job_with_worker(
-            meta,
-            &worker,
-            args,
-            uniq_key,
-            run_after_time,
-            priority,
-            timeout,
-            reserved_job_id,
-            streaming_type,
-            using,
-            overrides,
-        )
-        .await
-    }
-    async fn load_worker(&self, worker_id: &WorkerId, timeout_ms: Option<u64>) -> Result<bool> {
-        let Some(Worker {
-            id: Some(_),
-            data: Some(w),
-        }) = self.worker_app().find(worker_id).await?
-        else {
-            return Err(JobWorkerError::WorkerNotFound(format!(
-                "worker not found: {}",
-                worker_id.value
-            ))
-            .into());
-        };
-        let job_id = JobId {
-            value: self.id_generator().generate_id()?,
-        };
-        let job = super::build_load_job(job_id, worker_id, timeout_ms);
-        // Drive the load on the worker side and wait for its Direct response.
-        self.enqueue_job_sync_enqueue_only(&job, &w, true, PendingStatusPublication::Retry)
-            .await?;
-        let total_timeout = job.data.as_ref().map(|d| d.timeout).filter(|t| *t > 0);
-        let (result, _stream) = self
-            ._wait_job_for_direct_response(&job_id, total_timeout, false)
-            .await?;
-        super::load_result_to_outcome(worker_id, Some(result))
-    }
-
-    async fn enqueue_job<'a>(
-        &'a self,
-        metadata: Arc<HashMap<String, String>>,
-        worker_id: Option<&'a WorkerId>,
-        worker_name: Option<&'a String>,
-        args: Vec<u8>,
-        uniq_key: Option<String>,
-        run_after_time: i64,
-        priority: i32,
-        timeout: u64,
-        reserved_job_id: Option<JobId>,
-        streaming_type: StreamingType,
-        using: Option<String>,
-        overrides: Option<JobExecutionOverrides>,
-    ) -> Result<(
-        JobId,
-        Option<JobResult>,
-        Option<BoxStream<'static, ResultOutputItem>>,
-    )> {
-        let worker_res = if let Some(id) = worker_id {
-            self.worker_app().find(id).await?
-        } else if let Some(name) = worker_name {
-            self.worker_app().find_by_name(name).await?
-        } else {
-            return Err(JobWorkerError::WorkerNotFound(
-                "worker_id or worker_name is required".to_string(),
-            )
-            .into());
-        };
-        if let Some(ref w) = worker_res {
-            self.enqueue_job_with_worker(
-                metadata,
-                w,
-                args,
-                uniq_key,
-                run_after_time,
-                priority,
-                timeout,
-                reserved_job_id,
-                streaming_type,
-                using,
-                overrides,
-            )
-            .await
-        } else {
-            Err(JobWorkerError::WorkerNotFound(format!("name: {:?}", worker_name)).into())
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn enqueue_job_with_channel<'a>(
-        &'a self,
-        metadata: Arc<HashMap<String, String>>,
-        worker: Worker,
-        args: Vec<u8>,
-        uniq_key: Option<String>,
-        run_after_time: i64,
-        priority: i32,
-        timeout: u64,
-        reserved_job_id: Option<JobId>,
-        streaming_type: StreamingType,
-        using: Option<String>,
-        overrides: Option<JobExecutionOverrides>,
+        client_stream: bool,
     ) -> Result<(JobId, super::ChannelJobResultFuture)> {
         let Worker {
             id: Some(wid),
@@ -708,7 +300,13 @@ impl JobApp for RdbChanJobAppImpl {
 
         let request_streaming = streaming_type != StreamingType::None;
         self.worker_app()
-            .check_worker_data_streaming(&wid, &w, request_streaming, None, using.as_deref())
+            .check_worker_data_streaming(
+                &wid,
+                &w,
+                request_streaming,
+                Some(client_stream),
+                using.as_deref(),
+            )
             .await?;
         let resolved = resolve_and_validate_job_params(&w, overrides.as_ref())?;
 
@@ -746,6 +344,7 @@ impl JobApp for RdbChanJobAppImpl {
                     streaming_type,
                     using,
                     overrides,
+                    client_stream,
                 )
                 .await?;
             return Ok((
@@ -819,6 +418,505 @@ impl JobApp for RdbChanJobAppImpl {
             result_subscription_abort_handle,
         );
         Ok((job_id, fut))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_with_worker(
+        &self,
+        metadata: Arc<HashMap<String, String>>,
+        worker: &Worker,
+        args: Vec<u8>,
+        uniq_key: Option<String>,
+        run_after_time: i64,
+        priority: i32,
+        timeout: u64,
+        reserved_job_id: Option<JobId>,
+        streaming_type: StreamingType,
+        using: Option<String>,
+        overrides: Option<JobExecutionOverrides>,
+        client_stream: bool,
+    ) -> Result<(
+        JobId,
+        Option<JobResult>,
+        Option<BoxStream<'static, ResultOutputItem>>,
+    )> {
+        if let Worker {
+            id: Some(wid),
+            data: Some(w),
+        } = worker
+        {
+            // Client-streaming methods are accepted only from
+            // EnqueueWithClientStream, the one path that feeds them input.
+            // The worker data is already resolved, so validate against it directly
+            // instead of re-fetching the worker from the store.
+            let request_streaming = streaming_type != StreamingType::None;
+            self.worker_app()
+                .check_worker_data_streaming(
+                    wid,
+                    w,
+                    request_streaming,
+                    Some(client_stream),
+                    using.as_deref(),
+                )
+                .await?;
+
+            let resolved = resolve_and_validate_job_params(w, overrides.as_ref())?;
+            let job_data = JobData {
+                worker_id: Some(*wid),
+                args,
+                uniq_key,
+                enqueue_time: datetime::now_millis(),
+                grabbed_until_time: None,
+                run_after_time,
+                retried: 0u32,
+                priority,
+                timeout,
+                streaming_type: streaming_type as i32,
+                using,
+                overrides,
+            };
+            // TODO validate argument types
+            // self.validate_worker_and_job_args(w, job_data.args.as_ref())?;
+            // cannot wait for direct response
+            if run_after_time > 0 && resolved.response_type == ResponseType::Direct as i32 {
+                return Err(JobWorkerError::InvalidParameter(format!(
+                    "run_after_time must be 0 for worker response_type=Direct: {:?}",
+                    job_data
+                ))
+                .into());
+            }
+            let jid = reserved_job_id.unwrap_or(JobId {
+                value: self.id_generator().generate_id()?,
+            });
+            // job fetched by rdb (periodic job) should be positive run_after_time
+            let data = if (w.periodic_interval > 0 || w.queue_type == QueueType::DbOnly as i32)
+                && job_data.run_after_time == 0
+            {
+                // make job_data.run_after_time datetime::now_millis() and create job by db
+                JobData {
+                    run_after_time: datetime::now_millis(), // set now millis
+                    ..job_data
+                }
+            } else {
+                job_data
+            };
+            if resolved.response_type == ResponseType::Direct as i32 {
+                // use chan only for direct response (not restore)
+                // TODO create backup for queue_type == RdbChan ?
+                let job = Job {
+                    id: Some(jid),
+                    data: Some(data.to_owned()),
+                    metadata: (*metadata).clone(),
+                };
+
+                let result = self
+                    .enqueue_job_sync(&job, w, PendingStatusPublication::NewEnqueue)
+                    .await?;
+
+                // Async RDB indexing for Direct response jobs
+                self.index_job_status_async(
+                    jid,
+                    JobProcessingStatus::Pending,
+                    *wid,
+                    w.channel.clone(),
+                    priority,
+                    data.enqueue_time,
+                    request_streaming,
+                    resolved.broadcast_results,
+                );
+
+                Ok(result)
+            } else if w.periodic_interval > 0 || self.is_run_after_job_data(&data) {
+                let job = Job {
+                    id: Some(jid),
+                    data: Some(data.clone()),
+                    metadata: (*metadata).clone(),
+                };
+                // enqueue rdb only
+                if self.rdb_job_repository().create(&job).await? {
+                    publish_rdb_job_pending(
+                        self.rdb_job_repository(),
+                        self.job_processing_status_repository().as_ref(),
+                        jid,
+                        w.periodic_interval > 0,
+                    )
+                    .await?;
+
+                    // Async RDB indexing for periodic/scheduled jobs
+                    self.index_job_status_async(
+                        jid,
+                        JobProcessingStatus::Pending,
+                        *wid,
+                        w.channel.clone(),
+                        priority,
+                        data.enqueue_time,
+                        request_streaming,
+                        resolved.broadcast_results,
+                    );
+
+                    Ok((jid, None, None))
+                } else {
+                    Err(
+                        JobWorkerError::RuntimeError(format!("cannot create record: {:?}", job))
+                            .into(),
+                    )
+                }
+            } else {
+                // normal job
+                let job = Job {
+                    id: Some(jid),
+                    data: Some(data.clone()),
+                    metadata: (*metadata).clone(),
+                };
+                if w.queue_type == QueueType::WithBackup as i32 {
+                    // instant job (store rdb for backup, and enqueue to chan)
+                    match self.rdb_job_repository().create(&job).await {
+                        Ok(_id) => {
+                            let result = self
+                                .enqueue_job_sync(
+                                    &job,
+                                    w,
+                                    PendingStatusPublication::NewEnqueueWithBackup,
+                                )
+                                .await?;
+
+                            // Async RDB indexing for WithBackup jobs
+                            self.index_job_status_async(
+                                jid,
+                                JobProcessingStatus::Pending,
+                                *wid,
+                                w.channel.clone(),
+                                priority,
+                                data.enqueue_time,
+                                request_streaming,
+                                resolved.broadcast_results,
+                            );
+
+                            Ok(result)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else if w.queue_type == QueueType::DbOnly as i32 {
+                    // use only rdb queue
+                    let created = self.rdb_job_repository().create(&job).await?;
+                    if created {
+                        // Async RDB indexing for DbOnly jobs
+                        self.index_job_status_async(
+                            jid,
+                            JobProcessingStatus::Pending,
+                            *wid,
+                            w.channel.clone(),
+                            priority,
+                            data.enqueue_time,
+                            request_streaming,
+                            resolved.broadcast_results,
+                        );
+
+                        Ok((job.id.unwrap(), None, None))
+                    } else {
+                        // storage error?
+                        Err(JobWorkerError::RuntimeError(format!(
+                            "cannot create record: {:?}",
+                            job
+                        ))
+                        .into())
+                    }
+                } else {
+                    // instant job (enqueue to chan only)
+                    let result = self
+                        .enqueue_job_sync(&job, w, PendingStatusPublication::NewEnqueue)
+                        .await?;
+
+                    // Async RDB indexing for Normal (chan-only) jobs
+                    self.index_job_status_async(
+                        jid,
+                        JobProcessingStatus::Pending,
+                        *wid,
+                        w.channel.clone(),
+                        priority,
+                        data.enqueue_time,
+                        request_streaming,
+                        resolved.broadcast_results,
+                    );
+
+                    Ok(result)
+                }
+            }
+        } else {
+            Err(JobWorkerError::WorkerNotFound(format!(
+                "illegal worker structure with empty: {:?}",
+                worker
+            ))
+            .into())
+        }
+    }
+}
+
+#[async_trait]
+impl JobCancellationLifecycle for RdbChanJobAppImpl {
+    async fn broadcast_cancelled_job(&self, id: &JobId) -> Result<()> {
+        self.broadcast_job_cancellation(id).await
+    }
+
+    async fn remove_pending_rdb_queue_entry(
+        &self,
+        id: &JobId,
+    ) -> Result<PendingCancellationDisposition> {
+        // RDB dispatch does not yet claim the live status before execution.
+        // Removing the queued row prevents a cancelled job from being fetched.
+        // RDB-only jobs finalize below; backup jobs retain CANCELLING for chan delivery.
+        remove_pending_rdb_job(self.rdb_job_repository(), self.worker_app(), id, |job| {
+            self.is_run_after_job(job)
+        })
+        .await
+    }
+
+    async fn cancel_unpublished_rdb_job(&self, id: &JobId) -> Result<bool> {
+        let removed =
+            remove_unpublished_rdb_job(self.rdb_job_repository(), self.worker_app(), id, |job| {
+                self.is_run_after_job(job)
+            })
+            .await?;
+        if removed {
+            self.cleanup_job(id).await?;
+        }
+        Ok(removed)
+    }
+
+    async fn finish_pending_cancellation(&self, id: &JobId) -> Result<()> {
+        self.cleanup_job(id).await
+    }
+
+    async fn record_cancelling_index(&self, id: &JobId) {
+        if let Some(index_repo) = self.job_status_index_repository.as_ref()
+            && let Err(error) = index_repo
+                .update_status_by_job_id(id, &JobProcessingStatus::Cancelling)
+                .await
+        {
+            tracing::warn!("Failed to index CANCELLING for job {}: {error:?}", id.value);
+        }
+    }
+}
+
+#[async_trait]
+impl JobApp for RdbChanJobAppImpl {
+    async fn enqueue_job_with_worker(
+        &self,
+        metadata: Arc<HashMap<String, String>>,
+        worker: Worker,
+        args: Vec<u8>,
+        uniq_key: Option<String>,
+        run_after_time: i64,
+        priority: i32,
+        timeout: u64,
+        reserved_job_id: Option<JobId>,
+        streaming_type: StreamingType,
+        using: Option<String>,
+        overrides: Option<JobExecutionOverrides>,
+    ) -> Result<(
+        JobId,
+        Option<JobResult>,
+        Option<BoxStream<'static, ResultOutputItem>>,
+    )> {
+        RdbChanJobAppImpl::enqueue_job_with_worker(
+            self,
+            metadata,
+            &worker,
+            args,
+            uniq_key,
+            run_after_time,
+            priority,
+            timeout,
+            reserved_job_id,
+            streaming_type,
+            using,
+            overrides,
+            false,
+        )
+        .await
+    }
+
+    async fn enqueue_job_with_temp_worker<'a>(
+        &'a self,
+        meta: Arc<HashMap<String, String>>,
+        worker_data: WorkerData,
+        args: Vec<u8>,
+        uniq_key: Option<String>,
+        run_after_time: i64,
+        priority: i32,
+        timeout: u64,
+        reserved_job_id: Option<JobId>,
+        streaming_type: StreamingType,
+        using: Option<String>,
+        overrides: Option<JobExecutionOverrides>,
+    ) -> Result<(
+        JobId,
+        Option<JobResult>,
+        Option<BoxStream<'static, ResultOutputItem>>,
+    )> {
+        // The job id is fixed first so that the temp worker records its job.
+        let job_id = reserved_job_id.map_or_else(|| self.generate_job_id(), Ok)?;
+        // As stored, so that the job carries the temp worker's own definition.
+        let worker = self
+            .worker_app()
+            .create_temp(
+                worker_data,
+                TempWorkerJob::new(job_id, timeout, streaming_type),
+            )
+            .await?;
+        self.enqueue_job_with_worker(
+            meta,
+            &worker,
+            args,
+            uniq_key,
+            run_after_time,
+            priority,
+            timeout,
+            Some(job_id),
+            streaming_type,
+            using,
+            overrides,
+            false,
+        )
+        .await
+    }
+    async fn load_worker(&self, worker_id: &WorkerId, timeout_ms: Option<u64>) -> Result<bool> {
+        let Some(Worker {
+            id: Some(_),
+            data: Some(w),
+        }) = self.worker_app().find(worker_id).await?
+        else {
+            return Err(JobWorkerError::WorkerNotFound(format!(
+                "worker not found: {}",
+                worker_id.value
+            ))
+            .into());
+        };
+        let job_id = JobId {
+            value: self.id_generator().generate_id()?,
+        };
+        let job = super::build_load_job(job_id, worker_id, timeout_ms);
+        // Drive the load on the worker side and wait for its Direct response.
+        self.enqueue_job_sync_enqueue_only(&job, &w, true, PendingStatusPublication::Retry)
+            .await?;
+        let total_timeout = job.data.as_ref().map(|d| d.timeout).filter(|t| *t > 0);
+        let (result, _stream) = self
+            ._wait_job_for_direct_response(&job_id, total_timeout, false)
+            .await?;
+        super::load_result_to_outcome(worker_id, Some(result))
+    }
+
+    async fn enqueue_job<'a>(
+        &'a self,
+        metadata: Arc<HashMap<String, String>>,
+        worker_id: Option<&'a WorkerId>,
+        worker_name: Option<&'a String>,
+        args: Vec<u8>,
+        uniq_key: Option<String>,
+        run_after_time: i64,
+        priority: i32,
+        timeout: u64,
+        reserved_job_id: Option<JobId>,
+        streaming_type: StreamingType,
+        using: Option<String>,
+        overrides: Option<JobExecutionOverrides>,
+    ) -> Result<(
+        JobId,
+        Option<JobResult>,
+        Option<BoxStream<'static, ResultOutputItem>>,
+    )> {
+        let worker_res = if let Some(id) = worker_id {
+            self.worker_app().find(id).await?
+        } else if let Some(name) = worker_name {
+            self.worker_app().find_by_name(name).await?
+        } else {
+            return Err(JobWorkerError::WorkerNotFound(
+                "worker_id or worker_name is required".to_string(),
+            )
+            .into());
+        };
+        if let Some(ref w) = worker_res {
+            self.enqueue_job_with_worker(
+                metadata,
+                w,
+                args,
+                uniq_key,
+                run_after_time,
+                priority,
+                timeout,
+                reserved_job_id,
+                streaming_type,
+                using,
+                overrides,
+                false,
+            )
+            .await
+        } else {
+            Err(JobWorkerError::WorkerNotFound(format!("name: {:?}", worker_name)).into())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_with_channel<'a>(
+        &'a self,
+        metadata: Arc<HashMap<String, String>>,
+        worker: Worker,
+        args: Vec<u8>,
+        uniq_key: Option<String>,
+        run_after_time: i64,
+        priority: i32,
+        timeout: u64,
+        reserved_job_id: Option<JobId>,
+        streaming_type: StreamingType,
+        using: Option<String>,
+        overrides: Option<JobExecutionOverrides>,
+    ) -> Result<(JobId, super::ChannelJobResultFuture)> {
+        self.enqueue_job_with_channel_checked(
+            metadata,
+            worker,
+            args,
+            uniq_key,
+            run_after_time,
+            priority,
+            timeout,
+            reserved_job_id,
+            streaming_type,
+            using,
+            overrides,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_with_client_stream<'a>(
+        &'a self,
+        metadata: Arc<HashMap<String, String>>,
+        worker: Worker,
+        args: Vec<u8>,
+        uniq_key: Option<String>,
+        run_after_time: i64,
+        priority: i32,
+        timeout: u64,
+        job_id: JobId,
+        using: Option<String>,
+        overrides: Option<JobExecutionOverrides>,
+    ) -> Result<(JobId, super::ChannelJobResultFuture)> {
+        self.enqueue_job_with_channel_checked(
+            metadata,
+            worker,
+            args,
+            uniq_key,
+            run_after_time,
+            priority,
+            timeout,
+            Some(job_id),
+            StreamingType::Response,
+            using,
+            super::without_retry(overrides),
+            true,
+        )
+        .await
     }
 
     // update (re-enqueue) job with id (chan: retry, rdb: update)
@@ -1547,6 +1645,7 @@ where
         &self,
         job: &Job,
         worker: &WorkerData,
+        pending_status_publication: PendingStatusPublication,
     ) -> Result<(
         JobId,
         Option<JobResult>,
@@ -1558,23 +1657,33 @@ where
             .data
             .as_ref()
             .is_some_and(|data| data.streaming_type != 0);
+        let job_id = job
+            .id
+            .ok_or_else(|| JobWorkerError::InvalidParameter("job id is missing".to_string()))?;
         let prepared = if resolved.response_type == ResponseType::Direct as i32 {
-            let job_id = job
-                .id
-                .ok_or_else(|| JobWorkerError::InvalidParameter("job id is missing".to_string()))?;
-            Some(
-                PreparedDirectResponse::prepare(
-                    self.job_result_pubsub_repository(),
-                    &job_id,
-                    request_streaming,
-                )
-                .await?,
+            match PreparedDirectResponse::prepare(
+                self.job_result_pubsub_repository(),
+                &job_id,
+                request_streaming,
             )
+            .await
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    return Err(abandon_unqueued_job(
+                        self.rdb_job_repository(),
+                        job_id,
+                        pending_status_publication,
+                        error,
+                    )
+                    .await);
+                }
+            }
         } else {
             None
         };
         let job_id = match self
-            .enqueue_job_sync_enqueue_only(job, worker, false, PendingStatusPublication::NewEnqueue)
+            .enqueue_job_sync_enqueue_only(job, worker, false, pending_status_publication)
             .await
         {
             Ok(job_id) => job_id,
@@ -1582,7 +1691,13 @@ where
                 if let Some(prepared) = prepared {
                     prepared.abort().await;
                 }
-                return Err(error);
+                return Err(abandon_unqueued_job(
+                    self.rdb_job_repository(),
+                    job_id,
+                    pending_status_publication,
+                    error,
+                )
+                .await);
             }
         };
         match prepared {
@@ -1926,7 +2041,7 @@ mod tests {
             pubsub_channel_capacity: 128,
             max_channels: 10_000,
             cancel_channel_capacity: 1_000,
-            feed_dispatch_timeout: 5000,
+            feed_retention_seconds: 3600,
         });
         let worker_config = Arc::new(WorkerConfig {
             default_concurrency: 4,
@@ -2023,7 +2138,11 @@ mod tests {
             let worker_for_enqueue = worker_data.clone();
             let enqueue_task = AbortOnDropHandle::new(tokio::spawn(async move {
                 app_for_enqueue
-                    .enqueue_job_sync(&job_for_enqueue, &worker_for_enqueue)
+                    .enqueue_job_sync(
+                        &job_for_enqueue,
+                        &worker_for_enqueue,
+                        PendingStatusPublication::NewEnqueue,
+                    )
                     .await
             }));
             tokio::time::timeout(
@@ -2117,10 +2236,7 @@ mod tests {
         // enqueue, find, complete, find, delete, find
         TEST_RUNTIME.block_on(async {
             let (app, _) = create_test_app(false).await?;
-            let runner_settings =
-                JobqueueAndCodec::serialize_message(&proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                })?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker".to_string(),
                 description: "desc1".to_string(),
@@ -2282,10 +2398,7 @@ mod tests {
         // enqueue, find, complete, find, delete, find
         TEST_RUNTIME.block_on(async {
             let (app, subscriber) = create_test_app(true).await?;
-            let runner_settings =
-                JobqueueAndCodec::serialize_message(&proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                })?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker".to_string(),
                 description: "desc1".to_string(),
@@ -2419,9 +2532,7 @@ mod tests {
     #[test]
     fn test_create_normal_job_complete() -> Result<()> {
         // enqueue, find, complete, find, delete, find
-        let runner_settings = JobqueueAndCodec::serialize_message(&proto::TestRunnerSettings {
-            name: "ls".to_string(),
-        })?;
+        let runner_settings = Vec::<u8>::new();
         let wd = WorkerData {
             name: "testworker".to_string(),
             description: "desc1".to_string(),
@@ -2544,10 +2655,7 @@ mod tests {
         TEST_RUNTIME.block_on(async {
             let (app, _) = create_test_app(false).await?;
             // create command worker with backup queue
-            let runner_settings =
-                JobqueueAndCodec::serialize_message(&proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                })?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker".to_string(),
                 description: "desc1".to_string(),

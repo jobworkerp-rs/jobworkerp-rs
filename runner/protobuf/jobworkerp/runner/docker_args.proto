@@ -85,5 +85,28 @@ message DockerArgs {
     // Ignored when network_disabled is true.
     // Only effective when use_static=false (run mode).
     optional string network_mode = 16;
+
+    // # Stream Timeout (milliseconds)
+    // Upper limit of the whole execution for the `run_stream` and
+    // `run_with_client` methods; when it is exceeded the process is stopped and
+    // the stream ends with a TIMEOUT error.
+    // Must be positive. Unset falls back to DockerRunnerSettings.default_stream_timeout_ms,
+    // and no limit applies when both are unset.
+    // Independent of the job timeout, and not the same as timeout_sec, which only
+    // bounds Docker API calls. Rejected for the `run` method.
+    optional uint64 stream_timeout_ms = 17;
+
+    // # Terminal Rows
+    // Initial number of rows of the terminal of the `run_with_client` method,
+    // set right after the process starts, so earlier output uses the default
+    // size; skipped if the process has already exited. Must be given together
+    // with tty_cols, between 1 and 65535. Rejected for the other methods.
+    optional uint32 tty_rows = 18;
+
+    // # Terminal Columns
+    // Initial number of columns of the terminal of the `run_with_client`
+    // method. Must be given together with tty_rows, between 1 and 65535.
+    // Rejected for the other methods.
+    optional uint32 tty_cols = 19;
 }
 

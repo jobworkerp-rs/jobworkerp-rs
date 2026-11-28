@@ -12,12 +12,23 @@ use jobworkerp_base::{GRPC_ADDR, MAX_FRAME_SIZE, USE_WEB};
 use std::sync::Arc;
 
 pub async fn start_front_server(app_module: Arc<AppModule>, lock: ShutdownLock) -> Result<()> {
-    let res = front::server::start_server(app_module, lock, *GRPC_ADDR, *USE_WEB, *MAX_FRAME_SIZE)
+    let res = async {
+        let grpc_web_origins = front::server::grpc_web_origins_from_env()?;
+        front::server::start_server(
+            app_module,
+            lock,
+            *GRPC_ADDR,
+            *USE_WEB,
+            grpc_web_origins,
+            *MAX_FRAME_SIZE,
+        )
         .await
-        .map_err(|err| {
-            tracing::error!("failed to create server: {:?}", err);
-            err
-        });
+    }
+    .await
+    .map_err(|err| {
+        tracing::error!("failed to create server: {:?}", err);
+        err
+    });
 
     tracing::debug!("server shutdown. res:{:?}", res);
     command_utils::util::tracing::shutdown_tracer_provider();

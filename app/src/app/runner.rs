@@ -12,6 +12,28 @@ use proto::DEFAULT_METHOD_NAME;
 use proto::jobworkerp::data::{RunnerData, RunnerId};
 use std::{collections::HashMap, fmt, future::Future, sync::Arc};
 
+/// Method schema used for a job: unknown method names fall back to the default
+/// method. Enqueue validation and function calls share this so they agree on
+/// which method a request runs.
+pub fn find_method_schema<'a>(
+    rdata: &'a RunnerData,
+    using: Option<&str>,
+) -> Option<&'a proto::jobworkerp::data::MethodSchema> {
+    let schemas = &rdata.method_proto_map.as_ref()?.schemas;
+    let method_name = using.unwrap_or(DEFAULT_METHOD_NAME);
+    schemas.get(method_name).or_else(|| {
+        if method_name != DEFAULT_METHOD_NAME {
+            tracing::debug!(
+                "Schema not found for method '{}', falling back to default",
+                method_name
+            );
+            schemas.get(DEFAULT_METHOD_NAME)
+        } else {
+            None
+        }
+    })
+}
+
 #[async_trait]
 pub trait RunnerApp: fmt::Debug + Send + Sync {
     // load new runner from plugin files and store it

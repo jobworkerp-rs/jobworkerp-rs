@@ -15,6 +15,18 @@ use std::sync::Arc;
 use worker_app::WorkerModules;
 use worker_app::worker::dispatcher::JobDispatcher;
 
+/// The id of the COMMAND runner, registered in every test app.
+pub async fn command_runner_id(app: &AppModule) -> Result<proto::jobworkerp::data::RunnerId> {
+    use anyhow::Context;
+    app.runner_app
+        .find_runner_list(false, None, None)
+        .await?
+        .into_iter()
+        .find(|runner| runner.data.as_ref().is_some_and(|d| d.name == "COMMAND"))
+        .and_then(|runner| runner.id)
+        .context("COMMAND runner must be registered")
+}
+
 /// Handle to a running test worker. Dropping it stops the worker's job
 /// dispatchers; [`shutdown`] also cleans up after them so later tests in the
 /// same process are not affected. Call [`shutdown`] unless the worker lives
@@ -126,6 +138,145 @@ async fn start_test_worker_inner(
         shutdown_send,
         uses_redis,
     })
+}
+
+/// OCI image used by the local SANDBOX end-to-end tests.
+pub const SANDBOX_TEST_IMAGE: &str = "alpine:3.21";
+
+/// Small VM settings for the local SANDBOX end-to-end tests.
+pub fn sandbox_test_settings() -> jobworkerp_runner::jobworkerp::runner::SandboxRunnerSettings {
+    use jobworkerp_runner::jobworkerp::runner::{SandboxRunnerSettings, SandboxVmConfig};
+    SandboxRunnerSettings {
+        vm: Some(SandboxVmConfig {
+            image: Some(SANDBOX_TEST_IMAGE.into()),
+            cpus: Some(1),
+            memory_mib: Some(512),
+            root_disk_mib: Some(1024),
+            ..Default::default()
+        }),
+        allowed_images: vec![SANDBOX_TEST_IMAGE.into()],
+        ..Default::default()
+    }
+}
+
+/// Creates a non-static SANDBOX worker with `sandbox_test_settings` and returns
+/// its ID and unique name. The SANDBOX runner must be in the runner catalog.
+pub async fn create_sandbox_test_worker(
+    app: &AppModule,
+    name_prefix: &str,
+) -> Result<(proto::jobworkerp::data::WorkerId, String)> {
+    use anyhow::Context;
+    use prost::Message;
+    use proto::jobworkerp::data::{ResponseType, WorkerData};
+
+    let runner_id = app
+        .runner_app
+        .find_runner_list(false, None, None)
+        .await?
+        .into_iter()
+        .find(|runner| runner.data.as_ref().is_some_and(|d| d.name == "SANDBOX"))
+        .context("SANDBOX must be visible in the RunnerService FindList catalog")?
+        .id
+        .context("SANDBOX runner ID is missing")?;
+    let name = format!("{name_prefix}_{}", app.job_app.generate_job_id()?.value);
+    let worker_id = app
+        .worker_app
+        .create(&WorkerData {
+            name: name.clone(),
+            runner_id: Some(runner_id),
+            runner_settings: sandbox_test_settings().encode_to_vec(),
+            use_static: false,
+            response_type: ResponseType::Direct as i32,
+            broadcast_results: true,
+            ..Default::default()
+        })
+        .await?;
+    Ok((worker_id, name))
+}
+
+/// Runs one `useStreaming: true` run task in a minimal workflow and returns
+/// the task output, failing on a workflow error or when `timeout` passes
+/// without progress.
+pub async fn run_streaming_task(
+    app: &Arc<AppModule>,
+    run: app_wrapper::workflow::definition::workflow::RunTaskConfiguration,
+    task_name: &str,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value> {
+    use anyhow::Context;
+    use app::app::job::execute::JobExecutorWrapper;
+    use app_wrapper::workflow::{
+        definition::{WorkflowLoader, workflow},
+        execute::{
+            context::{TaskContext, WorkflowContext, WorkflowStatus, WorkflowStreamEvent},
+            task::{NamedTimeouts, StreamTaskExecutorTrait, stream::run::RunStreamTaskExecutor},
+        },
+    };
+    use futures::StreamExt;
+    use serde_json::json;
+
+    let flow = WorkflowLoader::new_local_only()
+        .load_workflow(
+            Some(&format!(
+                "{}/../app-wrapper/test-files/ls-test.yaml",
+                env!("CARGO_MANIFEST_DIR")
+            )),
+            None,
+            false,
+        )
+        .await?;
+    let workflow_context = Arc::new(tokio::sync::RwLock::new(WorkflowContext::new(
+        &flow,
+        Arc::new(json!({})),
+        Arc::new(json!({})),
+        None,
+    )));
+    workflow_context.write().await.status = WorkflowStatus::Running;
+    let run_task = workflow::RunTask {
+        metadata: serde_json::Map::new(),
+        timeout: None,
+        run,
+        export: None,
+        if_: None,
+        checkpoint: false,
+        input: None,
+        output: None,
+        then: None,
+        use_streaming: true,
+    };
+    let executor = RunStreamTaskExecutor::new(
+        workflow_context,
+        Some(timeout),
+        Arc::new(NamedTimeouts::new()),
+        Arc::new(JobExecutorWrapper::new(app.clone())),
+        run_task,
+        Arc::new(std::collections::HashMap::new()),
+    );
+    let task_context = TaskContext::new(
+        None,
+        Arc::new(json!({})),
+        Arc::new(tokio::sync::Mutex::new(Default::default())),
+    );
+    let stream = executor.execute_stream(
+        Arc::new(opentelemetry::Context::new()),
+        Arc::new(task_name.to_string()),
+        task_context,
+    );
+    futures::pin_mut!(stream);
+    let mut output = None;
+    while let Some(event) = tokio::time::timeout(timeout, stream.next())
+        .await
+        .context("workflow stream stalled")?
+    {
+        match event {
+            Ok(WorkflowStreamEvent::StreamingJobCompleted { context, .. }) => {
+                output = Some(context.raw_output.as_ref().clone());
+            }
+            Ok(_) => {}
+            Err(error) => anyhow::bail!("workflow task failed: {error:?}"),
+        }
+    }
+    output.context("task did not complete")
 }
 
 #[cfg(test)]

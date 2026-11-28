@@ -106,7 +106,11 @@ fn apply_output_adapter(
     adapter: Option<ProcessOutputAdapter>,
 ) -> Result<serde_json::Value> {
     if let Some(adapter) = adapter {
-        alias::adapt_process_return_output(output, adapter.return_type, &adapter.input)
+        alias::adapt_process_return_output(
+            alias::unwrap_collected_exit(output),
+            adapter.return_type,
+            &adapter.input,
+        )
     } else {
         Ok(output)
     }
@@ -593,7 +597,8 @@ async fn prepare_streaming_job(
         | workflow::RunTaskConfiguration::Workflow(_) => {
             let normalized =
                 alias::resolve_run_alias::<RunStreamTaskExecutor>(run, &task_context, &expression)
-                    .await?;
+                    .await?
+                    .for_streaming();
             reject_await_false_for_streaming(normalized.await_completion, &task_context).await?;
             let output_adapter = if normalized.produces_process_result() {
                 Some(ProcessOutputAdapter {
@@ -785,16 +790,13 @@ async fn process_stream(
                     item: Some(Item::End(proto::jobworkerp::data::Trailer::default())),
                 }
             }));
-            match runner_spec
+            // An empty output here would silently drop everything the child streamed.
+            let (bytes, _metadata) = runner_spec
                 .collect_stream(Box::pin(chunk_stream), handle.using.as_deref())
                 .await
-            {
-                Ok((bytes, _metadata)) => bytes,
-                Err(e) => {
-                    tracing::warn!("Failed to collect stream for job {}: {:?}", job_id, e);
-                    Vec::new()
-                }
-            }
+                .with_context(|| format!("failed to collect the stream of job {job_id}"))
+                .context(ChildJobStage::Decode)?;
+            bytes
         } else {
             // No runner_spec available - concatenate all chunks as fallback
             // This may not produce semantically correct output for all runner types,
@@ -1073,6 +1075,53 @@ mod tests {
             let error =
                 child_job::to_workflow_error(error, StandardErrorType::Runtime, "failed", None);
             assert_eq!(error.type_.0, StandardErrorType::Timeout.uri(), "{error:?}");
+        });
+    }
+
+    #[test]
+    fn collect_stream_failure_is_a_task_error_not_an_empty_output() {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let app_module = Arc::new(
+                app::module::test::create_rdb_chan_test_app(false, false)
+                    .await
+                    .unwrap(),
+            );
+            let job_executor_wrapper = Arc::new(JobExecutorWrapper::new(app_module));
+            let handle = StreamingJobHandle {
+                job_id: JobId { value: 2 },
+                runner_id: RunnerId { value: 1 },
+                runner_name: "SANDBOX".to_string(),
+                runner_data: proto::jobworkerp::data::RunnerData {
+                    name: "SANDBOX".to_string(),
+                    ..Default::default()
+                },
+                worker_name: None,
+                runner_spec: Some(Box::new(
+                    jobworkerp_runner::runner::sandbox::SandboxRunner::new(),
+                )),
+                using: None,
+                timeout_sec: 5,
+            };
+            let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let guard =
+                crate::workflow::execute::context::ChildJobScope::new_root().guard(handle.job_id);
+            // A chunk the runner cannot decode makes its collect_stream fail.
+            let stream = futures::StreamExt::boxed(futures::stream::iter([
+                proto::jobworkerp::data::ResultOutputItem {
+                    item: Some(proto::jobworkerp::data::result_output_item::Item::Data(
+                        vec![0xff, 0xff, 0xff],
+                    )),
+                },
+                proto::stream_error::normal_end_item(HashMap::new()),
+            ]));
+
+            let result =
+                process_stream(stream, 2, &handle, &job_executor_wrapper, &event_tx, guard).await;
+            let error = result.expect_err("a failed collection must not become an empty output");
+            assert!(
+                format!("{error:#}").contains("collect"),
+                "unexpected error: {error:#}"
+            );
         });
     }
 

@@ -1,10 +1,11 @@
 use anyhow::Result;
+use app::module::background::{BackgroundTasks, ProcessRole};
 use app::module::{AppConfigModule, AppModule};
 use app_wrapper::runner::RunnerFactory;
 use command_utils::util::{self, tracing::LoggingConfig};
 use dotenvy::dotenv;
 use jobworkerp_base::APP_WORKER_NAME;
-use jobworkerp_main::instance::{WorkerInstanceManager, WorkerInstanceManagerConfig};
+use jobworkerp_main::instance::WorkerInstanceManager;
 use jobworkerp_runner::runner::{
     factory::RunnerSpecFactory,
     mcp::{config::McpConfig, proxy::McpServerFactory},
@@ -61,13 +62,15 @@ pub async fn main() -> Result<()> {
     // reload jobs from rdb (if necessary) on start worker
     app_module.on_start_worker().await?;
 
-    // Initialize Worker Instance Registry (worker-only: registration + heartbeat)
-    let instance_manager = WorkerInstanceManager::initialize_with_config(
-        &app_module,
+    // Initialize Worker Instance Registry (registration + heartbeat)
+    let instance_manager =
+        WorkerInstanceManager::initialize(&app_module, shutdown_recv.clone()).await?;
+    // The periodic tasks of this process (see app::module::background).
+    let background_tasks = BackgroundTasks::spawn(
+        app_module.clone(),
+        ProcessRole::Worker,
         shutdown_recv.clone(),
-        WorkerInstanceManagerConfig::worker_only(),
-    )
-    .await?;
+    );
 
     let runner_factory = Arc::new(RunnerFactory::new(
         app_module.clone(),
@@ -94,6 +97,7 @@ pub async fn main() -> Result<()> {
 
     // Send shutdown signal (in case not already sent)
     let _ = shutdown_send.send(true);
+    background_tasks.join().await;
 
     // Unregister worker instance
     if let Err(e) = instance_manager.shutdown().await {

@@ -5,8 +5,9 @@ use jobworkerp_runner::runner::FeedData;
 use proto::jobworkerp::data::JobId;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 use super::FeedPublisher;
 
@@ -16,10 +17,14 @@ use super::FeedPublisher;
 /// pre-registration feeds (e.g. audio chunks for streaming ASR).
 const PENDING_BUFFER_MAX: usize = 1024;
 
+/// Upper limit of the sweep interval, so a long retention still frees
+/// expired entries close to their deadline.
+const MAX_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Per-job state combining the registered sender and the pre-registration
 /// buffer under a single map entry, so that `publish_feed` and `register`
 /// observe a consistent snapshot without a TOCTOU window across two DashMaps.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct JobFeedState {
     /// The runner's sender, once registered.
     sender: Option<mpsc::Sender<FeedData>>,
@@ -32,10 +37,44 @@ struct JobFeedState {
     /// New publishes go to `buffer` (not directly to `sender`) so the drain
     /// task remains the sole writer and order is preserved.
     draining: bool,
-    /// Set once the runner has signalled end-of-stream (via a final feed
-    /// already forwarded). Subsequent publishes are rejected to avoid
-    /// resurrecting a closed stream.
+    /// Set once the feed ended (final forwarded, removed, or its receiver
+    /// gone). The entry is kept as a mark until the retention period passes,
+    /// so late publishes are rejected instead of buffering input nobody reads.
     closed: bool,
+    /// Last publish, registration or close; the retention period counts from here.
+    touched_at: Instant,
+}
+
+impl Default for JobFeedState {
+    fn default() -> Self {
+        Self {
+            sender: None,
+            buffer: VecDeque::new(),
+            draining: false,
+            closed: false,
+            touched_at: Instant::now(),
+        }
+    }
+}
+
+impl JobFeedState {
+    /// Ends the feed, returning the sender so the caller decides when the
+    /// runner observes end-of-input.
+    fn close(&mut self) -> Option<mpsc::Sender<FeedData>> {
+        self.closed = true;
+        self.draining = false;
+        // Release the capacity too: the closed mark is kept for the retention.
+        self.buffer = VecDeque::new();
+        self.touched_at = Instant::now();
+        self.sender.take()
+    }
+
+    /// Unconsumed input or a closed mark older than `retention`. A registered
+    /// open feed belongs to its running job and is never expired.
+    fn expired(&self, now: Instant, retention: Duration) -> bool {
+        (self.closed || self.sender.is_none())
+            && now.saturating_duration_since(self.touched_at) >= retention
+    }
 }
 
 /// In-process feed sender store for Standalone mode.
@@ -54,15 +93,17 @@ struct JobFeedState {
 #[derive(Clone, Debug)]
 pub struct ChanFeedSenderStore {
     states: Arc<DashMap<i64, JobFeedState>>,
-    // Notify waiters when a feed sender is registered for a job
-    feed_ready_notifiers: Arc<DashMap<i64, Arc<Notify>>>,
+    /// How long unconsumed input and closed marks are kept.
+    retention: Duration,
+    sweeper_started: Arc<AtomicBool>,
 }
 
 impl ChanFeedSenderStore {
-    pub fn new() -> Self {
+    pub fn new(retention: Duration) -> Self {
         Self {
             states: Arc::new(DashMap::new()),
-            feed_ready_notifiers: Arc::new(DashMap::new()),
+            retention,
+            sweeper_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -75,6 +116,7 @@ impl ChanFeedSenderStore {
     /// so the drain task remains the single writer and arrival order is
     /// preserved end-to-end.
     pub fn register(&self, job_id: i64, sender: mpsc::Sender<FeedData>) {
+        self.ensure_sweeper();
         // Atomically install the sender into the per-job state. Holding the
         // entry guard across set-up prevents `publish_feed` from observing a
         // partially-initialized state.
@@ -90,6 +132,7 @@ impl ChanFeedSenderStore {
                 false
             } else {
                 state.sender = Some(sender);
+                state.touched_at = Instant::now();
                 let has_buffer = !state.buffer.is_empty();
                 if has_buffer {
                     state.draining = true;
@@ -97,14 +140,6 @@ impl ChanFeedSenderStore {
                 has_buffer
             }
         };
-
-        // Notify any waiting feed forwarder that the sender is now installed.
-        // Even while a drain is in progress, `publish_feed` is safe to call
-        // (it appends to the buffer rather than sending directly), so the
-        // forwarder can be released without waiting for drain completion.
-        if let Some((_, notify)) = self.feed_ready_notifiers.remove(&job_id) {
-            notify.notify_one();
-        }
 
         if needs_drain {
             let states = self.states.clone();
@@ -126,7 +161,7 @@ impl ChanFeedSenderStore {
             let (next, sender) = {
                 let mut entry = match states.get_mut(&job_id) {
                     Some(e) => e,
-                    None => return, // remove() raced; nothing to do.
+                    None => return, // swept; nothing to do.
                 };
                 let state = entry.value_mut();
                 let next = state.buffer.pop_front();
@@ -150,8 +185,6 @@ impl ChanFeedSenderStore {
                     "drain_loop: sender removed for job {}; aborting drain",
                     job_id
                 );
-                // If `remove()` already deleted the entry there is nothing
-                // to clear; otherwise just clear the draining flag.
                 if let Some(mut entry) = states.get_mut(&job_id) {
                     entry.value_mut().draining = false;
                 }
@@ -160,68 +193,32 @@ impl ChanFeedSenderStore {
 
             if let Err(e) = sender.send(feed).await {
                 tracing::warn!("Drained feed send failed for job {}: {:?}", job_id, e);
-                // Receiver gone: discard remaining buffered feeds and remove.
-                states.remove(&job_id);
+                // Receiver gone: discard the remaining feeds and reject later ones.
+                if let Some(mut entry) = states.get_mut(&job_id) {
+                    entry.value_mut().close();
+                }
                 return;
             }
 
             if is_final {
-                // End-of-stream: mark closed and drop the entry. Any later
-                // publish will be rejected by `publish_feed` instead of
-                // resurrecting the stream. If a concurrent `remove()` has
-                // already deleted the entry, skip straight to the no-op
-                // `remove`.
+                // End-of-stream: any residual buffer would be a protocol violation.
                 if let Some(mut entry) = states.get_mut(&job_id) {
-                    let state = entry.value_mut();
-                    state.closed = true;
-                    state.sender = None;
-                    state.draining = false;
-                    // Discard any residual buffer (would be a protocol violation).
-                    state.buffer.clear();
-                    drop(entry);
+                    entry.value_mut().close();
                 }
-                states.remove(&job_id);
                 return;
             }
         }
     }
 
-    /// Remove the sender for a job (cleanup on completion/drop).
-    /// Returns the sender if it was registered. Also discards any pending
-    /// buffer for this job and marks the entry closed so a stray drain task
-    /// or late publish does not resurrect it.
+    /// Ends the feed of a job (completion, or the job ended before its runner
+    /// registered). Returns the sender if one was registered. Discards any
+    /// pending buffer and keeps the entry closed until the retention period
+    /// passes, so a stray drain task or late publish does not resurrect it.
+    /// A job without an entry gets none.
     pub fn remove(&self, job_id: i64) -> Option<mpsc::Sender<FeedData>> {
-        let mut sender = None;
-        if let Some(mut entry) = self.states.get_mut(&job_id) {
-            let state = entry.value_mut();
-            sender = state.sender.take();
-            state.buffer.clear();
-            state.closed = true;
-            state.draining = false;
-        }
-        self.states.remove(&job_id);
-        sender
-    }
-
-    /// Discard any feeds buffered for `job_id` before runner registration.
-    /// Called by the gRPC frontend when the feed forwarder gives up (e.g.
-    /// `wait_for_feed_ready` timed out) so the buffer does not leak.
-    pub fn cleanup_pending(&self, job_id: i64) {
-        if let Some(mut entry) = self.states.get_mut(&job_id) {
-            let state = entry.value_mut();
-            // Only drop if sender is not registered: registered jobs are
-            // owned by the runner and use `remove()` for cleanup.
-            if state.sender.is_none() && !state.buffer.is_empty() {
-                state.buffer.clear();
-                state.closed = true;
-                drop(entry);
-                self.states.remove(&job_id);
-                tracing::debug!(
-                    "ChanFeedSenderStore: discarded pending buffer for job {}",
-                    job_id
-                );
-            }
-        }
+        self.states
+            .get_mut(&job_id)
+            .and_then(|mut entry| entry.value_mut().close())
     }
 
     /// Get a clone of the sender (for tests / inspection).
@@ -232,54 +229,52 @@ impl ChanFeedSenderStore {
             .and_then(|r| r.value().sender.clone())
     }
 
-    /// Wait until a feed channel is registered for the given job_id.
-    /// Returns Ok(()) when feed channel is ready, Err on timeout.
-    pub async fn wait_for_feed_ready(&self, job_id: i64, timeout: Duration) -> Result<()> {
-        // Fast path: already registered
-        if self.sender_registered(job_id) {
-            return Ok(());
-        }
-
-        // Register notifier
-        let notify = Arc::new(Notify::new());
-        self.feed_ready_notifiers.insert(job_id, notify.clone());
-
-        // Double-check after registration to avoid race condition
-        if self.sender_registered(job_id) {
-            self.feed_ready_notifiers.remove(&job_id);
-            return Ok(());
-        }
-
-        // Wait with timeout
-        match tokio::time::timeout(timeout, notify.notified()).await {
-            Ok(()) => {
-                self.feed_ready_notifiers.remove(&job_id);
-                Ok(())
-            }
-            Err(_) => {
-                self.feed_ready_notifiers.remove(&job_id);
-                // Runner never registered: discard any buffered feeds to
-                // avoid leaking memory across abandoned jobs.
-                self.cleanup_pending(job_id);
-                Err(anyhow::anyhow!(
-                    "Feed channel not ready for job {} within {:?}",
-                    job_id,
-                    timeout
-                ))
-            }
-        }
+    /// Drops unconsumed input and closed marks older than the retention period.
+    #[cfg(test)]
+    fn sweep_expired(&self) {
+        sweep_expired_states(&self.states, self.retention);
     }
 
-    fn sender_registered(&self, job_id: i64) -> bool {
-        self.states
-            .get(&job_id)
-            .is_some_and(|r| r.value().sender.is_some())
+    /// Starts the periodic sweep on first use. The task only holds a weak
+    /// reference, so it ends with the store.
+    fn ensure_sweeper(&self) {
+        if self.sweeper_started.load(Ordering::Acquire)
+            || self.sweeper_started.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Retry on the next use from within a runtime.
+            self.sweeper_started.store(false, Ordering::Release);
+            return;
+        };
+        let states = Arc::downgrade(&self.states);
+        let retention = self.retention;
+        runtime.spawn(async move {
+            let mut interval = tokio::time::interval(retention.min(MAX_SWEEP_INTERVAL));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(states) = states.upgrade() else {
+                    return;
+                };
+                sweep_expired_states(&states, retention);
+            }
+        });
     }
+}
+
+fn sweep_expired_states(states: &DashMap<i64, JobFeedState>, retention: Duration) {
+    let now = Instant::now();
+    states.retain(|_, state| !state.expired(now, retention));
 }
 
 impl Default for ChanFeedSenderStore {
     fn default() -> Self {
-        Self::new()
+        Self::new(Duration::from_secs(
+            crate::infra::DEFAULT_FEED_RETENTION_SECONDS,
+        ))
     }
 }
 
@@ -298,6 +293,7 @@ impl FeedPublisher for ChanFeedSenderStore {
             is_final,
         );
         let feed = FeedData { data, is_final };
+        self.ensure_sweeper();
 
         // Decide under the entry guard whether to append to the buffer or to
         // send directly. Doing both lookups inside one DashMap entry closes
@@ -312,6 +308,7 @@ impl FeedPublisher for ChanFeedSenderStore {
                     job_id.value
                 ));
             }
+            state.touched_at = Instant::now();
             // Use the buffer when:
             //   - no sender yet (pre-registration), OR
             //   - a drain task is in flight (so the drain remains the sole
@@ -357,7 +354,7 @@ impl FeedPublisher for ChanFeedSenderStore {
         // Fast path: sender already registered and no drain in flight.
         {
             if let Err(e) = sender.send(feed).await {
-                // Receiver dropped: remove stale entry before returning error
+                // Receiver dropped: close the feed before returning the error
                 self.remove(job_id.value);
                 return Err(anyhow::anyhow!(
                     "Failed to send feed data to job {}: {:?}",
@@ -393,9 +390,20 @@ mod tests {
         }
     }
 
+    /// Polls `cond` until it holds or a deadline passes. The deadline is
+    /// generous because CI runners can delay tokio scheduling by hundreds of
+    /// milliseconds under load.
+    async fn wait_until(cond: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cond() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cond()
+    }
+
     #[tokio::test]
     async fn test_register_get_remove() {
-        let store = ChanFeedSenderStore::new();
+        let store = ChanFeedSenderStore::default();
         let (tx, mut rx) = mpsc::channel::<FeedData>(16);
 
         store.register(42, tx);
@@ -435,7 +443,7 @@ mod tests {
         // and buffers the feed (drained on register). Previously this returned
         // an error, which caused EnqueueWithClientStream to time out the
         // second consecutive call against a busy static runner pool.
-        let store = ChanFeedSenderStore::new();
+        let store = ChanFeedSenderStore::default();
         let job_id = JobId { value: 999 };
         let result = store.publish_feed(&job_id, b"data".to_vec(), false).await;
         assert!(result.is_ok());
@@ -444,7 +452,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remove() {
-        let store = ChanFeedSenderStore::new();
+        let store = ChanFeedSenderStore::default();
         let (tx, _rx) = mpsc::channel::<FeedData>(16);
 
         store.register(1, tx);
@@ -453,8 +461,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_publish_to_dropped_receiver_removes_stale_entry() {
-        let store = ChanFeedSenderStore::new();
+    async fn test_publish_to_dropped_receiver_closes_the_feed() {
+        let store = ChanFeedSenderStore::default();
         let (tx, rx) = mpsc::channel::<FeedData>(16);
 
         store.register(77, tx);
@@ -467,52 +475,8 @@ mod tests {
         let result = store.publish_feed(&job_id, b"data".to_vec(), false).await;
         assert!(result.is_err());
 
-        // Stale entry should be removed
+        // The feed is closed
         assert!(store.get(77).is_none());
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_feed_ready_already_registered() {
-        let store = ChanFeedSenderStore::new();
-        let (tx, _rx) = mpsc::channel::<FeedData>(16);
-        store.register(100, tx);
-
-        // Should return immediately since already registered
-        let result = store
-            .wait_for_feed_ready(100, Duration::from_millis(100))
-            .await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_feed_ready_delayed_registration() {
-        let store = ChanFeedSenderStore::new();
-        let store_clone = store.clone();
-
-        // Spawn delayed registration
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let (tx, _rx) = mpsc::channel::<FeedData>(16);
-            store_clone.register(200, tx);
-        });
-
-        // Should wait and succeed
-        let result = store.wait_for_feed_ready(200, Duration::from_secs(5)).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_feed_ready_timeout() {
-        let store = ChanFeedSenderStore::new();
-
-        // Should timeout since no registration happens
-        let result = store
-            .wait_for_feed_ready(300, Duration::from_millis(50))
-            .await;
-        assert!(result.is_err());
-
-        // Notifier should be cleaned up
-        assert!(!store.feed_ready_notifiers.contains_key(&300));
     }
 
     /// Feeds published before the runner registers must be buffered and
@@ -521,7 +485,7 @@ mod tests {
     /// static runner pool is still occupied by the previous job.
     #[tokio::test]
     async fn test_publish_before_register_buffers_data() {
-        let store = ChanFeedSenderStore::new();
+        let store = ChanFeedSenderStore::default();
         let job_id = JobId { value: 401 };
 
         store
@@ -559,7 +523,7 @@ mod tests {
     /// the runner observes EOF and shuts down its receive loop cleanly.
     #[tokio::test]
     async fn test_publish_before_register_preserves_final_and_removes_sender() {
-        let store = ChanFeedSenderStore::new();
+        let store = ChanFeedSenderStore::default();
         let job_id = JobId { value: 402 };
 
         store
@@ -581,65 +545,17 @@ mod tests {
         assert_eq!(f2.data, b"final");
         assert!(f2.is_final);
 
-        // The drain task removes the sender after `is_final`. Allow it to
-        // run — generous timeout because CI runners can have multi-hundred-ms
-        // tokio scheduling delays under load.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline && store.get(402).is_some() {
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         assert!(
-            store.get(402).is_none(),
+            wait_until(|| store.get(402).is_none()).await,
             "final feed should remove sender after drain"
         );
-    }
-
-    /// `cleanup_pending` discards an orphan buffer when the runner never
-    /// starts (e.g. job cancelled before registration).
-    #[tokio::test]
-    async fn test_cleanup_pending_removes_unused_buffer() {
-        let store = ChanFeedSenderStore::new();
-        let job_id = JobId { value: 403 };
-
-        store
-            .publish_feed(&job_id, b"orphan".to_vec(), false)
-            .await
-            .unwrap();
-        assert!(store.has_state(403));
-
-        store.cleanup_pending(403);
-        assert!(!store.has_state(403));
-
-        // No-op on missing key is safe.
-        store.cleanup_pending(403);
-    }
-
-    /// `wait_for_feed_ready` timing out must also drop the orphan buffer
-    /// so failed-to-start jobs do not leak memory.
-    #[tokio::test]
-    async fn test_wait_for_feed_ready_timeout_clears_pending_buffer() {
-        let store = ChanFeedSenderStore::new();
-        let job_id = JobId { value: 404 };
-
-        store
-            .publish_feed(&job_id, b"orphan".to_vec(), false)
-            .await
-            .unwrap();
-        assert!(store.has_state(404));
-
-        let result = store
-            .wait_for_feed_ready(404, Duration::from_millis(50))
-            .await;
-        assert!(result.is_err());
-        assert!(!store.has_state(404), "timeout should clear pending buffer");
     }
 
     /// Publishing more than `PENDING_BUFFER_MAX` items before registration
     /// must bound memory by dropping the oldest entry rather than failing.
     #[tokio::test]
     async fn test_pending_buffer_overflow_drops_oldest() {
-        let store = ChanFeedSenderStore::new();
+        let store = ChanFeedSenderStore::default();
         let job_id = JobId { value: 405 };
 
         for i in 0..(PENDING_BUFFER_MAX + 5) {
@@ -664,7 +580,7 @@ mod tests {
     /// the final marker — must reach the runner in order.
     #[tokio::test]
     async fn test_concurrent_jobs_second_publishes_before_register() {
-        let store = ChanFeedSenderStore::new();
+        let store = ChanFeedSenderStore::default();
 
         // Job A is already registered (simulating the first streaming job).
         let (tx_a, _rx_a) = mpsc::channel::<FeedData>(16);
@@ -717,7 +633,7 @@ mod tests {
     /// racing the drain task on the channel.
     #[tokio::test]
     async fn test_drain_preserves_order_when_live_publish_races() {
-        let store = ChanFeedSenderStore::new();
+        let store = ChanFeedSenderStore::default();
         let job_id = JobId { value: 700 };
 
         // Pre-register: queue 5 feeds in the buffer.
@@ -750,18 +666,169 @@ mod tests {
         );
     }
 
-    /// `remove` (used on stream completion) must discard the entire per-job
-    /// state, including any buffered feeds that the drain task has not yet
-    /// forwarded — so a later job that happens to reuse the id starts clean.
+    /// Input sent after the feed ended (final delivered or `remove`d) is
+    /// rejected instead of piling up in a new entry that nobody consumes.
+    #[tokio::test]
+    async fn publishes_after_the_feed_ended_are_rejected_without_buffering() {
+        let store = ChanFeedSenderStore::default();
+        let ended_by_final = JobId { value: 801 };
+        let (tx, mut rx) = mpsc::channel::<FeedData>(4);
+        store.register(801, tx);
+        store
+            .publish_feed(&ended_by_final, b"last".to_vec(), true)
+            .await
+            .unwrap();
+        assert!(rx.recv().await.unwrap().is_final);
+        assert!(
+            store
+                .publish_feed(&ended_by_final, b"late".to_vec(), false)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.buffer_len(801), 0);
+
+        let removed = JobId { value: 802 };
+        store
+            .publish_feed(&removed, b"early".to_vec(), false)
+            .await
+            .unwrap();
+        store.remove(802);
+        assert!(
+            store
+                .publish_feed(&removed, b"late".to_vec(), false)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.buffer_len(802), 0);
+    }
+
+    /// The worker discards the feed of every job that ends early, most of
+    /// which never had one; that must not leave entries behind.
+    #[tokio::test]
+    async fn removing_a_job_without_a_feed_creates_no_entry() {
+        let store = ChanFeedSenderStore::default();
+        assert!(store.remove(803).is_none());
+        assert!(!store.has_state(803));
+    }
+
+    /// Input sent after a job ended before any input arrived has no closed
+    /// mark to reject it; it is accepted, never consumed, and swept after
+    /// the retention.
+    #[tokio::test]
+    async fn input_after_ending_a_job_without_a_feed_is_swept_after_the_retention() {
+        let store = ChanFeedSenderStore::new(Duration::from_millis(100));
+        store.remove(804);
+        store
+            .publish_feed(&JobId { value: 804 }, b"late".to_vec(), false)
+            .await
+            .unwrap();
+        assert_eq!(store.buffer_len(804), 1);
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        store.sweep_expired();
+        assert!(!store.has_state(804));
+    }
+
+    /// A runner registering for a feed that already ended (e.g. the same job
+    /// run again) sees the end of input at once instead of waiting forever.
+    #[tokio::test]
+    async fn registering_for_an_ended_feed_ends_the_input_at_once() {
+        let store = ChanFeedSenderStore::default();
+        let (tx, mut rx) = mpsc::channel::<FeedData>(4);
+        store.register(805, tx);
+        store
+            .publish_feed(&JobId { value: 805 }, b"last".to_vec(), true)
+            .await
+            .unwrap();
+        assert!(rx.recv().await.unwrap().is_final);
+
+        let (tx_again, mut rx_again) = mpsc::channel::<FeedData>(4);
+        store.register(805, tx_again);
+        let received = tokio::time::timeout(Duration::from_secs(1), rx_again.recv())
+            .await
+            .expect("the input must end without waiting");
+        assert!(received.is_none());
+    }
+
+    /// When the runner stops receiving while buffered input is being handed
+    /// over, the feed ends so later input is rejected instead of buffered.
+    #[tokio::test]
+    async fn a_failed_hand_over_ends_the_feed() {
+        let store = ChanFeedSenderStore::default();
+        let job_id = JobId { value: 806 };
+        store
+            .publish_feed(&job_id, b"buffered".to_vec(), false)
+            .await
+            .unwrap();
+        let (tx, rx) = mpsc::channel::<FeedData>(4);
+        drop(rx);
+        store.register(job_id.value, tx);
+
+        assert!(wait_until(|| store.get(job_id.value).is_none()).await);
+        assert!(
+            store
+                .publish_feed(&job_id, b"late".to_vec(), false)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.buffer_len(job_id.value), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_unregistered_entries_and_closed_marks_are_swept() {
+        let store = ChanFeedSenderStore::new(Duration::from_millis(100));
+        let unregistered = JobId { value: 811 };
+        store
+            .publish_feed(&unregistered, b"waiting".to_vec(), false)
+            .await
+            .unwrap();
+        store
+            .publish_feed(&JobId { value: 812 }, b"x".to_vec(), false)
+            .await
+            .unwrap();
+        store.remove(812);
+        let (tx, _rx) = mpsc::channel::<FeedData>(4);
+        store.register(813, tx);
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Touched just now, so still within the retention period.
+        let recent = JobId { value: 814 };
+        store
+            .publish_feed(&recent, b"new".to_vec(), false)
+            .await
+            .unwrap();
+        store.sweep_expired();
+
+        assert!(!store.has_state(811), "unregistered input past retention");
+        assert!(!store.has_state(812), "closed mark past retention");
+        assert!(
+            store.has_state(813),
+            "a registered feed is owned by its runner"
+        );
+        assert!(store.has_state(814), "input within retention");
+    }
+
+    #[tokio::test]
+    async fn the_background_sweeper_removes_expired_entries() {
+        let store = ChanFeedSenderStore::new(Duration::from_millis(50));
+        store
+            .publish_feed(&JobId { value: 821 }, b"abandoned".to_vec(), false)
+            .await
+            .unwrap();
+        assert!(wait_until(|| !store.has_state(821)).await);
+    }
+
+    /// `remove` (used on stream completion) must discard the sender and any
+    /// buffered feeds that the drain task has not yet forwarded.
     #[tokio::test]
     async fn test_remove_also_clears_pending() {
-        let store = ChanFeedSenderStore::new();
+        let store = ChanFeedSenderStore::default();
         let job_id = JobId { value: 406 };
 
         // Buffer a feed, then register a sender whose receiver we keep alive
         // but never read from. The drain task will block on send() forever
         // (channel size 1, full after first item). Calling `remove()` must
-        // wipe both the buffer and the sender entry.
+        // drop both the buffer and the sender.
         store
             .publish_feed(&job_id, b"x".to_vec(), false)
             .await
@@ -770,7 +837,7 @@ mod tests {
         store.register(406, tx);
 
         let _ = store.remove(406);
-        assert!(!store.has_state(406), "state must be wiped on remove");
+        assert_eq!(store.buffer_len(406), 0, "buffer must be wiped on remove");
         assert!(store.get(406).is_none());
     }
 }

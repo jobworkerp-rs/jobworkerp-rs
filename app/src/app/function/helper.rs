@@ -200,31 +200,22 @@ pub trait FunctionCallHelper: UseJobExecutor + McpNameConverter + Send + Sync {
         }
     }
 
-    // for LLM_CHAT, mcp proxy
+    // for LLM_CHAT, mcp proxy: runs a worker found by `find_worker_by_name_with_mcp`
     fn handle_worker_call_for_llm<'a>(
         &'a self,
         meta: Arc<HashMap<String, String>>,
-        name: &'a str,
+        worker_data: &'a WorkerData,
+        tool_name_opt: Option<String>,
         arguments: Option<Map<String, Value>>,
         unique_key: Option<String>,
         streaming: bool,
     ) -> impl Future<Output = Result<Value>> + Send + 'a {
         async move {
-            tracing::info!("runner not found, run as worker: {:?}", &name);
-            let request_args = arguments.unwrap_or_default();
-            let (worker_data, tool_name_opt) = self
-                .find_worker_by_name_with_mcp(name)
-                .await
-                .inspect_err(|e| {
-                    tracing::error!("Failed to find worker: {}", e);
-                })?
-                .ok_or_else(|| {
-                    JobWorkerError::WorkerNotFound(format!("worker or method not found: {name}"))
-                })?;
+            tracing::info!("runner not found, run as worker: {:?}", &worker_data.name);
             self.enqueue_temp_worker_with_json(
                 meta,
-                &worker_data,
-                Value::Object(request_args),
+                worker_data,
+                Value::Object(arguments.unwrap_or_default()),
                 unique_key,
                 streaming,
                 tool_name_opt,
@@ -325,7 +316,6 @@ pub trait FunctionCallHelper: UseJobExecutor + McpNameConverter + Send + Sync {
                             (self.timeout_sec() * 1000) as u64,
                             None,
                             StreamingType::None,
-                            !temp_worker_data.use_static,
                             using, // Pass using parameter to job execution (moved here)
                             None,
                         )

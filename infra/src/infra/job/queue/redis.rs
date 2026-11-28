@@ -748,7 +748,7 @@ mod test {
             pubsub_channel_capacity: 128,
             max_channels: 10_000,
             cancel_channel_capacity: 1_000,
-            feed_dispatch_timeout: 5000,
+            feed_retention_seconds: 3600,
         });
         // clear queue before test
         redis_pool
@@ -818,7 +818,7 @@ mod test {
             pubsub_channel_capacity: 128,
             max_channels: 10_000,
             cancel_channel_capacity: 1_000,
-            feed_dispatch_timeout: 5000,
+            feed_retention_seconds: 3600,
         });
         let job_result_pubsub_repository =
             RedisJobResultPubSubRepositoryImpl::new(redis_client, job_queue_config.clone());
@@ -872,7 +872,7 @@ mod test {
             pubsub_channel_capacity: 128,
             max_channels: 10_000,
             cancel_channel_capacity: 1_000,
-            feed_dispatch_timeout: 5000,
+            feed_retention_seconds: 3600,
         });
         let job_result_pubsub_repository =
             RedisJobResultPubSubRepositoryImpl::new(client.clone(), job_queue_config.clone());
@@ -1027,7 +1027,7 @@ mod test {
             pubsub_channel_capacity: 128,
             max_channels: 10_000,
             cancel_channel_capacity: 1_000,
-            feed_dispatch_timeout: 5000,
+            feed_retention_seconds: 3600,
         });
         let job_result_pubsub_repository =
             RedisJobResultPubSubRepositoryImpl::new(redis_client, job_queue_config.clone());

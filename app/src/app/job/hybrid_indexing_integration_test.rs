@@ -52,11 +52,7 @@ mod hybrid_indexing_integration_tests {
                 .redis_job_processing_status_repository
                 .as_ref();
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker_hybrid".to_string(),
                 description: "Hybrid indexing test".to_string(),
@@ -184,11 +180,7 @@ mod hybrid_indexing_integration_tests {
                 .redis_job_processing_status_repository
                 .as_ref();
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "sleep".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker_running_hybrid".to_string(),
                 description: "Test RUNNING cancellation".to_string(),
@@ -311,11 +303,7 @@ mod hybrid_indexing_integration_tests {
             let app_module = create_hybrid_test_app_with_indexing(true).await?;
             let app = &app_module.job_app;
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker_find_hybrid".to_string(),
                 description: "Test find_by_condition".to_string(),
@@ -446,11 +434,7 @@ mod hybrid_indexing_integration_tests {
                 "RDB indexing should be disabled when enable_rdb_indexing=false"
             );
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker_default".to_string(),
                 description: "Test default RDB indexing config".to_string(),

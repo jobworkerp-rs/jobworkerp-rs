@@ -57,14 +57,17 @@ jobs:
         run: bash scripts/init-crate-submodules.sh
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+
+      - name: Install cargo-about
+        uses: sutr-app/portable-binary-release/install-cargo-about@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
 
       - name: Generate license listing
         run: |
           mkdir -p dist
-          bash scripts/generate-license-listing.sh dist/THIRD-PARTY-LICENSES.txt
+          bash scripts/generate-third-party-licenses.sh dist/THIRD-PARTY-LICENSES.txt
 
       - name: Upload license listing
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -85,10 +88,9 @@ jobs:
         include:
           # Linux binaries link glibc dynamically: the PLUGIN runner loads
           # plugins with dlopen, which a static (musl) binary cannot. Building
-          # on Ubuntu 24.04 sets the floor to glibc 2.39, which
-          # verify-server-artifact.sh enforces and README.md documents. Each
-          # is built natively on its architecture so the artifact check can
-          # run it.
+          # on Ubuntu 24.04 sets the floor to glibc 2.39, which the binary
+          # check enforces and README.md documents. Each is built natively on
+          # its architecture so the binary check can run it.
           - name: linux-x86_64
             runs_on: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
@@ -125,10 +127,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends mold
 
       - name: Install protoc
-        run: bash scripts/install-protoc.sh "${RUNNER_TEMP}/protoc"
+        uses: sutr-app/portable-binary-release/install-protoc@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -166,21 +168,48 @@ jobs:
           name: third-party-licenses
           path: licenses
 
-      # COPYFILE_DISABLE keeps macOS tar from adding AppleDouble (._*) files.
-      - name: Verify and package
+      - name: List built binaries
+        id: built
         env:
           TARGET: ${{ matrix.target }}
-          # The matrix name is the platform verify-server-artifact.sh checks.
-          PLATFORM: ${{ matrix.name }}
+        run: |
+          echo "version=${GITHUB_REF_NAME#v}" >>"${GITHUB_OUTPUT}"
+          echo 'files<<EOF' >>"${GITHUB_OUTPUT}"
+          for binary in ${BINARIES}; do
+            echo "target/${TARGET}/release/${binary}" >>"${GITHUB_OUTPUT}"
+          done
+          echo EOF >>"${GITHUB_OUTPUT}"
+
+      # What makes a release unusable on the user's machine. Linux binaries
+      # link glibc dynamically (plugins are loaded with dlopen) but only the C
+      # and C++ runtimes every glibc system provides, no newer than the
+      # documented floor; macOS binaries link only system libraries. Each
+      # binary must report "<name> <release version>".
+      - name: Verify binaries
+        uses: sutr-app/portable-binary-release/verify-binary@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
+        with:
+          files: ${{ steps.built.outputs.files }}
+          kind: executable
+          max-glibc: '2.39'
+          max-glibcxx: '3.4.33'
+          macos-deployment-target: ${{ env.MACOSX_DEPLOYMENT_TARGET }}
+          allowed-deps: >-
+            libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1 libgcc_s.so.1
+            libstdc++.so.6 ld-linux-x86-64.so.2 ld-linux-aarch64.so.1
+            /usr/lib/* /System/Library/*
+          expected-version: ${{ steps.built.outputs.version }}
+
+      # COPYFILE_DISABLE keeps macOS tar from adding AppleDouble (._*) files.
+      - name: Package
+        env:
+          FILES: ${{ steps.built.outputs.files }}
+          TARGET: ${{ matrix.target }}
           COPYFILE_DISABLE: '1'
         run: |
           stage="jobworkerp-${TARGET}"
           mkdir -p "dist/${stage}"
-          for binary in ${BINARIES}; do
-            built="target/${TARGET}/release/${binary}"
-            bash scripts/verify-server-artifact.sh "${built}" "${PLATFORM}" "${GITHUB_REF_NAME#v}"
-            cp "${built}" "dist/${stage}/"
-          done
+          # shellcheck disable=SC2086 # one path per word
+          cp ${FILES} "dist/${stage}/"
           cp LICENSE-MIT LICENSE-APACHE licenses/THIRD-PARTY-LICENSES.txt README.md README_ja.md dot.env "dist/${stage}/"
           tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
           rm -rf "dist/${stage:?}"

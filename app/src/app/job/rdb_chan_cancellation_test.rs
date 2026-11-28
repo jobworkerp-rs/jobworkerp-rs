@@ -32,11 +32,7 @@ mod rdb_chan_cancellation_tests {
                 .memory_job_processing_status_repository
                 .as_ref();
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker".to_string(),
                 description: "desc1".to_string(),
@@ -112,11 +108,7 @@ mod rdb_chan_cancellation_tests {
                 .memory_job_processing_status_repository
                 .as_ref();
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let worker = WorkerData {
                 name: "scheduled_cancellation_worker".to_string(),
                 description: "scheduled cancellation".to_string(),
@@ -323,11 +315,7 @@ mod rdb_chan_cancellation_tests {
                 .memory_job_processing_status_repository
                 .as_ref();
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker_pending".to_string(),
                 description: "test pending deletion".to_string(),

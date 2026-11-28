@@ -14,6 +14,7 @@ use jobworkerp_runner::jobworkerp::runner::{
 };
 use jobworkerp_runner::runner::{
     CollectStreamFuture, FeedData, RunnerSpec, RunnerTrait, cancellation, cancellation_helper,
+    exit_is_failure, stream_collect,
 };
 pub use jobworkerp_runner::{jobworkerp, schema_to_json_string};
 use microsandbox::{NetworkAction, NetworkPolicy};
@@ -28,8 +29,15 @@ use sandbox::{
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+// The sandbox module reaches these through `super`, as it does in the library.
+#[allow(dead_code)]
+#[path = "../src/runner/client_feed.rs"]
+mod client_feed;
 #[path = "../src/runner/sandbox.rs"]
 pub mod sandbox;
+#[allow(dead_code)]
+#[path = "../src/runner/terminal_session.rs"]
+mod terminal_session;
 
 const DEFAULT_METHOD_NAME: &str = "run";
 
@@ -525,6 +533,16 @@ fn exec_output_and_exit_events_keep_raw_bytes_and_exit_metadata() {
     assert_eq!(exit.sandbox_id, "local:41");
 }
 
+fn decode_collected_exit(bytes: &[u8]) -> jobworkerp::runner::SandboxExecExit {
+    match jobworkerp::runner::SandboxExecResult::decode(bytes)
+        .unwrap()
+        .result
+    {
+        Some(SandboxResult::Exit(exit)) => exit,
+        other => panic!("expected a collected exit, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn stream_collection_requires_a_normal_end_and_rejects_error_end() {
     let runner = SandboxRunner::new();
@@ -542,7 +560,11 @@ async fn stream_collection_requires_a_normal_end_and_rejects_error_end() {
     ])
     .boxed();
     let (collected, metadata) = runner.collect_stream(normal, None).await.unwrap();
-    assert_eq!(collected, data);
+    let exit = decode_collected_exit(&collected);
+    assert_eq!(exit.exit_code, 0);
+    assert_eq!(exit.sandbox_id, "local:1");
+    assert_eq!(exit.stdout.as_deref(), Some(""));
+    assert_eq!(exit.stderr.as_deref(), Some(""));
     assert_eq!(metadata.get("trace").map(String::as_str), Some("abc"));
 
     let error_end = stream::iter([ResultOutputItem {
@@ -570,6 +592,39 @@ async fn stream_collection_requires_a_normal_end_and_rejects_error_end() {
     }])
     .boxed();
     assert!(runner.collect_stream(missing_end, None).await.is_err());
+}
+
+#[tokio::test]
+async fn stream_collection_keeps_the_whole_output_for_both_methods() {
+    let runner = SandboxRunner::new();
+    for using in [None, Some("run_with_client")] {
+        let data = |result: jobworkerp::runner::SandboxExecResult| ResultOutputItem {
+            item: Some(Item::Data(result.encode_to_vec())),
+        };
+        let items = stream::iter([
+            data(encode_output_result("stdout", b"line1\n".to_vec())),
+            data(encode_output_result("stderr", b"warn\n".to_vec())),
+            data(encode_output_result("stdout", b"line2\n".to_vec())),
+            data(encode_exit_result(0, Duration::from_millis(5), "local:2")),
+            proto::stream_error::normal_end_item(HashMap::new()),
+        ])
+        .boxed();
+        let (collected, _) = runner.collect_stream(items, using).await.unwrap();
+        let exit = decode_collected_exit(&collected);
+        assert_eq!(exit.stdout.as_deref(), Some("line1\nline2\n"), "{using:?}");
+        assert_eq!(exit.stderr.as_deref(), Some("warn\n"), "{using:?}");
+        assert_eq!(exit.execution_time_ms, 5);
+    }
+}
+
+#[test]
+fn live_stream_exit_item_leaves_collected_output_unset() {
+    let exit = encode_exit_result(0, Duration::from_millis(1), "local:3");
+    let Some(SandboxResult::Exit(exit)) = exit.result else {
+        panic!("expected an exit event");
+    };
+    assert_eq!(exit.stdout, None);
+    assert_eq!(exit.stderr, None);
 }
 
 #[tokio::test]

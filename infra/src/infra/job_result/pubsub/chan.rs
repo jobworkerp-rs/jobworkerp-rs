@@ -491,7 +491,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 11 };
@@ -577,7 +577,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 12 };
@@ -614,7 +614,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let worker_id = WorkerId { value: 1 };
@@ -675,7 +675,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 999 };
@@ -785,7 +785,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 1_000 };
@@ -883,7 +883,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 12345 };
@@ -970,7 +970,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 99999 };
@@ -1054,7 +1054,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 20001 };
@@ -1101,7 +1101,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 20002 };
@@ -1150,7 +1150,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 20003 };
@@ -1211,7 +1211,7 @@ mod test {
                 pubsub_channel_capacity: 128,
                 max_channels: 10_000,
                 cancel_channel_capacity: 1_000,
-                feed_dispatch_timeout: 5000,
+                feed_retention_seconds: 3600,
             }),
         };
         let job_id = JobId { value: 54321 };

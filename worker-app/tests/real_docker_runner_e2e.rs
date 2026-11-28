@@ -112,6 +112,9 @@ fn create_docker_job(image: &str, command: Vec<String>, timeout_ms: u64) -> Job 
         treat_nonzero_as_error: false,
         success_exit_codes: vec![],
         network_mode: None,
+        stream_timeout_ms: None,
+        tty_rows: None,
+        tty_cols: None,
     };
     let args_bytes = ProstMessageCodec::serialize_message(&docker_args).unwrap();
 
@@ -171,7 +174,9 @@ fn create_exec_test_data(image: &str) -> (WorkerData, RunnerData) {
         name: "real_docker_exec_test_worker".to_string(),
         runner_settings: settings_bytes,
         retry_policy: None,
-        channel: Some("test".to_string()),
+        // The hybrid test app configures only the default channel, which the
+        // static runner pool needs.
+        channel: None,
         response_type: ResponseType::NoResult as i32,
         store_success: false,
         store_failure: false,
@@ -206,6 +211,9 @@ fn create_docker_exec_job(command: Vec<String>, timeout_ms: u64) -> Job {
         treat_nonzero_as_error: false,
         success_exit_codes: vec![],
         network_mode: None,
+        stream_timeout_ms: None,
+        tty_rows: None,
+        tty_cols: None,
     };
     let args_bytes = ProstMessageCodec::serialize_message(&docker_args).unwrap();
 

@@ -26,7 +26,7 @@ use infra::infra::{
 use jobworkerp_base::error::JobWorkerError;
 use proto::jobworkerp::data::{
     JobId, JobProcessingStatus, JobResult, JobResultData, JobResultId, ResultOutput, ResultStatus,
-    StorageType, WorkerData, WorkerId,
+    StorageType, StreamingType, WorkerData, WorkerId,
 };
 
 pub mod chan;
@@ -74,6 +74,38 @@ where
     }
 }
 
+/// Record when the job of a temp worker starts running, so that the reaper
+/// can tell a run that went past its timeout from one still within it.
+/// Best effort: the job runs whether or not this is recorded.
+///
+/// Call it before the status claim makes the job RUNNING: from then on, a
+/// start time left by a previous attempt would make the new run look long
+/// past its timeout. A claim that fails leaves the job pending, where the
+/// start time is not used.
+pub(crate) async fn record_temp_worker_start(
+    worker_app: &dyn app::app::worker::WorkerApp,
+    worker_id: &WorkerId,
+    worker_data: &WorkerData,
+    job_data: &proto::jobworkerp::data::JobData,
+) {
+    // The reaper reads the start time only of runs bounded by the timeout:
+    // not unlimited ones, nor streaming ones (the timeout bounds the gaps
+    // between chunks there).
+    let bounded = job_data.timeout > 0 && job_data.streaming_type == StreamingType::None as i32;
+    if !bounded || !app::app::worker::is_temp_worker_name(&worker_data.name) {
+        return;
+    }
+    if let Err(e) = worker_app
+        .mark_temp_started(worker_id, command_utils::util::datetime::now_millis())
+        .await
+    {
+        tracing::warn!(
+            worker_id = worker_id.value,
+            "failed to record the start of a temp worker job: {e:?}"
+        );
+    }
+}
+
 /// Ensures every result that reaches the result processor has an identifier.
 pub fn ensure_job_result_id(
     id_generator: &IdGeneratorWrapper,
@@ -112,13 +144,15 @@ pub trait JobDispatcher:
 {
     /// Clean up job processing status for permanent errors
     ///
-    /// Deletes status from both primary storage and RDB indexing (if enabled).
+    /// Ends the job's feed, and deletes status from both primary storage and
+    /// RDB indexing (if enabled).
     /// Logs appropriate messages based on cleanup success/failure.
     ///
     /// # Arguments
     /// * `job_id` - The job ID to clean up
     /// * `storage_label` - Label for logging (e.g., "redis", "memory")
     async fn cleanup_failed_job_status(&self, job_id: &JobId, storage_label: &str) {
+        self.discard_job_feed(job_id);
         let mut storage_deleted = false;
         let mut rdb_deleted = false;
 
@@ -164,13 +198,20 @@ pub trait JobDispatcher:
         }
     }
 
-    /// Finalize a cancellation result consistently across queue backends.
+    /// Ends the client-streaming input of a job that finishes without running,
+    /// so it is freed now and later input is rejected. Required, so that a new
+    /// dispatcher cannot silently keep feeds of jobs that never run.
+    fn discard_job_feed(&self, job_id: &JobId);
+
+    /// Finalize a cancellation result consistently across queue backends,
+    /// ending the job's feed since the job never runs.
     async fn process_cancelled_dispatch_result(
         &self,
         cancelled_result: JobResult,
         worker_data: &WorkerData,
         job_id: &JobId,
     ) -> Result<JobResult> {
+        self.discard_job_feed(job_id);
         let (result, completion_rx) = self
             .result_processor()
             .process_result(cancelled_result, None, worker_data.clone())
@@ -436,7 +477,9 @@ impl JobDispatcherFactory {
                 // Use the shared ChanFeedSenderStore from AppModule so that
                 // gRPC handler (publish) and runner (register) operate on the same instance.
                 let feed_store = app_module.feed_sender_store.clone().unwrap_or_else(|| {
-                    Arc::new(infra::infra::feed::chan::ChanFeedSenderStore::new())
+                    Arc::new(infra::infra::feed::chan::ChanFeedSenderStore::new(
+                        config_module.job_queue_config.feed_retention(),
+                    ))
                 });
                 Box::new(RdbChanJobDispatcherImpl {
                     rdb_job_dispatcher: RdbJobDispatcherImpl::new(
@@ -485,7 +528,9 @@ impl JobDispatcherFactory {
                         // will have no registered senders from the gRPC side, causing publish_feed
                         // to return "No feed channel registered" errors. To fix this, RDB dispatcher
                         // should use RedisJobDispatcherImpl's Redis-based feed bridge instead.
-                        Arc::new(infra::infra::feed::chan::ChanFeedSenderStore::new()),
+                        Arc::new(infra::infra::feed::chan::ChanFeedSenderStore::new(
+                            config_module.job_queue_config.feed_retention(),
+                        )),
                         worker_instance_session.clone(),
                     ),
                     redis_job_dispatcher: RedisJobDispatcherImpl::new(
@@ -542,6 +587,11 @@ impl UseRdbJobProcessingStatusIndexRepository for HybridJobDispatcherImpl {
 
 #[async_trait]
 impl JobDispatcher for HybridJobDispatcherImpl {
+    // Client-streaming input of Scalable mode goes through Redis.
+    fn discard_job_feed(&self, job_id: &JobId) {
+        self.redis_job_dispatcher.discard_job_feed(job_id);
+    }
+
     fn dispatch_jobs_until(
         &'static self,
         lock: ShutdownLock,
@@ -589,6 +639,11 @@ impl UseRdbJobProcessingStatusIndexRepository for RdbChanJobDispatcherImpl {
 
 #[async_trait]
 impl JobDispatcher for RdbChanJobDispatcherImpl {
+    // Both inner dispatchers share the in-process feed store.
+    fn discard_job_feed(&self, job_id: &JobId) {
+        self.chan_job_dispatcher.discard_job_feed(job_id);
+    }
+
     fn dispatch_jobs_until(
         &'static self,
         lock: ShutdownLock,
@@ -622,6 +677,7 @@ mod tests {
     struct TestDispatcher {
         id_generator: IdGeneratorWrapper,
         status_repository: Arc<MemoryJobProcessingStatusRepository>,
+        discarded_feeds: std::sync::Mutex<Vec<i64>>,
     }
 
     impl TestDispatcher {
@@ -629,6 +685,7 @@ mod tests {
             Self {
                 id_generator: IdGeneratorWrapper::new_mock(),
                 status_repository: Arc::new(MemoryJobProcessingStatusRepository::new()),
+                discarded_feeds: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -664,6 +721,10 @@ mod tests {
 
     #[async_trait]
     impl JobDispatcher for TestDispatcher {
+        fn discard_job_feed(&self, job_id: &JobId) {
+            self.discarded_feeds.lock().unwrap().push(job_id.value);
+        }
+
         fn dispatch_jobs_until(
             &'static self,
             _lock: ShutdownLock,
@@ -685,6 +746,31 @@ mod tests {
             retried: 0,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn a_permanently_failed_job_ends_its_feed() {
+        let dispatcher = TestDispatcher::new();
+        dispatcher
+            .cleanup_failed_job_status(&JobId { value: 31 }, "memory")
+            .await;
+        assert_eq!(*dispatcher.discarded_feeds.lock().unwrap(), vec![31]);
+    }
+
+    #[tokio::test]
+    async fn a_job_cancelled_before_execution_ends_its_feed() {
+        use futures::FutureExt;
+        let dispatcher = TestDispatcher::new();
+        // The test dispatcher has no result processor (it panics); the feed
+        // must be ended before the result is processed.
+        let _ = std::panic::AssertUnwindSafe(dispatcher.process_cancelled_dispatch_result(
+            JobResult::default(),
+            &worker_data(),
+            &JobId { value: 32 },
+        ))
+        .catch_unwind()
+        .await;
+        assert_eq!(*dispatcher.discarded_feeds.lock().unwrap(), vec![32]);
     }
 
     #[test]

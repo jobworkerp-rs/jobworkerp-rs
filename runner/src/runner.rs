@@ -58,6 +58,7 @@ pub type CollectStreamFuture =
 
 pub mod cancellation;
 pub mod cancellation_helper;
+pub(crate) mod client_feed;
 pub mod command;
 pub mod create_workflow;
 pub mod docker;
@@ -76,6 +77,8 @@ pub mod plugins;
 pub mod python;
 pub mod request;
 pub mod sandbox;
+pub mod stream_collect;
+pub(crate) mod terminal_session;
 pub mod timeout_config;
 pub mod workflow_unified;
 
@@ -110,6 +113,46 @@ macro_rules! schema_to_json_string_option {
             }
         }
     }};
+}
+
+/// Method a job asks for. Unset and empty both mean the default method, as in
+/// enqueue validation, so a client sending an empty `using` keeps working.
+pub(crate) fn method_name(using: Option<&str>) -> &str {
+    match using {
+        None | Some("") => proto::DEFAULT_METHOD_NAME,
+        Some(name) => name,
+    }
+}
+
+pub(crate) fn invalid(message: impl Into<String>) -> anyhow::Error {
+    jobworkerp_base::error::JobWorkerError::InvalidParameter(message.into()).into()
+}
+
+/// Waits until `deadline`, or forever when there is none, so an optional
+/// time limit can sit in a `select!`.
+pub(crate) async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => futures::future::pending::<()>().await,
+    }
+}
+
+/// Whether a process exit must be reported as a failure, by the
+/// `treat_nonzero_as_error` / `success_exit_codes` arguments shared by the
+/// process runners. An exit without a code (killed by a signal) is a failure.
+pub fn exit_is_failure(
+    treat_nonzero_as_error: bool,
+    success_exit_codes: &[i32],
+    exit_code: Option<i32>,
+) -> bool {
+    if !treat_nonzero_as_error {
+        return false;
+    }
+    match exit_code {
+        Some(code) if success_exit_codes.is_empty() => code != 0,
+        Some(code) => !success_exit_codes.contains(&code),
+        None => true,
+    }
 }
 
 /// Keeps only the last Data item (or a FinalCollected payload). Shared by
@@ -277,6 +320,15 @@ pub trait RunnerTrait: RunnerSpec + Send + Sync {
         _using: Option<&str>,
     ) -> Option<mpsc::Sender<FeedData>> {
         None
+    }
+
+    /// Whether the worker should not end the stream when no output arrives
+    /// within `JobData.timeout`. Methods that wait for client input go silent
+    /// while the client thinks, so the worker's idle limit would cut them off.
+    /// Separate from `supports_client_stream` because some client-streaming
+    /// plugins rely on the idle limit to end a session whose input stopped.
+    fn skip_stream_idle_timeout(&self, _using: Option<&str>) -> bool {
+        false
     }
 }
 

@@ -1,3 +1,5 @@
+pub mod background;
+
 use crate::app::function::FunctionAppImpl;
 use crate::app::function::function_set::FunctionSetAppImpl;
 use crate::app::job::JobApp;
@@ -192,7 +194,9 @@ impl AppModule {
                     Arc::new(repositories.chan_job_queue_repository.clone());
 
                 let feed_sender_store =
-                    Arc::new(infra::infra::feed::chan::ChanFeedSenderStore::new());
+                    Arc::new(infra::infra::feed::chan::ChanFeedSenderStore::new(
+                        config_module.job_queue_config.feed_retention(),
+                    ));
                 let job_app = Arc::new(RdbChanJobAppImpl::new(
                     config_module.clone(),
                     id_generator.clone(),
@@ -329,9 +333,7 @@ impl AppModule {
                 let feed_publisher: Arc<dyn infra::infra::feed::FeedPublisher> =
                     Arc::new(infra::infra::feed::redis::RedisFeedPublisher::new(
                         repositories.redis_module.redis_client.clone(),
-                        config_module
-                            .job_queue_config
-                            .feed_dispatch_timeout_duration(),
+                        config_module.job_queue_config.feed_retention(),
                     ));
                 let job_app = Arc::new(HybridJobAppImpl::new(
                     config_module.clone(),
@@ -405,6 +407,7 @@ impl AppModule {
     pub async fn on_start_all_in_one(&self) -> Result<()> {
         self.load_runner().await?;
         self.reload_jobs_from_rdb_with_config().await?;
+        self.warn_temp_named_persistent_workers().await;
         Ok(())
     }
     // call on start worker binary main
@@ -416,7 +419,44 @@ impl AppModule {
     // call on start grpc-front binary main
     pub async fn on_start_front(&self) -> Result<()> {
         self.load_runner().await?;
+        self.warn_temp_named_persistent_workers().await;
         Ok(())
+    }
+    /// Persistent workers created before the temp worker name prefix was
+    /// reserved can no longer be updated under their name. Reported once at
+    /// startup; startup goes on.
+    async fn warn_temp_named_persistent_workers(&self) {
+        let workers = match self
+            .worker_app
+            .find_list(
+                vec![],
+                None,
+                None,
+                None,
+                // A prefix match in the RDB; the names are checked again below.
+                Some(crate::app::worker::TEMP_WORKER_NAME_PREFIX.to_string()),
+                None,
+                vec![],
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(workers) => workers,
+            Err(e) => {
+                tracing::warn!("failed to check worker names: {:?}", e);
+                return;
+            }
+        };
+        for (id, name) in crate::app::worker::temp_named_workers(&workers) {
+            tracing::warn!(
+                "worker {name} (id={id}) uses the name prefix {:?} reserved for temporary workers \
+                 and cannot be updated. Create a worker under another name and move its jobs \
+                 to it before deleting this one: deleting it drops its waiting jobs, periodic \
+                 ones included.",
+                crate::app::worker::TEMP_WORKER_NAME_PREFIX
+            );
+        }
     }
     async fn load_runner(&self) -> Result<()> {
         self.runner_app.load_runner().await?;
@@ -429,37 +469,6 @@ impl AppModule {
 
     pub fn job_processing_status_repository(&self) -> Arc<dyn JobProcessingStatusRepository> {
         self.repositories.job_processing_status_repository()
-    }
-
-    /// Start JobStatusCleanupTask if RDB indexing is enabled
-    ///
-    /// This should be called from main binary (worker or all-in-one) after AppModule creation.
-    /// Returns JoinHandle if cleanup task was spawned, None if RDB indexing is disabled.
-    pub fn start_job_status_cleanup_task(
-        &self,
-        shutdown_recv: tokio::sync::watch::Receiver<bool>,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        use infra::infra::job::status::cleanup::JobStatusCleanupTask;
-        use jobworkerp_base::job_status_config::JobStatusConfig;
-
-        // Only start cleanup task if RDB indexing is enabled
-        if let Some(rdb_module) = self.repositories.rdb_module.as_ref()
-            && let Some(index_repo) = &rdb_module.rdb_job_processing_status_index_repository
-        {
-            let config = JobStatusConfig::from_env();
-            let task =
-                JobStatusCleanupTask::new(Arc::clone(index_repo), config.cleanup_interval_hours);
-            let handle = task.spawn(shutdown_recv);
-            tracing::info!(
-                cleanup_interval_hours = config.cleanup_interval_hours,
-                retention_hours = config.retention_hours,
-                "JobStatusCleanupTask started"
-            );
-            return Some(handle);
-        }
-
-        tracing::debug!("JobStatusCleanupTask not started (RDB indexing disabled)");
-        None
     }
 }
 
@@ -706,7 +715,7 @@ pub mod test {
         let feed_publisher: Arc<dyn infra::infra::feed::FeedPublisher> =
             Arc::new(infra::infra::feed::redis::RedisFeedPublisher::new(
                 repositories.redis_module.redis_client.clone(),
-                app_config.job_queue_config.feed_dispatch_timeout_duration(),
+                app_config.job_queue_config.feed_retention(),
             ));
         Ok(AppModule::new(
             app_config,
@@ -775,7 +784,7 @@ pub mod test {
             pubsub_channel_capacity: 128,
             max_channels: 10_000,
             cancel_channel_capacity: 1_000,
-            feed_dispatch_timeout: 5000,
+            feed_retention_seconds: 3600,
         });
 
         let worker_config = Arc::new(WorkerConfig {
@@ -822,7 +831,9 @@ pub mod test {
             )),
         });
 
-        let feed_sender_store = Arc::new(infra::infra::feed::chan::ChanFeedSenderStore::new());
+        let feed_sender_store = Arc::new(infra::infra::feed::chan::ChanFeedSenderStore::new(
+            job_queue_config.feed_retention(),
+        ));
         let job_app = Arc::new(RdbChanJobAppImpl::new(
             config_module.clone(),
             id_generator.clone(),

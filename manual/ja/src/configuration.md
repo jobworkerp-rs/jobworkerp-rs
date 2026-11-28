@@ -46,9 +46,11 @@ MySQL は手動適用です。復旧用スキーマ追加前の既存 MySQL に�
 | **ストレージ設定** | STORAGE_TYPE | Standalone: 単一インスタンス、Scalable: 複数インスタンス | Standalone |
 | | JOB_QUEUE_EXPIRE_JOB_RESULT_SECONDS | worker.broadcast_results=trueの場合の完了済み結果の保持期間。アクティブな結果ストリームおよびDirect応答の待機上限には使用しない | 86400（dot.envでは3600を推奨） |
 | | JOB_QUEUE_FETCH_INTERVAL | rdbに格納されたjobの定期fetch間隔 | 1000 |
+| | JOB_QUEUE_FEED_RETENTION_SECONDS | client streaming の入力の保持期間（秒）。0 は既定値、上限は 31536000（1 年）。詳しくは[ストリーミング](streaming.md)の client streaming の節を参照 | 3600 |
 | | STORAGE_RESTORE_AT_STARTUP | クラッシュ後のジョブ復旧フラグ | false |
 | **GRPC設定** | GRPC_ADDR | grpcサーバアドレス:ポート | 0.0.0.0:9000 |
 | | USE_GRPC_WEB | grpcサーバでgRPC webを利用するか(boolean) | false |
+| | GRPC_WEB_ALLOWED_ORIGINS | ブラウザからgRPC-Webを呼び出せるオリジン(CORS)のカンマ区切りリスト。`*`で全オリジン許可(開発用のみ)。未設定の場合は他オリジンからのアクセスを許可しない。USE_GRPC_WEBがtrueのときのみ有効 | (未設定) |
 | | AUTH_TOKEN | 設定時、保護対象 gRPC RPC で `jobworkerp-auth` metadata として要求されるトークン | - |
 | **機能有効化** | MCP_ENABLED | MCPサーバーモードの有効化 (all-in-oneモード時) | false |
 | | MCP_ADDR | MCPサーバーバインドアドレス | 127.0.0.1:8000 |
@@ -62,6 +64,7 @@ MySQL は手動適用です。復旧用スキーマ追加前の既存 MySQL に�
 | | WORKER_INSTANCE_HEARTBEAT_INTERVAL_SEC | ハートビート間隔 | 30 |
 | | WORKER_INSTANCE_TIMEOUT_SEC | 非アクティブタイムアウト (Scalableモードのみ) | 90 |
 | | WORKER_INSTANCE_CLEANUP_INTERVAL_SEC | クリーンアップ間隔（秒） | 300 |
+| **一時ワーカー設定** | TEMP_WORKER_REAP_INTERVAL_SEC | 正常に終わらなかったジョブ（enqueue の失敗、ワーカープロセスの異常終了など）が残した一時ワーカーを削除する間隔（秒）。0 で無効。grpc-front、all-in-one、MCP サーバー、AG-UI サーバーで動く。ジョブがもう存在しないときは max(間隔, 300) 秒後に、ジョブの実行が timeout を過ぎたときは max(間隔, 300, WORKER_INSTANCE_TIMEOUT_SEC + 2 × WORKER_INSTANCE_CLEANUP_INTERVAL_SEC + 5) 秒後に削除する。後者は timeout 0 のジョブとストリーミングのジョブには適用しない | 600 |
 | **ワークフロー設定** | WORKFLOW_TASK_DEFAULT_TIMEOUT_SEC | `timeout` 未指定の run/call タスクに適用するデフォルトタイムアウト（秒）。タスクの期限と子ジョブの job timeout の両方に使われる。他の種類のタスクには適用されない | None（制限なし）。0 も制限なし |
 | | WORKFLOW_CHECKPOINT_EXPIRE_SEC | チェックポイント有効期限（秒） | None（制限なし）。dot.envでは86400を設定例として記載 |
 | | WORKFLOW_CHECKPOINT_MAX_COUNT | チェックポイント最大保持数 | None（制限なし）。dot.envでは100000を設定例として記載 |

@@ -193,3 +193,108 @@ impl WorkerInstanceService for WorkerInstanceGrpcImpl {
         Ok(Response::new(FindInstanceChannelListResponse { channels }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::jobworkerp::data::{ChannelConfig, WorkerInstanceData};
+    use app::module::test::create_rdb_chan_test_app;
+    use command_utils::util::datetime;
+    use infra_utils::infra::test::TEST_RUNTIME;
+
+    async fn standalone_service() -> (WorkerInstanceGrpcImpl, Arc<AppModule>) {
+        let app_module = Arc::new(create_rdb_chan_test_app(true, false).await.unwrap());
+        (WorkerInstanceGrpcImpl::new(app_module.clone()), app_module)
+    }
+
+    // Registers the way worker-main does at startup: through its own call to
+    // worker_instance_repository(), separate from the service's calls.
+    async fn register_instance(app_module: &AppModule, id: WorkerInstanceId) {
+        let now = datetime::now_millis();
+        app_module
+            .repositories
+            .worker_instance_repository()
+            .upsert(
+                &id,
+                &WorkerInstanceData {
+                    ip_address: "192.168.1.10".to_string(),
+                    hostname: Some("standalone-host".to_string()),
+                    channels: vec![
+                        ChannelConfig {
+                            name: "".to_string(),
+                            concurrency: 4,
+                        },
+                        ChannelConfig {
+                            name: "gpu".to_string(),
+                            concurrency: 1,
+                        },
+                    ],
+                    registered_at: now,
+                    last_heartbeat: now,
+                    rdb_status_index_recovery_version: 0,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn standalone_service_reports_the_registered_instance() {
+        TEST_RUNTIME.block_on(async {
+            let (service, app_module) = standalone_service().await;
+            let id = WorkerInstanceId { value: 90001 };
+            register_instance(&app_module, id).await;
+
+            let count = service
+                .count(tonic::Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!((count.total, count.active), (1, 1));
+
+            let found = service
+                .find(tonic::Request::new(id))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(found.id, Some(id));
+            assert_eq!(
+                found.data.and_then(|data| data.hostname).as_deref(),
+                Some("standalone-host")
+            );
+
+            let mut channels = service
+                .find_channel_list(tonic::Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .channels;
+            channels.sort_by(|a, b| a.name.cmp(&b.name));
+            let summary: Vec<_> = channels
+                .iter()
+                .map(|c| (c.name.as_str(), c.total_concurrency, c.active_instances))
+                .collect();
+            assert_eq!(summary, vec![("[default]", 4, 1), ("gpu", 1, 1)]);
+        })
+    }
+
+    #[test]
+    fn standalone_service_without_registration_is_empty() {
+        TEST_RUNTIME.block_on(async {
+            let (service, _app_module) = standalone_service().await;
+
+            let count = service
+                .count(tonic::Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!((count.total, count.active), (0, 0));
+
+            let status = service
+                .find(tonic::Request::new(WorkerInstanceId { value: 90002 }))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::NotFound);
+        })
+    }
+}

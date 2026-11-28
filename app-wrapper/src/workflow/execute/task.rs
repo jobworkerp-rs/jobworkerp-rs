@@ -2997,7 +2997,7 @@ mod executor_behavior_tests {
             }));
             let executor = executor_for(task, None).await;
             executor.workflow_context.write().await.log_secret_values =
-                Arc::from(vec!["tok-secret-1234".to_string()]);
+                vec!["tok-secret-1234".to_string()].into();
             let parent = TaskContext::new(
                 None,
                 Arc::new(serde_json::json!({ "token": "tok-secret-1234" })),

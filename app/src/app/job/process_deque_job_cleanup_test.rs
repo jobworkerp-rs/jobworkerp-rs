@@ -252,11 +252,7 @@ mod process_deque_job_cleanup_tests {
                 .as_ref();
 
             // Create a valid worker first
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker_cleanup".to_string(),
                 description: "Worker for cleanup test".to_string(),
@@ -362,11 +358,7 @@ mod process_deque_job_cleanup_tests {
                 .expect("RDB indexing should be enabled");
 
             // Create worker and enqueue job
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker_rdb_cleanup".to_string(),
                 description: "Worker for RDB cleanup test".to_string(),

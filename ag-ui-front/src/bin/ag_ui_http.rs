@@ -32,6 +32,7 @@ use ag_ui_front::{
     InMemoryEventStore, InMemorySessionManager, RedisEventStore, RedisSessionManager, ServerConfig,
 };
 use anyhow::Result;
+use app::module::background::{BackgroundTasks, ProcessRole};
 use app::module::{AppConfigModule, AppModule};
 use app_wrapper::modules::AppWrapperModule;
 use command_utils::util::shutdown;
@@ -90,6 +91,8 @@ async fn main() -> Result<()> {
 
     // Start app services
     app_module.on_start_all_in_one().await?;
+    // The periodic tasks of this process (see app::module::background).
+    let background_tasks = BackgroundTasks::spawn_owned(app_module.clone(), ProcessRole::Front);
 
     // Initialize app wrapper module
     let redis_pool = app_module
@@ -194,6 +197,7 @@ async fn main() -> Result<()> {
     if server_result.is_ok() {
         wait.wait().await;
     }
+    background_tasks.stop().await;
 
     // Always shutdown tracer provider, even on error
     tracing::info!("AG-UI HTTP Server shutdown complete");

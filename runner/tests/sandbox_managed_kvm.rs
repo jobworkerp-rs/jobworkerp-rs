@@ -35,8 +35,8 @@ const CHILD_GATE_ENV: &str = "SANDBOX_PINNED_RUNTIME_KVM_CHILD";
 const HOME_ENV: &str = "SANDBOX_PINNED_RUNTIME_KVM_HOME";
 const SDK_HOME_ENV: &str = "SANDBOX_PINNED_RUNTIME_KVM_SDK_HOME";
 const IMAGE_ENV: &str = "SANDBOX_MANAGED_KVM_IMAGE";
-const GATE_ROOT: &str = "/tmp/opencode/coding-agent-msb-076-gate";
-const ASSET_DIR_DEFAULT: &str = "/tmp/opencode/coding-agent-msb-076-assets";
+const GATE_ROOT: &str = "/tmp/opencode/coding-agent-msb-pinned-gate";
+const ASSET_DIR_DEFAULT: &str = "/tmp/opencode/coding-agent-msb-pinned-assets";
 const DOCKER_CONFIG: &str = "/tmp/opencode/coding-agent-docker-config";
 const ROOT_DISK_MIB: u32 = 20_480;
 const IMAGE_IMPORT_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
@@ -52,20 +52,20 @@ const PINNED_RUNTIME_ASSETS: [RuntimeAsset; 3] = [
     RuntimeAsset {
         source_name: "msb-linux-x86_64",
         destination: "bin/msb",
-        sha256: "e5baba0cbc6628a39e12e297729dfa1b137f3e7ce13a3fa9cf5fd22e198cab9c",
-        size: 47_788_216,
+        sha256: "0444904f17ae0a6857dfb1332c8f8656e1eee5fb46db5d3498bd7af077a6bb2d",
+        size: 55_715_736,
     },
     RuntimeAsset {
         source_name: "libkrunfw-linux-x86_64.so",
         destination: "lib/libkrunfw.so.5.6.1",
-        sha256: "ce9a749e8471e89aa5e2ad88de0c1581c3384c100bcb107a75bb12739a12d590",
+        sha256: "0691a7250b5b081c31f6ba71e0aa67f065a8a7f337706225e9c3b64cf37ea5a5",
         size: 21_628_880,
     },
     RuntimeAsset {
         source_name: "agentd-x86_64",
         destination: "bin/agentd",
-        sha256: "78bb21c3bf16f195068c946ce72419d242fa2b3f1bebd2c339cc8e58dd79847d",
-        size: 2_515_904,
+        sha256: "df990b9c49eb6c17508759f114f9c7e3eb03920b4cc2207ac05104fed45e6dbc",
+        size: 2_642_888,
     },
 ];
 
@@ -659,8 +659,8 @@ fn opencode_version_evidence_requires_the_expected_output() {
 }
 
 #[tokio::test]
-#[ignore = "requires Linux/KVM, pinned microsandbox 0.7.6 assets, and a locally cached immutable image digest"]
-async fn pinned_076_runtime_executes_and_cleans_through_sandbox_runner() -> anyhow::Result<()> {
+#[ignore = "requires Linux/KVM, pinned microsandbox runtime assets (see PINNED_RUNTIME_ASSETS), and a locally cached immutable image digest"]
+async fn pinned_runtime_executes_and_cleans_through_sandbox_runner() -> anyhow::Result<()> {
     if std::env::var_os(CHILD_GATE_ENV).is_some() {
         return run_gate_child().await;
     }
@@ -677,7 +677,7 @@ async fn pinned_076_runtime_executes_and_cleans_through_sandbox_runner() -> anyh
     let output = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "pinned_076_runtime_executes_and_cleans_through_sandbox_runner",
+            "pinned_runtime_executes_and_cleans_through_sandbox_runner",
             "--ignored",
             "--nocapture",
             "--test-threads=1",

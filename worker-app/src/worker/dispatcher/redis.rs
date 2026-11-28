@@ -298,6 +298,7 @@ pub trait RedisJobDispatcher:
             return Ok(result);
         }
 
+        super::record_temp_worker_start(self.worker_app().as_ref(), &wid, &wdat, &jdat).await;
         match super::resolve_dispatch_preflight(
             self,
             self.check_cancellation_status(&jid, &wid, &wdat, meta.clone(), &jdat)
@@ -818,9 +819,23 @@ impl JobRunner for RedisJobDispatcherImpl {
         ));
     }
 
-    // Scalable mode: Redis bridge self-terminates when feed_sender is dropped,
-    // so no explicit cleanup is needed.
-    fn unregister_feed_sender(&self, _job_id: i64) {}
+    // The bridge ends by itself once the runner drops its receiver; the key is
+    // deleted so input left unconsumed (or sent later) is not kept.
+    fn unregister_feed_sender(&self, job_id: i64) {
+        let pool = self.pool;
+        let job_id = proto::jobworkerp::data::JobId { value: job_id };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    infra::infra::feed::redis::delete_feed(pool, &job_id).await;
+                });
+            }
+            Err(_) => tracing::warn!(
+                "no Tokio runtime to delete the feed of job {}; it expires after the retention",
+                job_id.value
+            ),
+        }
+    }
 }
 
 impl UseIdGenerator for RedisJobDispatcherImpl {
@@ -899,6 +914,10 @@ impl UseJobProcessingStatusRepository for RedisJobDispatcherImpl {
 
 #[async_trait]
 impl JobDispatcher for RedisJobDispatcherImpl {
+    fn discard_job_feed(&self, job_id: &proto::jobworkerp::data::JobId) {
+        self.unregister_feed_sender(job_id.value);
+    }
+
     fn dispatch_jobs_until(
         &'static self,
         lock: ShutdownLock,

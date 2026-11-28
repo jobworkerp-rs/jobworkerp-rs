@@ -1,6 +1,7 @@
 pub mod instance;
 
 use anyhow::Result;
+use app::module::background::{BackgroundTasks, ProcessRole};
 use app::module::{AppConfigModule, AppModule};
 use app_wrapper::modules::AppWrapperModule;
 use app_wrapper::runner::RunnerFactory;
@@ -116,6 +117,9 @@ async fn start_worker_with_session_inner(
 }
 
 pub async fn boot_all_in_one() -> Result<()> {
+    // Validate before any service starts so a bad value aborts boot instead of
+    // leaving the worker running without the gRPC server.
+    let grpc_web_origins = grpc_front::front::server::grpc_web_origins_from_env()?;
     let (lock, mut wait) = shutdown::create_lock_and_wait();
 
     // Create shutdown signal for coordinated shutdown
@@ -153,6 +157,12 @@ pub async fn boot_all_in_one() -> Result<()> {
     // Initialize Worker Instance Registry (registers instance and starts heartbeat)
     let instance_manager =
         WorkerInstanceManager::initialize(&app_module, shutdown_recv.clone()).await?;
+    // The periodic tasks of this process (see app::module::background).
+    let background_tasks = BackgroundTasks::spawn(
+        app_module.clone(),
+        ProcessRole::AllInOne,
+        shutdown_recv.clone(),
+    );
 
     let runner_factory = Arc::new(RunnerFactory::new(
         app_module.clone(),
@@ -198,6 +208,7 @@ pub async fn boot_all_in_one() -> Result<()> {
             grpc_app_module,
             addr,
             use_web,
+            grpc_web_origins,
             max_frame_size,
             grpc_rx,
         )
@@ -248,6 +259,7 @@ pub async fn boot_all_in_one() -> Result<()> {
 
     // Send shutdown signal (in case not already sent)
     let _ = shutdown_send.send(true);
+    background_tasks.join().await;
 
     // Unregister worker instance
     if let Err(e) = instance_manager.shutdown().await {
@@ -277,6 +289,9 @@ pub async fn boot_all_in_one() -> Result<()> {
 /// allowing both gRPC clients and MCP clients (like Claude Desktop) to interact with jobworkerp.
 /// Optionally starts AG-UI server if AG_UI_ENABLED=true.
 pub async fn boot_all_in_one_mcp() -> Result<()> {
+    // Validate before any service starts so a bad value aborts boot instead of
+    // leaving the worker running without the gRPC server.
+    let grpc_web_origins = grpc_front::front::server::grpc_web_origins_from_env()?;
     let (lock, mut wait) = shutdown::create_lock_and_wait();
 
     let (shutdown_send, shutdown_recv) = tokio::sync::watch::channel(false);
@@ -314,6 +329,12 @@ pub async fn boot_all_in_one_mcp() -> Result<()> {
     // Initialize Worker Instance Registry (registers instance and starts heartbeat)
     let instance_manager =
         WorkerInstanceManager::initialize(&app_module, shutdown_recv.clone()).await?;
+    // The periodic tasks of this process (see app::module::background).
+    let background_tasks = BackgroundTasks::spawn(
+        app_module.clone(),
+        ProcessRole::AllInOne,
+        shutdown_recv.clone(),
+    );
 
     let runner_factory = Arc::new(RunnerFactory::new(
         app_module.clone(),
@@ -363,6 +384,7 @@ pub async fn boot_all_in_one_mcp() -> Result<()> {
             grpc_app_module,
             addr,
             use_web,
+            grpc_web_origins,
             max_frame_size,
             grpc_rx,
         )
@@ -440,6 +462,7 @@ pub async fn boot_all_in_one_mcp() -> Result<()> {
 
     // Send shutdown signal (in case not already sent)
     let _ = shutdown_send.send(true);
+    background_tasks.join().await;
 
     // Unregister worker instance
     if let Err(e) = instance_manager.shutdown().await {

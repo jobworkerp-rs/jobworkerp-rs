@@ -157,10 +157,6 @@ fn register_client_feed_sender_guard(
     Ok(registered_job_id.map(|id| FeedSenderGuard::new(move || unregister(id))))
 }
 
-fn should_skip_idle_timeout(is_sandbox: bool, using: Option<&str>) -> bool {
-    is_sandbox && using == Some("run_with_client")
-}
-
 fn sandbox_idle_timeout_item(window: Duration) -> ResultOutputItem {
     proto::stream_error::error_end_item(
         HashMap::new(),
@@ -260,7 +256,7 @@ fn maybe_wrap_stream_idle_timeout(
     sandbox_runner: Option<RunnerHandle>,
 ) -> BoxStream<'static, ResultOutputItem> {
     // A V2 runner may hand off before emitting data, so the timeout protects the later drain.
-    // Client-fed SANDBOX commands can pause for input without producing output.
+    // Methods waiting for client input can pause without producing output.
     if skip_idle_timeout {
         stream
     } else {
@@ -392,10 +388,7 @@ pub trait JobRunner:
 
                         if let Err(error) = set_sandbox_job_context(&mut r, job.id.as_ref()) {
                             drop(r);
-                            return (
-                                self.handle_error_option(worker_data, job, Some(error)),
-                                None,
-                            );
+                            return (self.fail_before_run(worker_data, job, Some(error)), None);
                         }
 
                         // Check feed support and set up feed channel
@@ -403,7 +396,7 @@ pub trait JobRunner:
                         let using_ref = using.as_deref();
                         let is_sandbox = pool::sandbox_runner_mut(&mut **r).is_some();
                         let runner_name = r.name();
-                        let skip_idle_timeout = should_skip_idle_timeout(is_sandbox, using_ref);
+                        let skip_idle_timeout = r.skip_stream_idle_timeout(using_ref);
 
                         // Register client input before run_stream starts or creates a VM.
                         let feed_registration = match register_client_feed_sender_guard(
@@ -416,10 +409,7 @@ pub trait JobRunner:
                             Ok(registration) => registration,
                             Err(error) => {
                                 drop(r);
-                                return (
-                                    self.handle_error_option(worker_data, job, Some(error)),
-                                    None,
-                                );
+                                return (self.fail_before_run(worker_data, job, Some(error)), None);
                             }
                         };
 
@@ -484,10 +474,7 @@ pub trait JobRunner:
 
                         if let Err(error) = set_sandbox_job_context(&mut r, job.id.as_ref()) {
                             drop(r);
-                            return (
-                                self.handle_error_option(worker_data, job, Some(error)),
-                                None,
-                            );
+                            return (self.fail_before_run(worker_data, job, Some(error)), None);
                         }
 
                         let (job_result, stream, outcome) =
@@ -502,8 +489,8 @@ pub trait JobRunner:
                         (job_result, stream)
                     }
                 }
-                Ok(None) => (self.handle_error_option(worker_data, job, None), None),
-                Err(e) => (self.handle_error_option(worker_data, job, Some(e)), None),
+                Ok(None) => (self.fail_before_run(worker_data, job, None), None),
+                Err(e) => (self.fail_before_run(worker_data, job, Some(e)), None),
             }
         } else {
             let rres = self
@@ -516,10 +503,7 @@ pub trait JobRunner:
 
                     let mut runner = runner;
                     if let Err(error) = set_sandbox_job_context(&mut runner, job.id.as_ref()) {
-                        return (
-                            self.handle_error_option(worker_data, job, Some(error)),
-                            None,
-                        );
+                        return (self.fail_before_run(worker_data, job, Some(error)), None);
                     }
 
                     // Streaming determination
@@ -538,7 +522,7 @@ pub trait JobRunner:
                         let using = job.data.as_ref().and_then(|d| d.using.as_deref());
                         let is_sandbox = pool::sandbox_runner_mut(&mut **runner_guard).is_some();
                         let runner_name = runner_guard.name();
-                        let skip_idle_timeout = should_skip_idle_timeout(is_sandbox, using);
+                        let skip_idle_timeout = runner_guard.skip_stream_idle_timeout(using);
                         let feed_registration = match register_client_feed_sender_guard(
                             &mut runner_guard,
                             using,
@@ -549,10 +533,7 @@ pub trait JobRunner:
                             Ok(registration) => registration,
                             Err(error) => {
                                 drop(runner_guard);
-                                return (
-                                    self.handle_error_option(worker_data, job, Some(error)),
-                                    None,
-                                );
+                                return (self.fail_before_run(worker_data, job, Some(error)), None);
                             }
                         };
 
@@ -607,10 +588,27 @@ pub trait JobRunner:
                         (job_result, stream)
                     }
                 }
-                Err(e) => (self.handle_error_option(worker_data, job, Some(e)), None),
+                Err(e) => (self.fail_before_run(worker_data, job, Some(e)), None),
             }
         }
     }
+    /// Fails a job whose runner could not be prepared. It never registered
+    /// for its client input, so the feed is ended; only streaming jobs can
+    /// have one.
+    fn fail_before_run(
+        &self,
+        worker_data: &WorkerData,
+        job: Job,
+        err: Option<anyhow::Error>,
+    ) -> JobResult {
+        if let Some(job_id) = job.id.as_ref()
+            && job.data.as_ref().is_some_and(|d| d.streaming_type != 0)
+        {
+            self.unregister_feed_sender(job_id.value);
+        }
+        self.handle_error_option(worker_data, job, err)
+    }
+
     fn handle_error_option(
         &self,
         worker_data: &WorkerData,
@@ -791,9 +789,11 @@ pub trait JobRunner:
                 let (status, mes, error) =
                     self.job_result_status(&name, &resolved.retry_policy, data, res);
 
-                // For streaming jobs, DO NOT cleanup cancellation monitoring immediately
-                // The process continues running and needs to receive cancellation signals
-                // Cancellation monitoring will timeout automatically after job_timeout + 30 seconds
+                // For streaming jobs, DO NOT cleanup cancellation monitoring immediately:
+                // the stream keeps running and must still receive cancellation signals.
+                // The subscription has no timeout for streaming jobs (JobData.timeout is
+                // the inter-chunk gap there); it ends when the stream's cancel helper is
+                // dropped, or when a pooled runner is reused.
                 tracing::debug!(
                     "Streaming job {} keeping cancellation monitoring active for process lifetime",
                     job_id.value
@@ -835,7 +835,7 @@ pub trait JobRunner:
                     self.job_result_status(&name, &resolved.retry_policy, data, res);
 
                 // For internal streaming jobs, keep cancellation monitoring active
-                // The stream continues and needs to receive cancellation signals
+                // (same lifetime rules as the Response branch above)
                 tracing::debug!(
                     "Internal streaming job {} keeping cancellation monitoring active",
                     job_id.value
@@ -1120,6 +1120,7 @@ pub(crate) mod tests {
         runner_factory: Arc<RunnerFactory>,
         runner_pool: RunnerFactoryWithPoolMap,
         id_generator: IdGeneratorWrapper,
+        unregistered_feeds: std::sync::Mutex<Vec<i64>>,
     }
     impl MockJobRunner {
         #[allow(dead_code)]
@@ -1145,6 +1146,7 @@ pub(crate) mod tests {
                     Arc::new(WorkerConfig::default()),
                 ),
                 id_generator: IdGeneratorWrapper::new_mock(),
+                unregistered_feeds: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -1319,14 +1321,6 @@ pub(crate) mod tests {
         assert!(registration.is_none());
     }
 
-    #[test]
-    fn sandbox_client_stream_alone_skips_the_worker_idle_timeout() {
-        assert!(should_skip_idle_timeout(true, Some("run_with_client")));
-        assert!(!should_skip_idle_timeout(true, Some("run")));
-        assert!(!should_skip_idle_timeout(false, Some("run_with_client")));
-        assert!(!should_skip_idle_timeout(true, None));
-    }
-
     #[tokio::test]
     async fn sandbox_client_stream_idle_wrapper_selection_leaves_pending_stream_unwrapped() {
         use futures::StreamExt;
@@ -1437,13 +1431,77 @@ pub(crate) mod tests {
     impl JobRunner for MockJobRunner {
         fn register_feed_sender(&self, _job_id: i64, _sender: mpsc::Sender<FeedData>) {}
 
-        fn unregister_feed_sender(&self, _job_id: i64) {}
+        fn unregister_feed_sender(&self, job_id: i64) {
+            self.unregistered_feeds.lock().unwrap().push(job_id);
+        }
     }
     impl Tracing for MockJobRunner {}
     impl UseIdGenerator for MockJobRunner {
         fn id_generator(&self) -> &IdGeneratorWrapper {
             &self.id_generator
         }
+    }
+
+    #[cfg(test)]
+    fn job_with(id: i64, streaming_type: StreamingType) -> Job {
+        Job {
+            id: Some(JobId { value: id }),
+            data: Some(JobData {
+                streaming_type: streaming_type as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn failing_to_load_the_runner_ends_the_job_feed() {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let runner = MockJobRunner::new().await;
+            let result = runner.fail_before_run(
+                &WorkerData::default(),
+                job_with(9201, StreamingType::Response),
+                None,
+            );
+            assert_eq!(result.data.unwrap().status, ResultStatus::FatalError as i32);
+            // A non-streaming job has no client input to end.
+            runner.fail_before_run(
+                &WorkerData::default(),
+                job_with(9202, StreamingType::None),
+                None,
+            );
+            // The runner never registered, so the client input is never consumed.
+            assert_eq!(*runner.unregistered_feeds.lock().unwrap(), vec![9201]);
+        })
+    }
+
+    #[test]
+    fn run_job_ends_the_feed_when_the_runner_cannot_be_prepared() {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let runner: &'static MockJobRunner = Box::leak(Box::new(MockJobRunner::new().await));
+            let runner_data = RunnerData {
+                name: "NO_SUCH_RUNNER".to_string(),
+                ..Default::default()
+            };
+            let worker_id = WorkerId { value: 7304 };
+            for (use_static, streaming_job, plain_job) in [(true, 9211, 9212), (false, 9213, 9214)]
+            {
+                let worker = WorkerData {
+                    use_static,
+                    ..Default::default()
+                };
+                for job in [
+                    job_with(streaming_job, StreamingType::Response),
+                    job_with(plain_job, StreamingType::None),
+                ] {
+                    let (result, stream) =
+                        runner.run_job(&runner_data, &worker_id, &worker, job).await;
+                    assert_eq!(result.data.unwrap().status, ResultStatus::FatalError as i32);
+                    assert!(stream.is_none());
+                }
+            }
+            assert_eq!(*runner.unregistered_feeds.lock().unwrap(), vec![9211, 9213]);
+        })
     }
 
     #[test]

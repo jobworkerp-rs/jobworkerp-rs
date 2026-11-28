@@ -1,12 +1,14 @@
 use job_status_config::JobStatusConfig;
 use once_cell::sync::Lazy;
 use std::{env, net::SocketAddr};
+use temp_worker_reap_config::TempWorkerReapConfig;
 use worker_instance_config::WorkerInstanceConfig;
 
 pub mod codec;
 pub mod error;
 pub mod job_status_config;
 pub mod limits;
+pub mod temp_worker_reap_config;
 pub mod version_flag;
 pub mod worker_instance_config;
 
@@ -34,10 +36,18 @@ pub static USE_WEB: Lazy<bool> = Lazy::new(|| {
         .unwrap()
 });
 
+/// Raw `GRPC_WEB_ALLOWED_ORIGINS`: comma separated origins, `*` for any origin.
+/// Unset or empty allows no cross-origin access.
+pub static GRPC_WEB_ALLOWED_ORIGINS: Lazy<String> =
+    Lazy::new(|| env::var("GRPC_WEB_ALLOWED_ORIGINS").unwrap_or_default());
+
 pub static MAX_FRAME_SIZE: Lazy<Option<u32>> =
     Lazy::new(|| env::var("MAX_FRAME_SIZE").ok().map(|s| s.parse().unwrap()));
 
 pub static JOB_STATUS_CONFIG: Lazy<JobStatusConfig> = Lazy::new(JobStatusConfig::from_env);
+
+pub static TEMP_WORKER_REAP_CONFIG: Lazy<TempWorkerReapConfig> =
+    Lazy::new(TempWorkerReapConfig::from_env);
 
 pub static WORKER_INSTANCE_CONFIG: Lazy<WorkerInstanceConfig> =
     Lazy::new(WorkerInstanceConfig::from_env);

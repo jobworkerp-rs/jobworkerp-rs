@@ -4,6 +4,7 @@
 //! A streaming job's result is recorded when the runner returns its stream, so
 //! it reports success even if the stream later ends with a failed End.
 
+use command_utils::util::datetime;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use proto::jobworkerp::data::{
@@ -14,12 +15,23 @@ use std::sync::{Arc, OnceLock};
 
 /// Records the outcome of the first End that passes through an observed stream.
 #[derive(Clone, Debug, Default)]
-pub(super) struct StreamEndProbe(Arc<OnceLock<StreamErrorOutcome>>);
+pub(super) struct StreamEndProbe(Arc<OnceLock<ObservedEnd>>);
+
+#[derive(Debug)]
+struct ObservedEnd {
+    outcome: StreamErrorOutcome,
+    end_millis: i64,
+}
 
 impl StreamEndProbe {
     /// Outcome of the first End, or `None` if no End has passed yet.
     pub(super) fn outcome(&self) -> Option<StreamErrorOutcome> {
-        self.0.get().cloned()
+        self.0.get().map(|end| end.outcome.clone())
+    }
+
+    /// Time (ms) the first End was observed, i.e. when the job really finished.
+    pub(super) fn end_time(&self) -> Option<i64> {
+        self.0.get().map(|end| end.end_millis)
     }
 }
 
@@ -41,23 +53,39 @@ pub(super) fn observe_end(
         .inspect(move |item| {
             if let Some(result_output_item::Item::End(trailer)) = &item.item {
                 // Later Ends break the stream contract; the first one decides.
-                let _ = recorder.set(proto::stream_error::inspect_end(trailer));
+                let _ = recorder.set(ObservedEnd {
+                    outcome: proto::stream_error::inspect_end(trailer),
+                    end_millis: datetime::now_millis(),
+                });
             }
         })
         .boxed();
     (observed, probe)
 }
 
+/// The recorded result with `end_time` replaced: the runner records it when the
+/// stream starts, so it only becomes the real end time once the End is seen.
+pub(super) fn with_end_time(recorded: &JobResultData, end_time: i64) -> JobResultData {
+    JobResultData {
+        end_time,
+        ..recorded.clone()
+    }
+}
+
 /// The result to store instead of the recorded success once the stream ended
-/// with `error`.
-pub(super) fn settled_result(recorded: &JobResultData, error: &StreamError) -> JobResultData {
+/// with `error` at `end_time`.
+pub(super) fn settled_result(
+    recorded: &JobResultData,
+    error: &StreamError,
+    end_time: i64,
+) -> JobResultData {
     JobResultData {
         status: proto::stream_error::result_status_for(error.code) as i32,
         output: Some(ResultOutput {
             items: proto::stream_error::stream_failure_output(error).into_bytes(),
         }),
         error: Some(error.clone()),
-        ..recorded.clone()
+        ..with_end_time(recorded, end_time)
     }
 }
 
@@ -196,7 +224,7 @@ mod tests {
             "COMMAND",
         );
         let recorded = recorded_success();
-        let settled = settled_result(&recorded, &error);
+        let settled = settled_result(&recorded, &error, 500);
 
         assert_eq!(settled.status, ResultStatus::MaxRetry as i32);
         assert_eq!(settled.error, Some(error));
@@ -211,6 +239,35 @@ mod tests {
         unchanged.status = recorded.status;
         unchanged.error = recorded.error.clone();
         unchanged.output = recorded.output.clone();
+        unchanged.end_time = recorded.end_time;
+        assert_eq!(settled.end_time, 500);
+        assert_eq!(settled.start_time, recorded.start_time);
         assert_eq!(unchanged, recorded);
+    }
+
+    #[test]
+    fn success_settles_only_the_end_time() {
+        let recorded = recorded_success();
+        let settled = with_end_time(&recorded, 500);
+        assert_eq!(settled.end_time, 500);
+        assert_eq!(settled.start_time, 10);
+        assert_eq!(
+            settled,
+            JobResultData {
+                end_time: 500,
+                ..recorded
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn end_time_is_the_moment_the_end_was_observed() {
+        let before = datetime::now_millis();
+        let (_, probe) = drain(vec![data_item(b"a"), success_end()]).await;
+        let end = probe.end_time().expect("End observed");
+        assert!(end >= before && end <= datetime::now_millis());
+
+        let (_, probe) = drain(vec![data_item(b"a")]).await;
+        assert_eq!(probe.end_time(), None);
     }
 }

@@ -148,7 +148,8 @@ all-in-oneイメージ用に2つのDockerfileがあります：
 # まずRustバイナリをローカルでビルド
 $ cargo build --release
 # イメージに同梱する依存ライセンス一覧を生成
-# (cargo-about が必要: scripts/install-cargo-about.sh で取得し CARGO_ABOUT を設定)
+# (cargo-about が必要: https://github.com/sutr-app/portable-binary-release の
+#  scripts/install-cargo-about.sh で取得し CARGO_ABOUT を設定)
 $ bash scripts/generate-third-party-licenses.sh THIRD-PARTY-LICENSES.txt
 # Dockerイメージをビルド
 $ docker build -t jobworkerp-all-in-one .
@@ -178,6 +179,8 @@ $ docker run -p 8080:8080 -p 9000:9000 -p 8000:8000 -p 8001:8001 \
 | 8001 | AG-UI Server | `http://localhost:8001/ag-ui/run` |
 
 nginx経由でのプロキシアクセスも可能: `http://localhost:8080/mcp`, `http://localhost:8080/ag-ui/`
+
+Admin UI は別オリジンとなるポート9000の gRPC-Web を呼び出すため、イメージには `GRPC_WEB_ALLOWED_ORIGINS=http://localhost:8080` を設定しています。別のホスト名やポートで Admin UI を開く場合は、そのオリジンを `GRPC_WEB_ALLOWED_ORIGINS` に設定してください（例: `-e GRPC_WEB_ALLOWED_ORIGINS=http://myhost:8080`）。詳細は [gRPC-Web API](manual/ja/src/grpc-web-api.md) を参照してください。
 
 > **注意**: `Dockerfile.full`はビルドに時間がかかりますが、ローカルにRustツールチェーンが不要なため、ローカル開発・テスト時に便利です。
 
@@ -420,6 +423,7 @@ SQLite は起動時に `infra/sql/migrations/sqlite` の正規 migration を自�
 | | STORAGE_RESTORE_AT_STARTUP | クラッシュ後のジョブ復旧フラグ | false |
 | **GRPC設定** | GRPC_ADDR | grpcサーバアドレス:ポート | [::1]:9000 |
 | | USE_GRPC_WEB | grpcサーバでgRPC webを利用するか(boolean) | false |
+| | GRPC_WEB_ALLOWED_ORIGINS | ブラウザからgRPC-Webを呼び出せるオリジン(CORS)のカンマ区切りリスト。`*`で全オリジン許可(開発用のみ)。未設定の場合は他オリジンからのアクセスを許可しない。USE_GRPC_WEBがtrueのときのみ有効 | (未設定) |
 | **MCP設定** | MCP_CONFIG | MCPサーバー設定ファイルパス | mcp-settings.toml |
 | **ワーカーインスタンス設定** | WORKER_INSTANCE_ENABLED | ワーカーインスタンス登録の有効/無効 | true |
 | | WORKER_INSTANCE_HEARTBEAT_INTERVAL_SEC | ハートビート間隔 | 30 |

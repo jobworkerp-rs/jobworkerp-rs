@@ -18,4 +18,10 @@ message SandboxExecExit {
   int32 exit_code = 1;
   uint64 execution_time_ms = 2;
   string sandbox_id = 3;
+  // Whole output of the command, decoded as UTF-8 (invalid sequences become U+FFFD).
+  // Set only on the collected result returned to callers that need a single
+  // result (workflow await, function calls); the exit item in a live stream
+  // leaves these unset because the output was already delivered as chunks.
+  optional string stdout = 4;
+  optional string stderr = 5;
 }

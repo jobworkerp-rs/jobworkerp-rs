@@ -459,6 +459,18 @@ mod tests {
             );
         }
 
+        /// Retries, including those of lost-worker recovery, are built from the
+        /// job's overrides, so a client-streaming job is never rerun without its
+        /// input even when its worker has a retry policy.
+        #[test]
+        fn client_stream_jobs_are_not_rebuilt_for_a_retry() {
+            let worker = make_worker(Some(constant_retry_policy(10, 1000)));
+            let overrides = crate::app::job::without_retry(None);
+            let resolved = crate::app::job::resolve_job_params(&worker, overrides.as_ref());
+            let dat = make_result_data(ResultStatus::ErrorAndRetry, 0, resolved.retry_policy);
+            assert!(TestImpl::build_retry_job(&dat, &worker, &HashMap::new()).is_none());
+        }
+
         #[test]
         fn test_override_disables_retry() {
             // Worker: max_retry=10

@@ -201,6 +201,45 @@ impl RunnerSpecFactory {
     }
 }
 
+/// The `collect_stream` implementation of a runner, resolved by name.
+pub enum StreamCollector {
+    /// MCP server results, collected without a server connection.
+    McpServer,
+    Runner(Box<dyn RunnerSpec + Send + Sync>),
+}
+
+impl StreamCollector {
+    pub fn collect_stream(
+        &self,
+        stream: futures::stream::BoxStream<'static, proto::jobworkerp::data::ResultOutputItem>,
+        using: Option<&str>,
+    ) -> super::CollectStreamFuture {
+        match self {
+            Self::McpServer => super::mcp::collect_mcp_result_stream(stream),
+            Self::Runner(spec) => spec.collect_stream(stream, using),
+        }
+    }
+}
+
+impl RunnerSpecFactory {
+    /// Resolves the collector of the named runner, or `None` when no runner
+    /// has that name.
+    ///
+    /// MCP servers resolve without creating a runner: their collection only
+    /// merges result contents, while creating the runner would spawn or
+    /// connect to the server.
+    pub async fn stream_collector_by_name(&self, name: &str) -> Option<StreamCollector> {
+        if RunnerType::from_str_name(name).is_none()
+            && self.mcp_clients.find_server_config(name).await.is_some()
+        {
+            return Some(StreamCollector::McpServer);
+        }
+        self.create_runner_spec_by_name(name, false)
+            .await
+            .map(StreamCollector::Runner)
+    }
+}
+
 pub trait UseRunnerSpecFactory {
     fn runner_spec_factory(&self) -> &RunnerSpecFactory;
 }
@@ -385,5 +424,110 @@ mod test {
         assert!(methods.contains_key("run"));
         assert!(methods.contains_key("create"));
         assert_eq!(methods.len(), 2);
+    }
+
+    fn stream_of(
+        items: Vec<proto::jobworkerp::data::ResultOutputItem>,
+    ) -> futures::stream::BoxStream<'static, proto::jobworkerp::data::ResultOutputItem> {
+        use futures::StreamExt;
+        futures::stream::iter(items).boxed()
+    }
+
+    fn data_item(bytes: Vec<u8>) -> proto::jobworkerp::data::ResultOutputItem {
+        proto::jobworkerp::data::ResultOutputItem {
+            item: Some(proto::jobworkerp::data::result_output_item::Item::Data(
+                bytes,
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_collector_by_name_uses_the_builtin_collector() -> Result<()> {
+        use crate::jobworkerp::runner::CommandResult;
+        use prost::Message;
+        let factory = RunnerSpecFactory::new(
+            Arc::new(Plugins::new()),
+            Arc::new(McpServerFactory::default()),
+        );
+        let chunk = |s: &str| {
+            data_item(
+                CommandResult {
+                    stdout: Some(s.to_string()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+        };
+        let stream = stream_of(vec![
+            chunk("a"),
+            chunk("b"),
+            proto::stream_error::normal_end_item(Default::default()),
+        ]);
+        let (bytes, _) = factory
+            .stream_collector_by_name("COMMAND")
+            .await
+            .expect("COMMAND is a built-in runner")
+            .collect_stream(stream, None)
+            .await?;
+        assert_eq!(
+            CommandResult::decode(bytes.as_slice())?.stdout.as_deref(),
+            Some("ab")
+        );
+
+        assert!(
+            factory
+                .stream_collector_by_name("NO_SUCH_RUNNER")
+                .await
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_collector_by_name_collects_mcp_results_without_connecting() -> Result<()> {
+        use crate::jobworkerp::runner::{McpServerResult, mcp_server_result};
+        use prost::Message;
+        // The command does not exist, so any connection attempt would fail.
+        let mcp_clients = McpServerFactory::new(super::super::mcp::config::McpConfig {
+            server: vec![McpServerConfig {
+                name: "unreachable".to_string(),
+                description: None,
+                transport: super::super::mcp::config::McpServerTransportConfig::Stdio {
+                    command: "/nonexistent/mcp-server".to_string(),
+                    args: vec![],
+                    envs: Default::default(),
+                },
+            }],
+        });
+        let factory = RunnerSpecFactory::new(Arc::new(Plugins::new()), Arc::new(mcp_clients));
+        let text = |t: &str| {
+            data_item(
+                McpServerResult {
+                    content: vec![mcp_server_result::Content {
+                        raw_content: Some(mcp_server_result::content::RawContent::Text(
+                            mcp_server_result::TextContent {
+                                text: t.to_string(),
+                            },
+                        )),
+                    }],
+                    is_error: false,
+                }
+                .encode_to_vec(),
+            )
+        };
+        let stream = stream_of(vec![
+            text("hello "),
+            text("world"),
+            proto::stream_error::normal_end_item(Default::default()),
+        ]);
+        let collector = factory
+            .stream_collector_by_name("unreachable")
+            .await
+            .expect("registered MCP server");
+        assert!(matches!(collector, StreamCollector::McpServer));
+        let (bytes, _) = collector.collect_stream(stream, None).await?;
+        let result = McpServerResult::decode(bytes.as_slice())?;
+        assert_eq!(result.content.len(), 1, "{result:?}");
+        Ok(())
     }
 }

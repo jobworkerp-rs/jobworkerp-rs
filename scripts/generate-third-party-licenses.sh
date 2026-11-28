@@ -8,7 +8,8 @@
 # ag-ui-front are its dependencies). Fails when a dependency has no
 # recognizable license or one that about.toml does not accept, so a release can
 # never ship a dependency whose license was not reviewed.
-# Runs cargo-about from CARGO_ABOUT (see install-cargo-about.sh), otherwise as
+# Runs cargo-about from CARGO_ABOUT (exported by the install-cargo-about action
+# of sutr-app/portable-binary-release, which pins the release), otherwise as
 # the `cargo about` subcommand, which cargo finds on PATH or in $CARGO_HOME/bin.
 set -euo pipefail
 

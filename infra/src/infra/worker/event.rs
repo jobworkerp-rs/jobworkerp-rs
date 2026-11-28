@@ -18,11 +18,16 @@ pub trait UseWorkerPublish: UseJobqueueAndCodec + UseRedisClient + Send + Sync {
             .await
             .map(|r| r > 0)
     }
-    // publish worker deleted event using redis
-    async fn publish_worker_deleted(&self, worker_id: &WorkerId) -> Result<bool> {
+    // publish worker deleted event using redis. `data` is the deleted
+    // definition, so that subscribers can also drop the cache by its name.
+    async fn publish_worker_deleted(
+        &self,
+        worker_id: &WorkerId,
+        data: Option<&WorkerData>,
+    ) -> Result<bool> {
         let worker = Worker {
             id: Some(*worker_id),
-            data: None,
+            data: data.cloned(),
         };
         let worker_data = Self::serialize_message(&worker)?;
         self.publish(Self::WORKER_PUBSUB_CHANNEL_NAME, &worker_data)

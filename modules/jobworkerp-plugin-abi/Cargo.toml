@@ -10,7 +10,7 @@ publish = false
 # Only async-ffi has an exact-pin contract; tokio / tokio-util can move
 # freely between host and plugin now that no tokio type crosses the
 # boundary directly.
-async-ffi = "=0.5.0"
+async-ffi = "=0.5.1"
 async-trait = "0.1"
 futures = "0.3"
 # Used by `PluginInstance` to anchor the `&'static Library` reference

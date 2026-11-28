@@ -27,10 +27,16 @@ impl ChanWorkerPubSubRepositoryImpl {
         self.broadcast_chan.send(worker_data)
     }
 
-    pub fn publish_worker_deleted(&self, worker_id: &WorkerId) -> Result<bool> {
+    /// `data` is the deleted definition, so that subscribers can also drop the
+    /// cache by its name.
+    pub fn publish_worker_deleted(
+        &self,
+        worker_id: &WorkerId,
+        data: Option<&WorkerData>,
+    ) -> Result<bool> {
         let worker = Worker {
             id: Some(*worker_id),
-            data: None,
+            data: data.cloned(),
         };
         let worker_data = ProstMessageCodec::serialize_message(&worker)?;
         self.broadcast_chan.send(worker_data)
@@ -86,12 +92,32 @@ mod tests {
         let mut receiver = repo.subscribe().await;
 
         let worker_id = WorkerId { value: 99 };
-        repo.publish_worker_deleted(&worker_id)?;
+        repo.publish_worker_deleted(&worker_id, None)?;
 
         let payload = tokio::time::timeout(Duration::from_secs(1), receiver.recv()).await??;
         let worker = ProstMessageCodec::deserialize_message::<Worker>(&payload)?;
         assert_eq!(worker.id.unwrap().value, 99);
         assert!(worker.data.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_worker_deleted_event_carries_the_definition() -> Result<()> {
+        let repo = ChanWorkerPubSubRepositoryImpl::new(16);
+        let mut receiver = repo.subscribe().await;
+        let worker_id = WorkerId { value: 98 };
+        let data = WorkerData {
+            name: "deleted_name".to_string(),
+            ..Default::default()
+        };
+        repo.publish_worker_deleted(&worker_id, Some(&data))?;
+        let payload = tokio::time::timeout(Duration::from_secs(1), receiver.recv()).await??;
+        let worker = ProstMessageCodec::deserialize_message::<Worker>(&payload)?;
+        assert_eq!(worker.id.unwrap().value, 98);
+        assert_eq!(
+            worker.data.map(|d| d.name),
+            Some("deleted_name".to_string())
+        );
         Ok(())
     }
 
@@ -116,7 +142,7 @@ mod tests {
         let mut recv2 = repo.subscribe().await;
 
         let worker_id = WorkerId { value: 7 };
-        repo.publish_worker_deleted(&worker_id)?;
+        repo.publish_worker_deleted(&worker_id, None)?;
 
         let p1 = tokio::time::timeout(Duration::from_secs(1), recv1.recv()).await??;
         let p2 = tokio::time::timeout(Duration::from_secs(1), recv2.recv()).await??;
@@ -134,7 +160,7 @@ mod tests {
 
         // Publish before subscribing
         let worker_id = WorkerId { value: 1 };
-        repo.publish_worker_deleted(&worker_id)?;
+        repo.publish_worker_deleted(&worker_id, None)?;
 
         // Subscribe after publish - should not receive the message
         let mut receiver = repo.subscribe().await;

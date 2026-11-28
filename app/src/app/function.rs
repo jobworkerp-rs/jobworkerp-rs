@@ -4,7 +4,7 @@ use super::worker::WorkerApp;
 use super::{runner::UseRunnerApp, worker::UseWorkerApp};
 use crate::app::job::execute::UseJobExecutor;
 use crate::app::job_result::{UseJobResultApp, spawn_subscribed_listener, with_deadline};
-use crate::app::runner::{RunnerDataWithDescriptor, UseRunnerParserWithCache};
+use crate::app::runner::{RunnerDataWithDescriptor, UseRunnerParserWithCache, find_method_schema};
 use anyhow::Result;
 use async_stream::stream;
 use async_trait::async_trait;
@@ -21,10 +21,12 @@ use proto::jobworkerp::function::data::{FunctionResult, FunctionSpecs, WorkerOpt
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
+use stream_result::ResultStreamMode;
 
 pub mod converter;
 pub mod function_set;
 pub mod helper;
+pub mod stream_result;
 
 /// Result type from listen_result_by_job_id: (JobResult, Option<stream>).
 pub type JobListenResult = Result<(
@@ -102,7 +104,9 @@ pub trait FunctionApp:
                 .find_runner_list(include_full, None, None)
                 .await?;
             for runner in runners {
-                functions.push(Self::convert_runner_to_function_specs(runner));
+                if let Some(specs) = Self::callable_runner_specs(runner) {
+                    functions.push(specs);
+                }
             }
         }
 
@@ -119,10 +123,11 @@ pub trait FunctionApp:
                     && runner.id == Some(runner_id)
                 {
                     // warn only
-                    match Self::convert_worker_to_function_specs(wid, data, runner) {
-                        Ok(specs) => {
+                    match Self::callable_worker_specs(wid, data, runner, None) {
+                        Ok(Some(specs)) => {
                             functions.push(specs);
                         }
+                        Ok(None) => {}
                         Err(e) => {
                             tracing::warn!("Failed to convert worker to function specs: {:?}", e);
                         }
@@ -133,6 +138,8 @@ pub trait FunctionApp:
 
         Ok(functions)
     }
+    /// Runs a runner as a function. `mode` selects whether the stream yields
+    /// every chunk or only the collected result (for callers that return one result).
     #[allow(clippy::too_many_arguments)]
     fn handle_runner_for_front<'a>(
         &'a self,
@@ -144,6 +151,7 @@ pub trait FunctionApp:
         uniq_key: Option<String>,
         timeout_sec: u32,
         streaming: bool,
+        mode: ResultStreamMode,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<FunctionResult>> + Send + 'a>> {
         use futures::{StreamExt, stream};
 
@@ -180,6 +188,9 @@ pub trait FunctionApp:
                 ..
             } = &runner
             {
+                if mode == ResultStreamMode::Collected {
+                    ensure_callable_as_function(runner_data, tool_name_opt.as_deref())?;
+                }
                 let streaming_type = if streaming {
                     StreamingType::Response
                 } else {
@@ -211,6 +222,7 @@ pub trait FunctionApp:
                             stream_opt,
                             runner_name,
                             tool_name_opt,
+                            mode,
                         ))
                     }
                     Err(e) => {
@@ -236,7 +248,8 @@ pub trait FunctionApp:
         )
     }
 
-    // for LLM_CHAT, mcp proxy
+    // for LLM_CHAT, mcp proxy; `mode` as in `handle_runner_for_front`
+    #[allow(clippy::too_many_arguments)]
     fn handle_worker_call_for_front<'a>(
         &'a self,
         meta: Arc<HashMap<String, String>>,
@@ -245,6 +258,7 @@ pub trait FunctionApp:
         unique_key: Option<String>,
         job_timeout_sec: u32,
         streaming: bool, // TODO if true, use streaming job
+        mode: ResultStreamMode,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<FunctionResult>> + Send + 'a>> {
         use futures::StreamExt;
 
@@ -277,6 +291,13 @@ pub trait FunctionApp:
                 None => None,
             };
             let runner_name = runner_data.as_ref().map(|rd| rd.name.clone());
+            if mode == ResultStreamMode::Collected
+                && let Some(rdata) = runner_data.as_ref()
+                && let Err(error) = ensure_callable_as_function(rdata, tool_name_opt.as_deref())
+            {
+                yield Err(error);
+                return;
+            }
 
             // Match the non-streaming worker path: wrap flat worker input (into the
             // workflow 'input' field for the WORKFLOW run method) instead of forwarding
@@ -316,6 +337,7 @@ pub trait FunctionApp:
                         stream_opt,
                         runner_name,
                         tool_name_opt,
+                        mode,
                     );
 
                     // Yield all results from the stream
@@ -331,7 +353,10 @@ pub trait FunctionApp:
         })
     }
 
-    // Common method to process job execution results into FunctionResult stream
+    // Common method to process job execution results into FunctionResult stream.
+    // In `ResultStreamMode::Collected` only the terminal item is yielded, and it
+    // carries the whole stream collected into one result.
+    #[allow(clippy::too_many_arguments)]
     fn process_job_result_to_stream<'a>(
         &'a self,
         job_id: String,
@@ -342,25 +367,39 @@ pub trait FunctionApp:
         >,
         runner_name: Option<String>,
         using: Option<String>, // Method name for multi-method runners (MCP/Plugin)
+        mode: ResultStreamMode,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<FunctionResult>> + Send + 'a>> {
         use futures::StreamExt;
-        use proto::jobworkerp::data::{ResultStatus, result_output_item};
+        use proto::jobworkerp::data::{ResultOutputItem, ResultStatus, result_output_item::Item};
         use proto::jobworkerp::function::data::FunctionExecutionInfo;
+
+        let collected = mode == ResultStreamMode::Collected;
+        let last_info = move |job_id: &str, metadata| {
+            let completed_at = chrono::Utc::now().timestamp_millis();
+            FunctionExecutionInfo {
+                job_id: job_id.to_string(),
+                started_at,
+                completed_at: Some(completed_at),
+                execution_time_ms: Some(completed_at - started_at),
+                metadata,
+            }
+        };
 
         Box::pin(stream! {
                 // Handle streaming case
             if let Some(mut result_stream) = stream_opt {
+                let mut accumulator = stream_result::ResultStreamAccumulator::default();
                 while let Some(item) = result_stream.next().await {
                     match item.item {
-                        Some(result_output_item::Item::Data(data)) => {
-                            // Decode the data using runner information
-                            let decoded_output = if let Some(ref rname) = runner_name {
-                                self.decode_job_result_output(None, Some(rname), &data, using.as_deref()).await?
-                            } else {
-                                Err(JobWorkerError::NotFound(
-                                    "Runner name not found for decoding".to_string(),
-                                ))?
-                            };
+                        Some(Item::Data(data)) => {
+                            if collected {
+                                accumulator.push(ResultOutputItem { item: Some(Item::Data(data)) })?;
+                                continue;
+                            }
+                            let rname = require_runner_name(runner_name.as_deref())?;
+                            let decoded_output = self
+                                .decode_job_result_output(None, Some(rname), &data, using.as_deref())
+                                .await?;
 
                             // Yield intermediate result without metadata
                             yield Ok(FunctionResult {
@@ -371,10 +410,9 @@ pub trait FunctionApp:
                                 last_info: None,
                             });
                         }
-                        Some(result_output_item::Item::End(trailer)) => {
+                        Some(Item::End(trailer)) => {
                             // Yield final result with metadata; a failed End
                             // carries the failure into the terminal result.
-                            let completed_at = chrono::Utc::now().timestamp_millis();
                             let (status, error_message, error_code) =
                                 match proto::stream_error::inspect_end(&trailer) {
                                     proto::stream_error::StreamErrorOutcome::Success => {
@@ -389,38 +427,49 @@ pub trait FunctionApp:
                                         ),
                                     ),
                                 };
+                            let output = if collected && status == ResultStatus::Success {
+                                let rname = require_runner_name(runner_name.as_deref())?;
+                                accumulator.push(ResultOutputItem { item: Some(Item::End(trailer.clone())) })?;
+                                match accumulator
+                                    .collect(self.runner_spec_factory(), rname, using.as_deref())
+                                    .await?
+                                {
+                                    Some(bytes) => self
+                                        .decode_job_result_output(None, Some(rname), &bytes, using.as_deref())
+                                        .await?
+                                        .to_string(),
+                                    None => String::new(),
+                                }
+                            } else {
+                                String::new()
+                            };
 
                             yield Ok(FunctionResult {
-                                output: "".to_string(),
+                                output,
                                 status: Some(status as i32),
                                 error_message,
                                 error_code,
-                                last_info: Some(FunctionExecutionInfo {
-                                    job_id: job_id.clone(),
-                                    started_at,
-                                    completed_at: Some(completed_at),
-                                    execution_time_ms: Some(completed_at - started_at),
-                                    metadata: trailer.metadata,
-                                }),
+                                last_info: Some(last_info(&job_id, trailer.metadata)),
                             });
                             break;
                         }
-                        Some(result_output_item::Item::FinalCollected(_)) => {
-                            // FinalCollected is for workflow internal use, treat as end
-                            let completed_at = chrono::Utc::now().timestamp_millis();
+                        Some(Item::FinalCollected(data)) => {
+                            // FinalCollected is the runner's own aggregate; it ends the stream.
+                            let output = if collected {
+                                let rname = require_runner_name(runner_name.as_deref())?;
+                                self.decode_job_result_output(None, Some(rname), &data, using.as_deref())
+                                    .await?
+                                    .to_string()
+                            } else {
+                                String::new()
+                            };
 
                             yield Ok(FunctionResult {
-                                output: "".to_string(),
+                                output,
                                 status: Some(ResultStatus::Success as i32),
                                 error_message: None,
                                 error_code: None,
-                                last_info: Some(FunctionExecutionInfo {
-                                    job_id: job_id.clone(),
-                                    started_at,
-                                    completed_at: Some(completed_at),
-                                    execution_time_ms: Some(completed_at - started_at),
-                                    metadata: std::collections::HashMap::new(),
-                                }),
+                                last_info: Some(last_info(&job_id, HashMap::new())),
                             });
                             break;
                         }
@@ -499,7 +548,7 @@ pub trait FunctionApp:
         Self: Send + 'static,
     {
         match self.runner_app().find_runner(runner_id).await? {
-            Some(runner) => Ok(Some(Self::convert_runner_to_function_specs(runner))),
+            Some(runner) => Ok(Self::callable_runner_specs(runner)),
             None => Ok(None),
         }
     }
@@ -520,16 +569,7 @@ pub trait FunctionApp:
             }) if data.runner_id.is_some() => {
                 let runner_id = data.runner_id.unwrap();
                 if let Some(runner) = self.runner_app().find_runner(&runner_id).await? {
-                    // If using is specified, use convert_worker_using_to_function_specs
-                    if let Some(using_str) = using {
-                        let specs = Self::convert_worker_using_to_function_specs(
-                            wid, data, runner, using_str,
-                        )?;
-                        Ok(Some(specs))
-                    } else {
-                        let specs = Self::convert_worker_to_function_specs(wid, data, runner)?;
-                        Ok(Some(specs))
-                    }
+                    Self::callable_worker_specs(wid, data, runner, using)
                 } else {
                     Ok(None)
                 }
@@ -544,7 +584,7 @@ pub trait FunctionApp:
         Self: Send + 'static,
     {
         match self.runner_app().find_runner_by_name(runner_name).await? {
-            Some(runner) => Ok(Some(Self::convert_runner_to_function_specs(runner))),
+            Some(runner) => Ok(Self::callable_runner_specs(runner)),
             None => Ok(None),
         }
     }
@@ -561,8 +601,7 @@ pub trait FunctionApp:
             }) if data.runner_id.is_some() => {
                 let runner_id = data.runner_id.unwrap();
                 if let Some(runner) = self.runner_app().find_runner(&runner_id).await? {
-                    let specs = Self::convert_worker_to_function_specs(wid, data, runner)?;
-                    Ok(Some(specs))
+                    Self::callable_worker_specs(wid, data, runner, None)
                 } else {
                     Ok(None)
                 }
@@ -619,6 +658,7 @@ pub trait FunctionApp:
     /// Find a single function for a specific Runner using
     ///
     /// Returns FunctionSpecs with single tool schema for MCP/Plugin runners,
+    /// None when the method is a client streaming method (not a function),
     /// or error if the runner doesn't support usings.
     async fn find_function_by_runner_using(
         &self,
@@ -629,10 +669,7 @@ pub trait FunctionApp:
         Self: Send + 'static,
     {
         match self.runner_app().find_runner(runner_id).await? {
-            Some(runner) => {
-                let specs = Self::convert_runner_using_to_function_specs(runner, using)?;
-                Ok(Some(specs))
-            }
+            Some(runner) => Self::convert_runner_using_to_function_specs(runner, using),
             None => Ok(None),
         }
     }
@@ -660,14 +697,14 @@ pub trait FunctionApp:
                             match id {
                                 function_id::Id::RunnerId(runner_id) => {
                                     tracing::warn!(
-                                        "Runner not found for id: {} in context: {}. Skipping.",
+                                        "Runner not found or not callable as a function for id: {} in context: {}. Skipping.",
                                         runner_id.value,
                                         context_name
                                     );
                                 }
                                 function_id::Id::WorkerId(worker_id) => {
                                     tracing::warn!(
-                                        "Worker not found for id: {} in context: {}. Skipping.",
+                                        "Worker not found or not callable as a function for id: {} in context: {}. Skipping.",
                                         worker_id.value,
                                         context_name
                                     );
@@ -940,6 +977,18 @@ pub trait FunctionApp:
         // self.handle_create_workflow(name, arguments, rid, rdata)
 
         match self.find_runner_by_name_with_mcp(name).await {
+            // Streaming-only methods cannot run through run(); execute them as an
+            // Internal stream and collect it, as LLM streaming chat does.
+            Ok(Some((runner, tool_name_opt)))
+                if runner.data.as_ref().is_some_and(|rdata| {
+                    is_streaming_only_method(rdata, tool_name_opt.as_deref())
+                }) =>
+            {
+                let enqueued = self
+                    .handle_enqueue_for_llm(meta, runner, tool_name_opt, arguments, timeout_sec)
+                    .await?;
+                self.await_enqueued_function(enqueued).await
+            }
             Ok(Some((
                 RunnerWithSchema {
                     id: Some(rid),
@@ -993,8 +1042,40 @@ pub trait FunctionApp:
                 .await
             }
             Ok(None) => {
-                self.handle_worker_call_for_llm(meta, name, arguments, None, false)
+                let (worker_data, tool_name_opt) = self
+                    .find_worker_by_name_with_mcp(name)
                     .await
+                    .inspect_err(|e| tracing::error!("Failed to find worker: {}", e))?
+                    .ok_or_else(|| {
+                        JobWorkerError::WorkerNotFound(format!(
+                            "worker or method not found: {name}"
+                        ))
+                    })?;
+                let runner = self.find_worker_runner(&worker_data).await?;
+                if runner.as_ref().is_some_and(|(_, rdata)| {
+                    is_streaming_only_method(rdata, tool_name_opt.as_deref())
+                }) {
+                    let enqueued = self
+                        .handle_worker_enqueue_for_llm(
+                            meta,
+                            name,
+                            tool_name_opt,
+                            runner,
+                            arguments,
+                            timeout_sec,
+                        )
+                        .await?;
+                    return self.await_enqueued_function(enqueued).await;
+                }
+                self.handle_worker_call_for_llm(
+                    meta,
+                    &worker_data,
+                    tool_name_opt,
+                    arguments,
+                    None,
+                    false,
+                )
+                .await
             }
             Err(e) => {
                 tracing::error!("error: {:#?}", &e);
@@ -1017,6 +1098,7 @@ pub trait FunctionApp:
             .data
             .as_ref()
             .ok_or_else(|| JobWorkerError::NotFound("Runner data not found".to_string()))?;
+        ensure_callable_as_function(rdata, tool_name_opt.as_deref())?;
         let supports_streaming = check_method_supports_streaming(rdata, tool_name_opt.as_deref());
         let deadline = streaming_deadline(supports_streaming, timeout_sec)?;
         // Internal: results streamed via server-side channel, not exposed to client.
@@ -1071,7 +1153,6 @@ pub trait FunctionApp:
                 (timeout_sec as u64) * 1000,
                 Some(job_id),
                 streaming_type,
-                true,
                 tool_name_opt,
                 streaming_overrides,
             );
@@ -1164,150 +1245,16 @@ pub trait FunctionApp:
                     .ok_or_else(|| {
                     JobWorkerError::WorkerNotFound(format!("worker or method not found: {name}"))
                 })?;
-
-                let (runner_name, runner_type_opt, supports_streaming, runner_for_args) =
-                    if let Some(runner_id) = worker_data.runner_id.as_ref() {
-                        if let Some(RunnerWithSchema {
-                            id: Some(rid),
-                            data: Some(rdata),
-                            ..
-                        }) = self.runner_app().find_runner(runner_id).await?
-                        {
-                            let streaming =
-                                check_method_supports_streaming(&rdata, tool_name_opt.as_deref());
-                            (
-                                rdata.name.clone(),
-                                Some(rdata.runner_type()),
-                                streaming,
-                                Some((rid, rdata)),
-                            )
-                        } else {
-                            (name.to_string(), None, false, None)
-                        }
-                    } else {
-                        (name.to_string(), None, false, None)
-                    };
-                let deadline = streaming_deadline(supports_streaming, timeout_sec)?;
-
-                let (worker_name, tool_name_for_worker) =
-                    if let Some((server_name, tool_name)) = Self::divide_names(name) {
-                        (server_name, Some(tool_name))
-                    } else {
-                        (name.to_string(), tool_name_opt)
-                    };
-                let using_for_result = tool_name_for_worker.clone();
-
-                // Worker path: wrap flat input into the workflow 'input' field for the
-                // WORKFLOW run method (using-aware, so non-run methods like create keep
-                // their own schema).
-                let request_args = prepare_worker_call_arguments(
-                    runner_type_opt,
-                    tool_name_for_worker.as_deref(),
-                    serde_json::Value::Object(arguments.unwrap_or_default()),
-                );
-
-                if supports_streaming {
-                    let (rid, rdata) = runner_for_args.ok_or_else(|| {
-                        JobWorkerError::NotFound(
-                            "Runner data required for streaming args serialization".to_string(),
-                        )
-                    })?;
-
-                    // Streaming path: use overrides + pre-started listener
-                    let streaming_overrides = streaming_no_wait_overrides();
-
-                    let job_id = proto::jobworkerp::data::JobId {
-                        value: self.id_generator().generate_id()?,
-                    };
-                    let (job_args, result_handle) = prepare_streaming_pair(
-                        deadline,
-                        self.transform_job_args(
-                            &rid,
-                            &rdata,
-                            &request_args,
-                            tool_name_for_worker.as_deref(),
-                        ),
-                        spawn_subscribed_listener(self.job_result_app().clone(), job_id, deadline),
-                    )
-                    .await?;
-
-                    let enqueue_future = self.job_app().enqueue_job(
-                        meta,
-                        None,
-                        Some(&worker_name),
-                        job_args,
-                        None,
-                        0,
-                        proto::jobworkerp::data::Priority::Medium as i32,
-                        (timeout_sec as u64) * 1000,
-                        Some(job_id),
-                        StreamingType::Internal,
-                        tool_name_for_worker,
-                        streaming_overrides,
-                    );
-                    await_streaming_enqueue(deadline, enqueue_future).await?;
-
-                    Ok(EnqueuedFunction {
-                        job_id,
-                        runner_name,
-                        result: None,
-                        raw_result: None,
-                        is_streaming: true,
-                        result_handle: Some(result_handle),
-                        using: using_for_result,
-                    })
-                } else {
-                    // Non-streaming: synchronous wait via enqueue_with_worker_name
-                    let (job_id, job_result, _stream) = self
-                        .enqueue_with_worker_name(
-                            meta,
-                            &worker_name,
-                            &request_args,
-                            None,
-                            timeout_sec,
-                            StreamingType::None,
-                            tool_name_for_worker,
-                        )
-                        .await?;
-
-                    let raw_result = job_result.clone();
-                    let result = if let Some(jr) = job_result {
-                        match self.extract_job_result_output(jr) {
-                            Ok(bytes) => {
-                                match self
-                                    .decode_job_result_output(
-                                        None,
-                                        Some(&runner_name),
-                                        &bytes,
-                                        using_for_result.as_deref(),
-                                    )
-                                    .await
-                                {
-                                    Ok(json) => Some(json),
-                                    Err(_) => Some(serde_json::Value::String(
-                                        String::from_utf8_lossy(&bytes).to_string(),
-                                    )),
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("Failed to extract worker result: {:?}", e);
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
-                    Ok(EnqueuedFunction {
-                        job_id,
-                        runner_name,
-                        result,
-                        raw_result,
-                        is_streaming: false,
-                        result_handle: None,
-                        using: using_for_result,
-                    })
-                }
+                let runner = self.find_worker_runner(&worker_data).await?;
+                self.handle_worker_enqueue_for_llm(
+                    meta,
+                    name,
+                    tool_name_opt,
+                    runner,
+                    arguments,
+                    timeout_sec,
+                )
+                .await
             }
             Err(e) => {
                 tracing::error!("enqueue_function_for_llm error: {:#?}", &e);
@@ -1316,44 +1263,215 @@ pub trait FunctionApp:
         }
     }
 
-    /// Phase B: Await the result of a previously enqueued streaming function.
-    /// Uses the pre-started result_handle from EnqueuedFunction to receive
-    /// the job result from the listener prepared before enqueue.
-    /// Collects FinalCollected or last Data chunk from the stream.
+    /// The runner of a worker, when both are registered.
+    async fn find_worker_runner(
+        &self,
+        worker_data: &proto::jobworkerp::data::WorkerData,
+    ) -> Result<Option<(proto::jobworkerp::data::RunnerId, RunnerData)>> {
+        let Some(runner_id) = worker_data.runner_id.as_ref() else {
+            return Ok(None);
+        };
+        Ok(match self.runner_app().find_runner(runner_id).await? {
+            Some(RunnerWithSchema {
+                id: Some(rid),
+                data: Some(rdata),
+                ..
+            }) => Some((rid, rdata)),
+            _ => None,
+        })
+    }
+
+    /// Worker part of `enqueue_function_for_llm`, for a worker found by name and
+    /// its runner resolved by `find_worker_runner`.
+    async fn handle_worker_enqueue_for_llm(
+        &self,
+        meta: Arc<HashMap<String, String>>,
+        name: &str,
+        tool_name_opt: Option<String>,
+        runner: Option<(proto::jobworkerp::data::RunnerId, RunnerData)>,
+        arguments: Option<serde_json::Map<String, serde_json::Value>>,
+        timeout_sec: u32,
+    ) -> Result<EnqueuedFunction> {
+        let (runner_name, runner_type_opt, supports_streaming, runner_for_args) = match runner {
+            Some((rid, rdata)) => {
+                ensure_callable_as_function(&rdata, tool_name_opt.as_deref())?;
+                let streaming = check_method_supports_streaming(&rdata, tool_name_opt.as_deref());
+                (
+                    rdata.name.clone(),
+                    Some(rdata.runner_type()),
+                    streaming,
+                    Some((rid, rdata)),
+                )
+            }
+            None => (name.to_string(), None, false, None),
+        };
+        let deadline = streaming_deadline(supports_streaming, timeout_sec)?;
+
+        let (worker_name, tool_name_for_worker) =
+            if let Some((server_name, tool_name)) = Self::divide_names(name) {
+                (server_name, Some(tool_name))
+            } else {
+                (name.to_string(), tool_name_opt)
+            };
+        let using_for_result = tool_name_for_worker.clone();
+
+        // Worker path: wrap flat input into the workflow 'input' field for the
+        // WORKFLOW run method (using-aware, so non-run methods like create keep
+        // their own schema).
+        let request_args = prepare_worker_call_arguments(
+            runner_type_opt,
+            tool_name_for_worker.as_deref(),
+            serde_json::Value::Object(arguments.unwrap_or_default()),
+        );
+
+        if supports_streaming {
+            let (rid, rdata) = runner_for_args.ok_or_else(|| {
+                JobWorkerError::NotFound(
+                    "Runner data required for streaming args serialization".to_string(),
+                )
+            })?;
+
+            // Streaming path: use overrides + pre-started listener
+            let streaming_overrides = streaming_no_wait_overrides();
+
+            let job_id = proto::jobworkerp::data::JobId {
+                value: self.id_generator().generate_id()?,
+            };
+            let (job_args, result_handle) = prepare_streaming_pair(
+                deadline,
+                self.transform_job_args(
+                    &rid,
+                    &rdata,
+                    &request_args,
+                    tool_name_for_worker.as_deref(),
+                ),
+                spawn_subscribed_listener(self.job_result_app().clone(), job_id, deadline),
+            )
+            .await?;
+
+            let enqueue_future = self.job_app().enqueue_job(
+                meta,
+                None,
+                Some(&worker_name),
+                job_args,
+                None,
+                0,
+                proto::jobworkerp::data::Priority::Medium as i32,
+                (timeout_sec as u64) * 1000,
+                Some(job_id),
+                StreamingType::Internal,
+                tool_name_for_worker,
+                streaming_overrides,
+            );
+            await_streaming_enqueue(deadline, enqueue_future).await?;
+
+            Ok(EnqueuedFunction {
+                job_id,
+                runner_name,
+                result: None,
+                raw_result: None,
+                is_streaming: true,
+                result_handle: Some(result_handle),
+                using: using_for_result,
+            })
+        } else {
+            // Non-streaming: synchronous wait via enqueue_with_worker_name
+            let (job_id, job_result, _stream) = self
+                .enqueue_with_worker_name(
+                    meta,
+                    &worker_name,
+                    &request_args,
+                    None,
+                    timeout_sec,
+                    StreamingType::None,
+                    tool_name_for_worker,
+                )
+                .await?;
+
+            let raw_result = job_result.clone();
+            let result = if let Some(jr) = job_result {
+                match self.extract_job_result_output(jr) {
+                    Ok(bytes) => {
+                        match self
+                            .decode_job_result_output(
+                                None,
+                                Some(&runner_name),
+                                &bytes,
+                                using_for_result.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(json) => Some(json),
+                            Err(_) => Some(serde_json::Value::String(
+                                String::from_utf8_lossy(&bytes).to_string(),
+                            )),
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to extract worker result: {:?}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            Ok(EnqueuedFunction {
+                job_id,
+                runner_name,
+                result,
+                raw_result,
+                is_streaming: false,
+                result_handle: None,
+                using: using_for_result,
+            })
+        }
+    }
+
+    /// Completes a function call enqueued by `enqueue_function_for_llm`: an
+    /// already-completed result is returned as is, and a streaming call is
+    /// awaited through `await_function_result`.
+    async fn await_enqueued_function(
+        &self,
+        enqueued: EnqueuedFunction,
+    ) -> Result<serde_json::Value> {
+        match (enqueued.result, enqueued.result_handle) {
+            (Some(value), _) => Ok(value),
+            (None, Some(handle)) => {
+                self.await_function_result(handle, &enqueued.runner_name, enqueued.using.as_deref())
+                    .await
+            }
+            (None, None) => Err(anyhow::anyhow!("No result or result_handle available")),
+        }
+    }
+
+    /// Awaits the result of a function enqueued with a streaming execution,
+    /// through the result listener that was subscribed before enqueue.
+    /// The whole stream is aggregated into one result (FinalCollected is
+    /// authoritative; otherwise the runner's collect_stream merges the chunks).
     async fn await_function_result(
         &self,
         result_handle: crate::app::job_result::ResultListenerHandle,
         runner_name: &str,
         using: Option<&str>,
     ) -> Result<serde_json::Value> {
-        use proto::jobworkerp::data::result_output_item;
-
         let crate::app::job_result::PreparedJobResult {
             result: job_result,
             stream,
         } = result_handle.await?;
         crate::app::job_result::ensure_successful_job_result(&job_result)?;
 
-        // For streaming jobs: collect from stream (FinalCollected is authoritative)
         if let Some(mut stream) = stream {
-            let mut last_data: Option<Vec<u8>> = None;
+            let mut accumulator = stream_result::ResultStreamAccumulator::default();
             while let Some(item) = stream.next_stream_item().await? {
-                match item.item {
-                    Some(result_output_item::Item::FinalCollected(data)) => {
-                        last_data = Some(data);
-                        break;
-                    }
-                    Some(result_output_item::Item::Data(data)) => {
-                        last_data = Some(data);
-                    }
-                    Some(result_output_item::Item::End(trailer)) => {
-                        proto::stream_error::ensure_end_success(&trailer)?;
-                        break;
-                    }
-                    None => {}
+                if accumulator.push(item)? {
+                    break;
                 }
             }
-            if let Some(data) = last_data {
+            if let Some(data) = accumulator
+                .collect(self.runner_spec_factory(), runner_name, using)
+                .await?
+            {
                 return self
                     .decode_job_result_output(None, Some(runner_name), &data, using)
                     .await;
@@ -1386,8 +1504,9 @@ pub trait FunctionApp:
 
     /// Streaming version of call_function_for_llm.
     ///
-    /// Returns a stream of FunctionResult items for progressive output.
-    /// Used by MCP Server for streaming tool execution results.
+    /// Used by MCP Server for streaming tool execution. A tool call returns
+    /// one result, so the stream yields only the terminal item (the one with
+    /// `last_info`), which carries the whole job output collected into one result.
     fn call_function_for_llm_streaming<'a>(
         &'a self,
         meta: Arc<HashMap<String, String>>,
@@ -1437,6 +1556,7 @@ pub trait FunctionApp:
                         None,
                         timeout_sec,
                         supports_streaming, // streaming enabled
+                        ResultStreamMode::Collected,
                     );
 
                     let mut stream = std::pin::pin!(stream);
@@ -1468,6 +1588,7 @@ pub trait FunctionApp:
                             None,
                             timeout_sec,
                             supports_streaming, // streaming enabled
+                            ResultStreamMode::Collected,
                         );
 
                         let mut stream = std::pin::pin!(stream);
@@ -1491,6 +1612,7 @@ pub trait FunctionApp:
                         // so streaming is enabled by default. The actual streaming behavior
                         // is determined by the worker's job execution.
                         true,
+                        ResultStreamMode::Collected,
                     );
 
                     let mut stream = std::pin::pin!(stream);
@@ -1582,6 +1704,36 @@ fn check_method_supports_streaming(rdata: &RunnerData, tool_name_opt: Option<&st
         }
     }
     true
+}
+
+/// Function calls have no client input feed, so a method that requires one
+/// would wait for input that never arrives.
+fn ensure_callable_as_function(rdata: &RunnerData, using: Option<&str>) -> Result<()> {
+    if find_method_schema(rdata, using).is_some_and(|schema| schema.require_client_stream) {
+        return Err(JobWorkerError::InvalidParameter(format!(
+            "method '{}' of runner '{}' requires client stream input and cannot be called as a function",
+            using.unwrap_or(proto::DEFAULT_METHOD_NAME),
+            rdata.name
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Streaming-only methods have no `run()`, so a non-streaming tool call must
+/// execute them as an Internal stream and collect it. `Both` keeps `run()`,
+/// which already returns the whole result and keeps `JobData.timeout` as the
+/// overall limit.
+fn is_streaming_only_method(rdata: &RunnerData, using: Option<&str>) -> bool {
+    find_method_schema(rdata, using).is_some_and(|schema| {
+        schema.output_type == proto::jobworkerp::data::StreamingOutputType::Streaming as i32
+    })
+}
+
+fn require_runner_name(runner_name: Option<&str>) -> Result<&str> {
+    runner_name.ok_or_else(|| {
+        JobWorkerError::NotFound("Runner name not found for decoding".to_string()).into()
+    })
 }
 
 #[derive(Debug)]
@@ -1849,7 +2001,7 @@ pub(crate) fn transform_function_arguments_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt;
+    use futures::{StreamExt, TryStreamExt};
     use serde_json::json;
 
     #[test]
@@ -2172,6 +2324,7 @@ mod tests {
                         Some(failed_end_stream(code)),
                         Some("COMMAND".to_string()),
                         None,
+                        ResultStreamMode::Chunks,
                     )
                     .collect()
                     .await;
@@ -2194,6 +2347,7 @@ mod tests {
                     Some(normal),
                     Some("COMMAND".to_string()),
                     None,
+                    ResultStreamMode::Chunks,
                 )
                 .collect()
                 .await;
@@ -2269,6 +2423,361 @@ mod tests {
                 .collect()
                 .await;
             assert!(items.is_empty());
+            Ok(())
+        })
+    }
+
+    fn command_chunk(
+        stdout: &str,
+        exit_code: Option<i32>,
+    ) -> proto::jobworkerp::data::ResultOutputItem {
+        use prost::Message;
+        let chunk = jobworkerp_runner::jobworkerp::runner::CommandResult {
+            stdout: Some(stdout.to_string()),
+            exit_code,
+            ..Default::default()
+        };
+        proto::jobworkerp::data::ResultOutputItem {
+            item: Some(proto::jobworkerp::data::result_output_item::Item::Data(
+                chunk.encode_to_vec(),
+            )),
+        }
+    }
+
+    fn success_handle(
+        stream: futures::stream::BoxStream<'static, proto::jobworkerp::data::ResultOutputItem>,
+    ) -> crate::app::job_result::ResultListenerHandle {
+        crate::app::job_result::ResultListenerHandle::from_result_and_stream_for_test(
+            proto::jobworkerp::data::JobResult {
+                data: Some(proto::jobworkerp::data::JobResultData {
+                    status: proto::jobworkerp::data::ResultStatus::Success as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Some(stream),
+        )
+    }
+
+    #[test]
+    fn await_function_result_collects_every_chunk_with_the_runner() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let app = crate::module::test::create_hybrid_test_app().await?;
+            let stream = futures::stream::iter([
+                command_chunk("first ", None),
+                command_chunk("second", Some(0)),
+                proto::stream_error::normal_end_item(HashMap::new()),
+            ])
+            .boxed();
+            let value = app
+                .function_app
+                .await_function_result(success_handle(stream), "COMMAND", None)
+                .await?;
+            assert_eq!(value["stdout"], json!("first second"), "{value}");
+            assert_eq!(value["exitCode"], json!(0), "{value}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn await_function_result_rejects_chunks_without_an_end() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let app = crate::module::test::create_hybrid_test_app().await?;
+            let stream = futures::stream::iter([command_chunk("partial", None)]).boxed();
+            let error = app
+                .function_app
+                .await_function_result(success_handle(stream), "COMMAND", None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("End"), "{error:#}");
+            Ok(())
+        })
+    }
+
+    fn runner_data_with_methods(
+        methods: &[(&str, proto::jobworkerp::data::StreamingOutputType, bool)],
+    ) -> RunnerData {
+        let schemas = methods
+            .iter()
+            .map(|(name, output_type, require_client_stream)| {
+                (
+                    name.to_string(),
+                    proto::jobworkerp::data::MethodSchema {
+                        output_type: *output_type as i32,
+                        require_client_stream: *require_client_stream,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        RunnerData {
+            method_proto_map: Some(proto::jobworkerp::data::MethodProtoMap { schemas }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_streaming_only_methods_are_streamed_for_single_result_calls() {
+        use proto::jobworkerp::data::StreamingOutputType::{Both, NonStreaming, Streaming};
+        let rdata = runner_data_with_methods(&[
+            ("run", Streaming, false),
+            ("both", Both, false),
+            ("plain", NonStreaming, false),
+            ("run_with_client", Streaming, true),
+        ]);
+        for (using, expected) in [
+            (None, true),
+            (Some("run"), true),
+            (Some("both"), false),
+            (Some("plain"), false),
+            // Unknown methods fall back to the default method like enqueue validation.
+            (Some("missing"), true),
+        ] {
+            assert_eq!(
+                is_streaming_only_method(&rdata, using),
+                expected,
+                "{using:?}"
+            );
+        }
+        // Runners without method schemas keep the existing non-streaming call.
+        assert!(!is_streaming_only_method(&RunnerData::default(), None));
+
+        assert!(ensure_callable_as_function(&rdata, Some("run")).is_ok());
+        let error = ensure_callable_as_function(&rdata, Some("run_with_client")).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<JobWorkerError>(),
+                Some(JobWorkerError::InvalidParameter(_))
+            ),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn client_stream_methods_are_rejected_by_function_calls() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let app = crate::module::test::create_hybrid_test_app().await?;
+            let meta = Arc::new(HashMap::new());
+            for name in ["SANDBOX___run_with_client", "COMMAND___run_with_client"] {
+                for error in [
+                    app.function_app
+                        .call_function_for_llm(meta.clone(), name, None, 5)
+                        .await
+                        .unwrap_err(),
+                    app.function_app
+                        .enqueue_function_for_llm(meta.clone(), name, None, 5)
+                        .await
+                        .unwrap_err(),
+                ] {
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<JobWorkerError>(),
+                            Some(JobWorkerError::InvalidParameter(message))
+                                if message.contains("requires client stream input")
+                        ),
+                        "{error:#}"
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn client_stream_methods_are_not_listed_as_functions() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let app = crate::module::test::create_hybrid_test_app().await?;
+            let method_names = |specs: &FunctionSpecs| {
+                let mut names: Vec<String> = specs
+                    .methods
+                    .as_ref()
+                    .map(|m| m.schemas.keys().cloned().collect())
+                    .unwrap_or_default();
+                names.sort();
+                names
+            };
+
+            let functions = app.function_app.find_functions(false, true).await?;
+            for (runner, expected) in [
+                ("SANDBOX", vec!["run"]),
+                ("DOCKER", vec!["run", "run_stream"]),
+                ("COMMAND", vec!["run"]),
+            ] {
+                let specs = functions
+                    .iter()
+                    .find(|f| f.name == runner)
+                    .unwrap_or_else(|| panic!("{runner} must be listed"));
+                assert_eq!(method_names(specs), expected, "{runner}");
+
+                let by_name = app
+                    .function_app
+                    .find_function_by_runner_name(runner)
+                    .await?
+                    .unwrap();
+                assert_eq!(method_names(&by_name), expected, "{runner} by name");
+            }
+
+            let sandbox = app
+                .runner_app
+                .find_runner_by_name("SANDBOX")
+                .await?
+                .unwrap();
+            let target = |using: &str| proto::jobworkerp::function::data::FunctionUsing {
+                function_id: Some(proto::jobworkerp::function::data::FunctionId {
+                    id: Some(
+                        proto::jobworkerp::function::data::function_id::Id::RunnerId(
+                            sandbox.id.unwrap(),
+                        ),
+                    ),
+                }),
+                using: Some(using.to_string()),
+            };
+            assert!(
+                app.function_app
+                    .find_function_by_using(&target("run_with_client"))
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                app.function_app
+                    .find_function_by_using(&target("run"))
+                    .await?
+                    .is_some()
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn streaming_only_method_is_enqueued_by_non_streaming_tool_calls() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let app = crate::module::test::create_hybrid_test_app().await?;
+            let arguments = json!({
+                "settings": {"vm": {"image": "python:3.12"}},
+                "arguments": {"command": "echo", "args": ["hi"]}
+            });
+            // The streaming-only method must be accepted and enqueued. No worker
+            // runs in the test app, so the accepted job times out while awaited.
+            let error = app
+                .function_app
+                .call_function_for_llm(
+                    Arc::new(HashMap::new()),
+                    "SANDBOX",
+                    arguments.as_object().cloned(),
+                    1,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<JobWorkerError>(),
+                    Some(JobWorkerError::TimeoutError(_))
+                ),
+                "{error:#}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn function_result_stream_puts_the_collected_result_in_the_terminal_item() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let app = crate::module::test::create_hybrid_test_app().await?;
+            let chunks = || {
+                futures::stream::iter([
+                    command_chunk("first ", None),
+                    command_chunk("second", Some(0)),
+                    proto::stream_error::normal_end_item(HashMap::new()),
+                ])
+                .boxed()
+            };
+            for mode in [ResultStreamMode::Collected, ResultStreamMode::Chunks] {
+                let results: Vec<_> = app
+                    .function_app
+                    .process_job_result_to_stream(
+                        "1".to_string(),
+                        0,
+                        None,
+                        Some(chunks()),
+                        Some("COMMAND".to_string()),
+                        None,
+                        mode,
+                    )
+                    .try_collect()
+                    .await?;
+                let terminal = results.last().unwrap();
+                assert!(terminal.last_info.is_some());
+                if mode == ResultStreamMode::Collected {
+                    // Only the terminal item, carrying the collected result.
+                    assert_eq!(results.len(), 1, "{results:?}");
+                    let value: serde_json::Value = serde_json::from_str(&terminal.output)?;
+                    assert_eq!(value["stdout"], json!("first second"), "{value}");
+                } else {
+                    assert_eq!(results.len(), 3, "{results:?}");
+                    assert_eq!(terminal.output, "");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn function_result_stream_collects_final_collected_and_keeps_failures() -> Result<()> {
+        use proto::jobworkerp::data::ResultStatus;
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let app = crate::module::test::create_hybrid_test_app().await?;
+            let final_collected = {
+                use prost::Message;
+                jobworkerp_runner::jobworkerp::runner::CommandResult {
+                    stdout: Some("aggregated".to_string()),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            };
+            let results: Vec<_> = app
+                .function_app
+                .process_job_result_to_stream(
+                    "1".to_string(),
+                    0,
+                    None,
+                    Some(
+                        futures::stream::iter([proto::jobworkerp::data::ResultOutputItem {
+                            item: Some(
+                                proto::jobworkerp::data::result_output_item::Item::FinalCollected(
+                                    final_collected,
+                                ),
+                            ),
+                        }])
+                        .boxed(),
+                    ),
+                    Some("COMMAND".to_string()),
+                    None,
+                    ResultStreamMode::Collected,
+                )
+                .try_collect()
+                .await?;
+            let value: serde_json::Value = serde_json::from_str(&results.last().unwrap().output)?;
+            assert_eq!(value["stdout"], json!("aggregated"));
+
+            let results: Vec<_> = app
+                .function_app
+                .process_job_result_to_stream(
+                    "1".to_string(),
+                    0,
+                    None,
+                    Some(failed_end_stream(
+                        proto::jobworkerp::data::StreamErrorCode::ExecutionFailed,
+                    )),
+                    Some("COMMAND".to_string()),
+                    None,
+                    ResultStreamMode::Collected,
+                )
+                .try_collect()
+                .await?;
+            let terminal = results.last().unwrap();
+            assert_eq!(terminal.status, Some(ResultStatus::MaxRetry as i32));
+            assert_eq!(terminal.error_message.as_deref(), Some("runner failed"));
+            assert_eq!(terminal.output, "");
             Ok(())
         })
     }

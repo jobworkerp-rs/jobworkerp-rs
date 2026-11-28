@@ -1,4 +1,5 @@
 use crate::app::JobBuilder;
+use crate::app::job::{ResolvedJobParams, resolve_job_params};
 use crate::module::AppModule;
 use anyhow::Result;
 use infra::infra::IdGeneratorWrapper;
@@ -9,7 +10,8 @@ use infra::infra::job::status::execution::RunningStatusCandidate;
 use infra::infra::worker_instance::{ExpiredWorkerInstance, WorkerInstanceRecoveryRepository};
 use jobworkerp_base::WORKER_INSTANCE_CONFIG;
 use proto::jobworkerp::data::{
-    JobResult, JobResultData, JobResultId, QueueType, ResultOutput, ResultStatus,
+    JobData, JobExecutionOverrides, JobId, JobResult, JobResultData, JobResultId, QueueType,
+    ResponseType, ResultOutput, ResultStatus, WorkerData, WorkerId,
 };
 use rand::RngExt;
 use std::sync::Arc;
@@ -200,68 +202,48 @@ impl WorkerInstanceRecoveryCoordinator {
                     continue;
                 }
                 let worker_id = RdbJobStatusExecutionRepository::candidate_worker_id(&candidate);
-                let Some(worker_data) = self.app_module.worker_app.find_data(&worker_id).await?
-                else {
-                    tracing::warn!(
-                        worker_id = worker_id.value,
-                        "lost job worker is absent; leaving status for later recovery"
-                    );
-                    continue;
-                };
+                let worker_data = self.app_module.worker_app.find_data(&worker_id).await?;
 
                 let Some(claim) = self.status.claim_running(&candidate).await? else {
                     continue;
                 };
-                let resolved =
-                    crate::app::job::resolve_job_params(&worker_data, job_data.overrides.as_ref());
                 let now = command_utils::util::datetime::now_millis();
-                let result_data = JobResultData {
-                    error: None,
-                    job_id: Some(job_id),
-                    status: ResultStatus::ErrorAndRetry as i32,
-                    output: Some(ResultOutput {
-                        items: b"worker instance was lost before job completion".to_vec(),
-                    }),
-                    start_time: candidate.start_time.unwrap_or(now),
-                    end_time: now,
-                    worker_id: Some(worker_id),
-                    args: job_data.args,
-                    uniq_key: job_data.uniq_key,
-                    retried: job_data.retried,
-                    max_retry: resolved
-                        .retry_policy
-                        .as_ref()
-                        .map(|policy| policy.max_retry)
-                        .unwrap_or_default(),
-                    priority: job_data.priority,
-                    timeout: job_data.timeout,
-                    streaming_type: job_data.streaming_type,
-                    enqueue_time: job_data.enqueue_time,
-                    run_after_time: job_data.run_after_time,
-                    response_type: resolved.response_type,
-                    store_success: resolved.store_success,
-                    store_failure: resolved.store_failure,
-                    worker_name: worker_data.name.clone(),
-                    using: job_data.using,
-                    broadcast_results: resolved.broadcast_results,
-                    resolved_retry_policy: resolved.retry_policy,
-                };
-                let mut retry_job = Self::build_retry_job(&result_data, &worker_data, &metadata);
-                let result_already_saved = if retry_job.is_some() {
-                    match self
-                        .app_module
-                        .job_result_app
-                        .find_job_result_list_by_job_id(&job_id)
-                        .await
-                    {
-                        Ok(results) => Self::has_recovery_failure_result(&results, &result_data),
-                        Err(error) => {
-                            let _ = self.status.restore_running(&claim).await;
-                            return Err(error);
-                        }
+                let result_data = lost_job_result(
+                    &candidate,
+                    job_id,
+                    worker_id,
+                    &job_data,
+                    worker_data.as_ref(),
+                    now,
+                );
+                if worker_data.is_none() {
+                    // The worker is gone for good (a reaped temp worker, or a
+                    // deleted one): without a retry the job ends here, rather
+                    // than staying RUNNING for a recovery that would never
+                    // find the worker.
+                    tracing::warn!(
+                        job_id = job_id.value,
+                        worker_id = worker_id.value,
+                        "lost job worker is absent; finishing the job as failed"
+                    );
+                }
+                let mut retry = worker_data.as_ref().and_then(|worker_data| {
+                    Self::build_retry_job(&result_data, worker_data, &metadata)
+                        .map(|retry_job| (retry_job, worker_data))
+                });
+                // A previous attempt may have stored the result and then failed
+                // to publish the retry or to complete the job.
+                let result_already_saved = match self
+                    .app_module
+                    .job_result_app
+                    .find_job_result_list_by_job_id(&job_id)
+                    .await
+                {
+                    Ok(results) => Self::has_recovery_failure_result(&results, &result_data),
+                    Err(error) => {
+                        let _ = self.status.restore_running(&claim).await;
+                        return Err(error);
                     }
-                } else {
-                    false
                 };
                 let result_id = JobResultId {
                     value: self.id_generator.generate_id()?,
@@ -284,7 +266,7 @@ impl WorkerInstanceRecoveryCoordinator {
                     let _ = self.status.restore_running(&claim).await;
                     return Err(error);
                 }
-                let completion = if let Some(retry_job) = retry_job.as_mut() {
+                let completion = if let Some((retry_job, worker_data)) = retry.as_mut() {
                     let retry_job_id = *Self::retry_job_id(retry_job)?;
                     let retry_data = retry_job
                         .data
@@ -468,7 +450,7 @@ impl WorkerInstanceRecoveryCoordinator {
             let Some(data) = existing.data.as_ref() else {
                 return false;
             };
-            data.status == ResultStatus::ErrorAndRetry as i32
+            data.status == result.status
                 && data.worker_id == result.worker_id
                 && data.start_time == result.start_time
         })
@@ -476,6 +458,83 @@ impl WorkerInstanceRecoveryCoordinator {
 }
 
 impl JobBuilder for WorkerInstanceRecoveryCoordinator {}
+
+/// How the result of a lost job is delivered and kept. Without its worker,
+/// the job's overrides decide what they cover; otherwise the result goes to a
+/// waiting caller (DIRECT), the failure is stored for a later look, and the
+/// job is not retried, since it cannot run without its worker.
+fn lost_job_params(
+    worker_data: Option<&WorkerData>,
+    overrides: Option<&JobExecutionOverrides>,
+) -> ResolvedJobParams {
+    match worker_data {
+        Some(worker_data) => resolve_job_params(worker_data, overrides),
+        None => ResolvedJobParams {
+            retry_policy: None,
+            ..resolve_job_params(
+                &WorkerData {
+                    response_type: ResponseType::Direct as i32,
+                    store_failure: true,
+                    ..Default::default()
+                },
+                overrides,
+            )
+        },
+    }
+}
+
+/// The failure result of a job lost with its worker instance.
+fn lost_job_result(
+    candidate: &RunningStatusCandidate,
+    job_id: JobId,
+    worker_id: WorkerId,
+    job_data: &JobData,
+    worker_data: Option<&WorkerData>,
+    now: i64,
+) -> JobResultData {
+    let resolved = lost_job_params(worker_data, job_data.overrides.as_ref());
+    let (status, message): (_, &[u8]) = match worker_data {
+        Some(_) => (
+            ResultStatus::ErrorAndRetry,
+            b"worker instance was lost before job completion",
+        ),
+        None => (
+            ResultStatus::FatalError,
+            b"worker instance was lost before job completion, and the worker no longer exists",
+        ),
+    };
+    JobResultData {
+        error: None,
+        job_id: Some(job_id),
+        status: status as i32,
+        output: Some(ResultOutput {
+            items: message.to_vec(),
+        }),
+        start_time: candidate.start_time.unwrap_or(now),
+        end_time: now,
+        worker_id: Some(worker_id),
+        args: job_data.args.clone(),
+        uniq_key: job_data.uniq_key.clone(),
+        retried: job_data.retried,
+        max_retry: resolved
+            .retry_policy
+            .as_ref()
+            .map(|policy| policy.max_retry)
+            .unwrap_or_default(),
+        priority: job_data.priority,
+        timeout: job_data.timeout,
+        streaming_type: job_data.streaming_type,
+        enqueue_time: job_data.enqueue_time,
+        run_after_time: job_data.run_after_time,
+        response_type: resolved.response_type,
+        store_success: resolved.store_success,
+        store_failure: resolved.store_failure,
+        worker_name: worker_data.map(|w| w.name.clone()).unwrap_or_default(),
+        using: job_data.using.clone(),
+        broadcast_results: resolved.broadcast_results,
+        resolved_retry_policy: resolved.retry_policy,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -535,6 +594,7 @@ mod tests {
     #[test]
     fn recovery_failure_result_is_matched_to_the_lost_execution() {
         let result = JobResultData {
+            status: ResultStatus::ErrorAndRetry as i32,
             worker_id: Some(proto::jobworkerp::data::WorkerId { value: 2 }),
             start_time: 1_000,
             ..Default::default()
@@ -565,6 +625,37 @@ mod tests {
             !WorkerInstanceRecoveryCoordinator::has_recovery_failure_result(
                 &[different_execution],
                 &result
+            )
+        );
+    }
+
+    // The final failure of a lost job without its worker is not stored twice
+    // either, and is not mistaken for an earlier retryable failure.
+    #[test]
+    fn recovery_failure_result_is_matched_by_its_status() {
+        let fatal = JobResultData {
+            status: ResultStatus::FatalError as i32,
+            worker_id: Some(proto::jobworkerp::data::WorkerId { value: 2 }),
+            start_time: 1_000,
+            ..Default::default()
+        };
+        let stored = |status: ResultStatus| JobResult {
+            data: Some(JobResultData {
+                status: status as i32,
+                ..fatal.clone()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            WorkerInstanceRecoveryCoordinator::has_recovery_failure_result(
+                &[stored(ResultStatus::FatalError)],
+                &fatal
+            )
+        );
+        assert!(
+            !WorkerInstanceRecoveryCoordinator::has_recovery_failure_result(
+                &[stored(ResultStatus::ErrorAndRetry)],
+                &fatal
             )
         );
     }
@@ -613,5 +704,265 @@ mod tests {
             WorkerInstanceRecoveryCoordinator::next_recovery_cursor(10, 15),
             15
         );
+    }
+
+    #[test]
+    fn a_lost_job_with_its_worker_follows_the_worker() {
+        let worker = WorkerData {
+            response_type: ResponseType::NoResult as i32,
+            store_failure: false,
+            broadcast_results: true,
+            retry_policy: Some(proto::jobworkerp::data::RetryPolicy {
+                max_retry: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            lost_job_params(Some(&worker), None),
+            resolve_job_params(&worker, None)
+        );
+    }
+
+    #[test]
+    fn a_lost_job_without_its_worker_is_delivered_stored_and_not_retried() {
+        let params = lost_job_params(None, None);
+        assert_eq!(params.response_type, ResponseType::Direct as i32);
+        assert!(params.store_failure);
+        assert!(!params.store_success);
+        assert!(!params.broadcast_results);
+        assert_eq!(params.retry_policy, None);
+    }
+
+    #[test]
+    fn the_overrides_of_a_lost_job_without_its_worker_come_first_except_retry() {
+        let overrides = JobExecutionOverrides {
+            response_type: Some(ResponseType::NoResult as i32),
+            store_success: Some(true),
+            store_failure: Some(false),
+            broadcast_results: Some(true),
+            retry_policy: Some(proto::jobworkerp::data::RetryPolicy {
+                max_retry: 3,
+                ..Default::default()
+            }),
+        };
+        let params = lost_job_params(None, Some(&overrides));
+        assert_eq!(params.response_type, ResponseType::NoResult as i32);
+        assert!(params.store_success);
+        assert!(!params.store_failure);
+        assert!(params.broadcast_results);
+        assert_eq!(
+            params.retry_policy, None,
+            "it cannot run without its worker"
+        );
+    }
+
+    /// A registry holding one expired instance that took part in the recovery.
+    #[derive(Debug)]
+    struct OneExpiredInstance(i64);
+
+    #[async_trait::async_trait]
+    impl WorkerInstanceRecoveryRepository for OneExpiredInstance {
+        async fn find_expired_for_recovery(
+            &self,
+            _timeout_millis: i64,
+        ) -> Result<Vec<ExpiredWorkerInstance>> {
+            Ok(vec![ExpiredWorkerInstance {
+                instance: proto::jobworkerp::data::WorkerInstance {
+                    id: Some(proto::jobworkerp::data::WorkerInstanceId { value: self.0 }),
+                    data: Some(proto::jobworkerp::data::WorkerInstanceData {
+                        rdb_status_index_recovery_version: RDB_STATUS_RECOVERY_PROTOCOL_VERSION,
+                        ..Default::default()
+                    }),
+                },
+                observed_heartbeat_millis: 0,
+                registry_value: vec![],
+            }])
+        }
+        async fn delete_expired_observed(
+            &self,
+            _expired: &ExpiredWorkerInstance,
+            _timeout_millis: i64,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+        async fn try_lock_expired(
+            &self,
+            _expired: &ExpiredWorkerInstance,
+            _timeout_millis: i64,
+            _recovery_id: &str,
+            _lock_ttl_millis: i64,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+        async fn refresh_recovery_lock(
+            &self,
+            _instance_id: i64,
+            _recovery_id: &str,
+            _lock_ttl_millis: i64,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+        async fn release_recovery_lock(
+            &self,
+            _instance_id: i64,
+            _recovery_id: &str,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+        async fn delete_expired_owned(
+            &self,
+            _expired: &ExpiredWorkerInstance,
+            _timeout_millis: i64,
+            _recovery_id: &str,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    /// Recover a temp worker job lost with its worker instance, after its run
+    /// went past its timeout. `keep_worker`: whether the temp worker is still
+    /// there, or was reaped first.
+    async fn recover_lost_temp_worker_job(
+        keep_worker: bool,
+    ) -> Result<(Arc<AppModule>, proto::jobworkerp::data::JobId)> {
+        use infra::infra::job::status::rdb::StatusIndexUpdate;
+        use infra_utils::infra::rdb::UseRdbPool;
+        use prost::Message;
+        use proto::jobworkerp::data::{
+            JobProcessingStatus, Priority, QueueType, ResponseType, RunnerId, StreamingType,
+            WorkerData,
+        };
+        const INSTANCE_ID: i64 = 9_400_001;
+
+        let app = Arc::new(crate::module::test::create_hybrid_test_app_with_indexing(true).await?);
+        let (job_id, _, _) = app
+            .job_app
+            .enqueue_job_with_temp_worker(
+                Arc::new(std::collections::HashMap::new()),
+                WorkerData {
+                    name: "lost_temp_job".to_string(),
+                    runner_id: Some(RunnerId { value: 1 }),
+                    queue_type: QueueType::Normal as i32,
+                    response_type: ResponseType::NoResult as i32,
+                    ..Default::default()
+                },
+                jobworkerp_runner::jobworkerp::runner::CommandArgs {
+                    command: "true".to_string(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+                None,
+                0,
+                Priority::Medium as i32,
+                1_000,
+                None,
+                StreamingType::None,
+                None,
+                None,
+            )
+            .await?;
+        let worker_id = crate::app::worker::find_temp_entry_by_job(app.worker_app.as_ref(), job_id)
+            .await?
+            .and_then(|e| e.record.worker_id())
+            .expect("recorded");
+
+        // The instance ran the job, then was lost long ago.
+        app.job_processing_status_repository()
+            .upsert_status(&job_id, &JobProcessingStatus::Running)
+            .await?;
+        let rdb = app.repositories.rdb_module.as_ref().expect("scalable");
+        rdb.rdb_job_processing_status_index_repository
+            .as_ref()
+            .expect("indexing enabled")
+            .index_status_update(StatusIndexUpdate {
+                job_id: &job_id,
+                status: &JobProcessingStatus::Running,
+                worker_id: &worker_id,
+                channel: None,
+                priority: Priority::Medium as i32,
+                enqueue_time: 0,
+                is_streamable: false,
+                broadcast_results: false,
+                worker_instance_id: Some(INSTANCE_ID),
+            })
+            .await?;
+        sqlx::query("UPDATE job_processing_status SET start_time = ? WHERE job_id = ?")
+            .bind(1_000i64)
+            .bind(job_id.value)
+            .execute(rdb.job_repository.db_pool())
+            .await?;
+        if !keep_worker {
+            assert!(app.worker_app.delete_temp(&worker_id).await?);
+        }
+
+        let coordinator = WorkerInstanceRecoveryCoordinator::new(
+            Arc::new(OneExpiredInstance(INSTANCE_ID)),
+            RdbJobStatusExecutionRepository::new(Arc::new(rdb.job_repository.db_pool().clone())),
+            app.clone(),
+        );
+        coordinator.recover_expired_instances(90_000).await?;
+        assert!(
+            coordinator
+                .status
+                .find_running_by_instance(INSTANCE_ID, 0, 10)
+                .await?
+                .is_empty(),
+            "the RUNNING row is settled"
+        );
+        assert_eq!(app.job_app.find_job_status(&job_id).await?, None);
+        Ok((app, job_id))
+    }
+
+    async fn results_of(
+        app: &AppModule,
+        job_id: &proto::jobworkerp::data::JobId,
+    ) -> Result<Vec<JobResultData>> {
+        Ok(app
+            .job_result_app
+            .find_job_result_list_by_job_id(job_id)
+            .await?
+            .into_iter()
+            .filter_map(|r| r.data)
+            .collect())
+    }
+
+    // Without its worker the job cannot run again, so the recovery must end
+    // it rather than keep it RUNNING for a later attempt that would never
+    // find the worker.
+    #[test]
+    fn a_lost_job_without_its_worker_ends_as_a_fatal_error() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let (app, job_id) = recover_lost_temp_worker_job(false).await?;
+            let results = results_of(&app, &job_id).await?;
+            assert_eq!(results.len(), 1, "{results:?}");
+            assert_eq!(results[0].status, ResultStatus::FatalError as i32);
+            assert_eq!(results[0].max_retry, 0);
+            // Delivered to a waiting caller too, whatever the worker said.
+            use infra::infra::job::queue::redis::RedisJobQueueRepository;
+            let (delivered, _) = app
+                .repositories
+                .redis_module
+                .as_ref()
+                .expect("scalable")
+                .redis_job_queue_repository
+                .wait_for_result_queue_for_response(&job_id, Some(1_000), false)
+                .await?;
+            let delivered = delivered.data.expect("result data");
+            assert_eq!(delivered.status, ResultStatus::FatalError as i32);
+            assert_eq!(delivered.worker_name, "");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_lost_job_with_its_worker_and_no_retry_is_completed() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let (app, job_id) = recover_lost_temp_worker_job(true).await?;
+            // The worker stores no result (NoResult, store_failure false), and
+            // has no retry policy: the job is completed with the worker loss.
+            assert!(results_of(&app, &job_id).await?.is_empty());
+            Ok(())
+        })
     }
 }

@@ -1,6 +1,5 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use command_utils::text::TextUtil;
 use dashmap::DashMap;
 use infra::infra::module::rdb::{RdbChanRepositoryModule, UseRdbChanRepositoryModule};
 use infra::infra::worker::pubsub::UseChanWorkerPubSubRepository;
@@ -19,17 +18,20 @@ use crate::app::runner::{
 };
 
 use super::super::{StorageConfig, UseStorageConfig};
-use super::{WorkerApp, WorkerAppCacheHelper, is_unique_violation};
+use super::{
+    TempWorkerEntry, TempWorkerJob, TempWorkerRecord, WorkerApp, WorkerAppCacheHelper,
+    is_unique_violation, temp_worker_data, validate_persistent_worker_name,
+};
 
-async fn cache_temp_worker_after_moka<F, Fut>(
-    temp_worker_cache: &DashMap<i64, Worker>,
+async fn cache_temp_worker_after_moka<V, F, Fut>(
+    temp_worker_cache: &DashMap<i64, V>,
     worker_id: WorkerId,
-    worker: Worker,
+    worker: V,
     cache_worker: F,
 ) -> Result<()>
 where
-    F: FnOnce(Worker) -> Fut + Send,
-    Fut: Future<Output = Result<Worker>> + Send,
+    F: FnOnce(V) -> Fut + Send,
+    Fut: Future<Output = Result<V>> + Send,
 {
     let worker = cache_worker(worker).await?;
     temp_worker_cache.insert(worker_id.value, worker);
@@ -46,7 +48,7 @@ pub struct RdbWorkerAppImpl {
     /// MokaCache has a unified TTL for all entries, so temporary workers may be evicted
     /// before long-running jobs complete. This DashMap stores temporary workers permanently
     /// until explicitly deleted via delete_temp().
-    temp_worker_cache: Arc<DashMap<i64, Worker>>,
+    temp_worker_cache: Arc<DashMap<i64, TempWorkerEntry>>,
     repositories: Arc<RdbChanRepositoryModule>,
     descriptor_cache: Arc<MokaCacheImpl<Arc<String>, RunnerDataWithDescriptor>>,
     runner_app: Arc<RdbRunnerAppImpl>,
@@ -79,6 +81,7 @@ impl RdbWorkerAppImpl {
 #[async_trait]
 impl WorkerApp for RdbWorkerAppImpl {
     async fn create(&self, worker: &WorkerData) -> Result<WorkerId> {
+        validate_persistent_worker_name(&worker.name)?;
         let wsid = worker
             .runner_id
             .ok_or_else(|| JobWorkerError::InvalidParameter("runner_id is required".to_string()))?;
@@ -104,17 +107,14 @@ impl WorkerApp for RdbWorkerAppImpl {
         Ok(wid)
     }
 
-    async fn create_temp(&self, worker: WorkerData, with_random_name: bool) -> Result<WorkerId> {
+    async fn create_temp(&self, worker: WorkerData, job: TempWorkerJob) -> Result<Worker> {
         let wsid = worker
             .runner_id
             .ok_or_else(|| JobWorkerError::InvalidParameter("runner_id is required".to_string()))?;
         self.validate_runner_settings_data(&wsid, worker.runner_settings.as_slice())
             .await?;
 
-        let mut wdata = worker;
-        if with_random_name {
-            wdata.name = TextUtil::generate_random_key(Some(&wdata.name));
-        }
+        let wdata = temp_worker_data(worker);
         let wid = WorkerId {
             value: self.id_generator.generate_id()?,
         };
@@ -125,16 +125,49 @@ impl WorkerApp for RdbWorkerAppImpl {
 
         // Populate the expiring cache first so cancellation cannot leave a
         // permanent temporary-worker entry in the TTL-free fallback map.
-        cache_temp_worker_after_moka(&self.temp_worker_cache, wid, worker, |worker| async move {
-            self.create_cache(&wid, &worker).await?;
-            Ok(worker)
+        let entry = TempWorkerEntry {
+            record: TempWorkerRecord::new(
+                worker.clone(),
+                job,
+                command_utils::util::datetime::now_millis(),
+            ),
+            started_at: None,
+        };
+        let cached = worker.clone();
+        cache_temp_worker_after_moka(&self.temp_worker_cache, wid, entry, |entry| async move {
+            self.create_cache(&wid, &cached).await?;
+            Ok(entry)
         })
         .await?;
         // not broadcast to runner (single instance for rdb only)
-        Ok(wid)
+        Ok(worker)
+    }
+
+    async fn find_all_temp_entries(&self) -> Result<Vec<TempWorkerEntry>> {
+        Ok(self
+            .temp_worker_cache
+            .iter()
+            .map(|e| e.value().clone())
+            .collect())
+    }
+
+    async fn find_temp_entry(&self, id: &WorkerId) -> Result<Option<TempWorkerEntry>> {
+        Ok(self
+            .temp_worker_cache
+            .get(&id.value)
+            .map(|e| e.value().clone()))
+    }
+
+    async fn mark_temp_started(&self, id: &WorkerId, started_at: i64) -> Result<bool> {
+        Ok(self
+            .temp_worker_cache
+            .get_mut(&id.value)
+            .map(|mut entry| entry.started_at = Some(started_at))
+            .is_some())
     }
 
     async fn upsert_by_name(&self, worker: &WorkerData) -> Result<WorkerId> {
+        validate_persistent_worker_name(&worker.name)?;
         let wsid = worker
             .runner_id
             .ok_or_else(|| JobWorkerError::InvalidParameter("runner_id is required".to_string()))?;
@@ -180,11 +213,14 @@ impl WorkerApp for RdbWorkerAppImpl {
 
     async fn update(&self, id: &WorkerId, worker: &Option<WorkerData>) -> Result<bool> {
         if let Some(w) = worker {
+            validate_persistent_worker_name(&w.name)?;
             let wsid = w.runner_id.ok_or_else(|| {
                 JobWorkerError::InvalidParameter("runner_id is required".to_string())
             })?;
             self.validate_runner_settings_data(&wsid, w.runner_settings.as_slice())
                 .await?;
+            // A rename leaves the cache under the old name answering for it.
+            let old_name = self.find(id).await?.and_then(|w| w.data).map(|d| d.name);
 
             let pool = self.rdb_worker_repository().db_pool();
             let mut tx = pool.begin().await.map_err(JobWorkerError::DBError)?;
@@ -192,8 +228,10 @@ impl WorkerApp for RdbWorkerAppImpl {
             tx.commit().await.map_err(JobWorkerError::DBError)?;
 
             // clear memory cache (XXX without limit offset cache)
-            self.clear_cache(id).await;
-            self.clear_cache_by_name(&w.name).await;
+            self.clear_worker_cache(Some(id), Some(&w.name)).await;
+            if let Some(old_name) = old_name.filter(|n| *n != w.name) {
+                self.clear_cache_by_name(&old_name).await;
+            }
             // notify worker change for runner pool release in standalone mode
             let _ = self
                 .chan_worker_pubsub_repository()
@@ -208,14 +246,10 @@ impl WorkerApp for RdbWorkerAppImpl {
     }
 
     async fn delete(&self, id: &WorkerId) -> Result<bool> {
-        let res = if let Some(Worker {
-            id: _,
-            data: Some(wd),
-        }) = self.find(id).await?
-        {
+        let deleted = self.find(id).await?.and_then(|w| w.data);
+        let res = if let Some(wd) = deleted.as_ref() {
             self.rdb_worker_repository().delete(id).await?;
-            self.clear_cache(id).await;
-            self.clear_cache_by_name(&wd.name).await;
+            self.clear_worker_cache(Some(id), Some(&wd.name)).await;
             Ok(true)
         } else {
             Ok(false)
@@ -224,13 +258,13 @@ impl WorkerApp for RdbWorkerAppImpl {
         // (sent regardless of worker existence; worker side checks whether action is needed)
         let _ = self
             .chan_worker_pubsub_repository()
-            .publish_worker_deleted(id)
+            .publish_worker_deleted(id, deleted.as_ref())
             .inspect_err(|e| tracing::error!("failed to publish worker deleted: {:?}", e));
         res
     }
 
     // Delete a temp worker from memory cache only (not from RDB).
-    // No pubsub notification needed: temp workers have use_static=false,
+    // No pubsub notification needed: create_temp forces use_static=false,
     // so no runner pool is created for them (see RunnerFactoryWithPoolMap::add_and_get_runner).
     async fn delete_temp(&self, id: &WorkerId) -> Result<bool> {
         // Remove from TTL-free temp_worker_cache
@@ -239,7 +273,7 @@ impl WorkerApp for RdbWorkerAppImpl {
         // Get worker name for cache clearing
         let worker_name = removed
             .as_ref()
-            .and_then(|(_, w)| w.data.as_ref().map(|d| d.name.clone()));
+            .and_then(|(_, e)| e.record.worker_data().map(|d| d.name.clone()));
         let existed = removed.is_some();
 
         // Clear MokaCache (id cache and name cache)
@@ -253,6 +287,7 @@ impl WorkerApp for RdbWorkerAppImpl {
 
     async fn delete_all(&self) -> Result<bool> {
         let res = self.rdb_worker_repository().delete_all().await?;
+        self.temp_worker_cache.clear();
         self.clear_cache_all().await;
         // notify all workers deleted for runner pool release in standalone mode
         let _ = self
@@ -344,7 +379,7 @@ impl WorkerApp for RdbWorkerAppImpl {
         Ok(self
             .temp_worker_cache
             .get(&id.value)
-            .map(|entry| entry.value().clone()))
+            .and_then(|entry| entry.record.worker.clone()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -385,18 +420,28 @@ impl WorkerApp for RdbWorkerAppImpl {
         // .await
     }
 
+    // The RDB dispatcher picks the workers of a channel from this list, so it
+    // holds every persistent worker (from the RDB) and every temp worker: a
+    // temp worker can hold DB_ONLY jobs too.
     async fn find_all_worker_list(&self) -> Result<Vec<Worker>>
     where
         Self: Send + 'static,
     {
         let k = Arc::new(Self::find_all_list_cache_key());
-        self.list_memory_cache
+        let mut workers = self
+            .list_memory_cache
             .with_cache(&k, || async {
                 self.rdb_worker_repository()
                     .find_list(vec![], None, None, None, None, None, vec![], None, None)
                     .await
             })
-            .await
+            .await?;
+        workers.extend(
+            self.temp_worker_cache
+                .iter()
+                .filter_map(|e| e.record.worker.clone()),
+        );
+        Ok(workers)
     }
     async fn count(&self) -> Result<i64>
     where
@@ -429,15 +474,7 @@ impl WorkerApp for RdbWorkerAppImpl {
     }
     // for pubsub (XXX common logic...)
     async fn clear_cache_by(&self, id: Option<&WorkerId>, name: Option<&String>) -> Result<()> {
-        if let Some(i) = id {
-            self.clear_cache(i).await;
-        }
-        if let Some(n) = name {
-            self.clear_cache_by_name(n).await;
-        }
-        if id.is_none() && name.is_none() {
-            self.clear_cache_all().await;
-        }
+        self.clear_worker_cache(id, name.map(String::as_str)).await;
         Ok(())
     }
 }
@@ -494,9 +531,7 @@ mod tests {
     use infra::infra::job::rows::JobqueueAndCodec;
     use infra::infra::module::rdb::test::setup_test_rdb_module;
     use infra_utils::infra::test::TEST_RUNTIME;
-    use jobworkerp_base::codec::UseProstCodec;
     use memory_utils::cache::moka::MokaCacheImpl;
-    use proto::TestRunnerSettings;
     use proto::jobworkerp::data::{RunnerId, StorageType, Worker, WorkerData, WorkerId};
     use std::sync::Arc;
     use std::time::Duration;
@@ -549,9 +584,7 @@ mod tests {
         // Test creating multiple workers, finding them, updating one, and deleting one
         TEST_RUNTIME.block_on(async {
             let app = create_test_app(false).await?;
-            let runner_settings = JobqueueAndCodec::serialize_message(&TestRunnerSettings {
-                name: "testRunner1".to_string(),
-            })?;
+            let runner_settings = Vec::<u8>::new();
 
             let w1 = WorkerData {
                 name: "test_rdb_1".to_string(),
@@ -626,9 +659,7 @@ mod tests {
     fn test_upsert_by_name() -> Result<()> {
         TEST_RUNTIME.block_on(async {
             let app = create_test_app(false).await?;
-            let runner_settings = JobqueueAndCodec::serialize_message(&TestRunnerSettings {
-                name: "testUpsertRunner".to_string(),
-            })?;
+            let runner_settings = Vec::<u8>::new();
 
             let w1 = WorkerData {
                 name: "test_upsert_rdb".to_string(),
@@ -682,9 +713,7 @@ mod tests {
         // Test creating a temporary worker, finding it, and deleting it
         TEST_RUNTIME.block_on(async {
             let app = create_test_app(false).await?;
-            let runner_settings = JobqueueAndCodec::serialize_message(&TestRunnerSettings {
-                name: "testRdbTempRunner".to_string(),
-            })?;
+            let runner_settings = Vec::<u8>::new();
 
             let temp_worker = WorkerData {
                 name: "temp_rdb_worker".to_string(),
@@ -693,7 +722,11 @@ mod tests {
                 ..Default::default()
             };
 
-            let id = app.create_temp(temp_worker.clone(), true).await?;
+            let id = app
+                .create_temp(temp_worker.clone(), crate::app::worker::test_temp_job())
+                .await?
+                .id
+                .unwrap();
             assert!(id.value > 0);
 
             // Find the worker
@@ -706,7 +739,7 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .name
-                    .starts_with(&temp_worker.name)
+                    .starts_with(&format!("__{}_", temp_worker.name))
             );
 
             let deleted = app.delete_temp(&id).await?;
@@ -785,13 +818,23 @@ mod tests {
     }
 
     #[test]
+    fn temp_worker_is_recorded_with_its_job_and_start() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = create_test_app(false).await?;
+            crate::app::worker::assert_temp_worker_is_recorded_with_its_job(
+                &app,
+                RunnerId { value: 1 },
+            )
+            .await
+        })
+    }
+
+    #[test]
     fn test_create_temp_survives_cache_ttl() -> Result<()> {
         // Test that temporary workers survive MokaCache TTL expiration
         TEST_RUNTIME.block_on(async {
             let app = create_test_app_with_short_ttl().await?;
-            let runner_settings = JobqueueAndCodec::serialize_message(&TestRunnerSettings {
-                name: "testTempTtlRunner".to_string(),
-            })?;
+            let runner_settings = Vec::<u8>::new();
 
             let temp_worker = WorkerData {
                 name: "temp_ttl_worker".to_string(),
@@ -800,7 +843,11 @@ mod tests {
                 ..Default::default()
             };
 
-            let id = app.create_temp(temp_worker.clone(), true).await?;
+            let id = app
+                .create_temp(temp_worker.clone(), crate::app::worker::test_temp_job())
+                .await?
+                .id
+                .unwrap();
             assert!(id.value > 0);
 
             // Wait for MokaCache TTL to expire (100ms + buffer)
@@ -820,7 +867,7 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .name
-                    .starts_with(&temp_worker.name)
+                    .starts_with(&format!("__{}_", temp_worker.name))
             );
 
             // delete_temp should still work after TTL expiration
@@ -848,9 +895,7 @@ mod tests {
 
         TEST_RUNTIME.block_on(async {
             let app = create_test_app(false).await?;
-            let runner_settings = JobqueueAndCodec::serialize_message(&TestRunnerSettings {
-                name: "channelDispatchRunner".to_string(),
-            })?;
+            let runner_settings = Vec::<u8>::new();
 
             // Default-channel worker (channel omitted -> None in the domain).
             let default_worker = WorkerData {
@@ -888,6 +933,135 @@ mod tests {
                 .await?;
             assert_eq!(custom_ids, vec![custom_id]);
 
+            Ok(())
+        })
+    }
+
+    // Temp worker names are told apart by their prefix, so persistent workers
+    // may not take it, and nothing is written when one tries.
+    #[test]
+    fn test_persistent_worker_names_cannot_take_the_temp_prefix() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = create_test_app(false).await?;
+            let named = |name: &str| WorkerData {
+                name: name.to_string(),
+                runner_id: Some(RunnerId { value: 1 }),
+                ..Default::default()
+            };
+            assert!(app.create(&named("__reserved")).await.is_err());
+            assert!(app.upsert_by_name(&named("__reserved")).await.is_err());
+            assert!(app.find_by_name("__reserved").await?.is_none());
+
+            let id = app.create(&named("_single")).await?;
+            app.create(&named("in__middle")).await?;
+            assert!(app.update(&id, &Some(named("__renamed"))).await.is_err());
+            assert_eq!(
+                app.find(&id).await?.and_then(|w| w.data).map(|d| d.name),
+                Some("_single".to_string())
+            );
+
+            let temp_id = app
+                .create_temp(named("temp"), crate::app::worker::test_temp_job())
+                .await?
+                .id
+                .unwrap();
+            let temp_name = app
+                .find(&temp_id)
+                .await?
+                .and_then(|w| w.data)
+                .map(|d| d.name);
+            assert!(
+                temp_name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("__temp_")),
+                "{temp_name:?}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_renamed_worker_is_not_found_by_its_old_name() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = create_test_app(false).await?;
+            let named = |name: &str| WorkerData {
+                name: name.to_string(),
+                runner_id: Some(RunnerId { value: 1 }),
+                ..Default::default()
+            };
+            let id = app.create(&named("standalone_old")).await?;
+            assert!(app.find_by_name("standalone_old").await?.is_some());
+            app.update(&id, &Some(named("standalone_new"))).await?;
+            assert!(app.find_by_name("standalone_old").await?.is_none());
+            assert_eq!(
+                app.find_by_name("standalone_new").await?.and_then(|w| w.id),
+                Some(id)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_delete_all_removes_temp_workers_too() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = create_test_app(false).await?;
+            let temp_id = app
+                .create_temp(
+                    WorkerData {
+                        name: "deleted_with_all".to_string(),
+                        runner_id: Some(RunnerId { value: 1 }),
+                        ..Default::default()
+                    },
+                    crate::app::worker::test_temp_job(),
+                )
+                .await?
+                .id
+                .unwrap();
+            app.delete_all().await?;
+            assert!(app.find(&temp_id).await?.is_none());
+            Ok(())
+        })
+    }
+
+    // A temp worker can hold DB_ONLY jobs, which only the RDB dispatcher runs,
+    // so it must be listed for its channel like a persistent worker.
+    #[test]
+    fn find_worker_ids_by_channel_includes_temp_workers() -> Result<()> {
+        use infra::infra::job::rows::UseJobqueueAndCodec;
+        use proto::jobworkerp::data::QueueType;
+        let default_channel = JobqueueAndCodec::DEFAULT_CHANNEL_NAME.to_string();
+
+        TEST_RUNTIME.block_on(async {
+            let app = create_test_app(false).await?;
+            let persistent_id = app
+                .create(&WorkerData {
+                    name: "listed-persistent".to_string(),
+                    runner_id: Some(RunnerId { value: 1 }),
+                    ..Default::default()
+                })
+                .await?;
+            // Read once so that a stale list would be cached.
+            let _ = app.find_worker_ids_by_channel(&default_channel).await?;
+            let temp_id = app
+                .create_temp(
+                    WorkerData {
+                        name: "listed-db-only-temp".to_string(),
+                        runner_id: Some(RunnerId { value: 1 }),
+                        queue_type: QueueType::DbOnly as i32,
+                        ..Default::default()
+                    },
+                    crate::app::worker::test_temp_job(),
+                )
+                .await?
+                .id
+                .unwrap();
+
+            let ids = app.find_worker_ids_by_channel(&default_channel).await?;
+            assert!(
+                ids.contains(&persistent_id),
+                "persistent worker missing: {ids:?}"
+            );
+            assert!(ids.contains(&temp_id), "temp worker missing: {ids:?}");
             Ok(())
         })
     }

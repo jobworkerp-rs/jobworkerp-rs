@@ -771,9 +771,8 @@ impl ToolConverter {
     }
 
     /// Resolve and validate a `ToolResults` payload attached to a TOOL-role
-    /// message. See `ai-docs/tool-result-message-content-spec.md` for the
-    /// full contract. Returns owned `ResolvedToolResult`s ready for the
-    /// provider adapter.
+    /// message. Returns owned `ResolvedToolResult`s ready for the provider
+    /// adapter.
     ///
     /// `prefix` MUST be the message slice **strictly before** the TOOL
     /// message that carries `results`. Every `call_id` must originate

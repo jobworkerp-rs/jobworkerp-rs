@@ -1,5 +1,6 @@
 pub mod hybrid;
 pub mod rdb;
+pub mod temp_reaper;
 
 #[cfg(test)]
 pub mod check_worker_streaming_test;
@@ -12,9 +13,132 @@ use jobworkerp_base::error::JobWorkerError;
 use memory_utils::cache::moka::{MokaCacheImpl, UseMokaCache};
 use proto::jobworkerp::data::{Worker, WorkerData, WorkerId};
 use std::fmt;
+
+pub use infra::infra::worker::temp::{TempWorkerEntry, TempWorkerJob, TempWorkerRecord};
 use std::sync::Arc;
 
 use super::runner::UseRunnerApp;
+
+/// Prefix of the names of temporary workers (`WorkerApp::create_temp`).
+/// Persistent workers may not use it, so the name alone tells the two apart
+/// without asking the RDB.
+pub const TEMP_WORKER_NAME_PREFIX: &str = "__";
+
+pub fn is_temp_worker_name(name: &str) -> bool {
+    name.starts_with(TEMP_WORKER_NAME_PREFIX)
+}
+
+/// A unique temporary worker name derived from `name`.
+pub(crate) fn temp_worker_name(name: &str) -> String {
+    format!(
+        "{TEMP_WORKER_NAME_PREFIX}{}",
+        command_utils::text::TextUtil::generate_random_key(Some(&name.to_string()))
+    )
+}
+
+/// The definition a temp worker is stored with: a temp name, and no static
+/// runner pool, since a new id each time would never reuse one and
+/// `delete_temp` does not release pools.
+pub(crate) fn temp_worker_data(worker: WorkerData) -> WorkerData {
+    WorkerData {
+        name: temp_worker_name(&worker.name),
+        use_static: false,
+        ..worker
+    }
+}
+
+/// The (id, name) of the workers whose names are reserved for temp workers.
+pub(crate) fn temp_named_workers(workers: &[Worker]) -> Vec<(i64, &str)> {
+    workers
+        .iter()
+        .filter_map(|w| Some((w.id?.value, w.data.as_ref()?.name.as_str())))
+        .filter(|(_, name)| is_temp_worker_name(name))
+        .collect()
+}
+
+/// A job for the temp workers of tests that do not care which job it is.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn test_temp_job() -> TempWorkerJob {
+    TempWorkerJob {
+        job_id: proto::jobworkerp::data::JobId { value: 1 },
+        timeout: 0,
+        streaming: false,
+    }
+}
+
+/// The temp worker recorded for `job_id`, for tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn find_temp_entry_by_job(
+    worker_app: &dyn WorkerApp,
+    job_id: proto::jobworkerp::data::JobId,
+) -> Result<Option<TempWorkerEntry>> {
+    Ok(worker_app
+        .find_all_temp_entries()
+        .await?
+        .into_iter()
+        .find(|e| e.record.job_id == Some(job_id)))
+}
+
+/// Checks shared by the temp worker tests of every `WorkerApp`.
+#[cfg(test)]
+pub(crate) async fn assert_temp_worker_is_recorded_with_its_job(
+    app: &dyn WorkerApp,
+    runner_id: proto::jobworkerp::data::RunnerId,
+) -> Result<()> {
+    let job = TempWorkerJob {
+        job_id: proto::jobworkerp::data::JobId { value: 9_200_001 },
+        timeout: 45_000,
+        streaming: true,
+    };
+    let entry_of = |entries: Vec<TempWorkerEntry>, id: WorkerId| {
+        entries
+            .into_iter()
+            .find(|e| e.record.worker_id() == Some(id))
+    };
+    let before = command_utils::util::datetime::now_millis();
+    let worker = app
+        .create_temp(
+            WorkerData {
+                name: "recorded".to_string(),
+                runner_id: Some(runner_id),
+                ..Default::default()
+            },
+            job,
+        )
+        .await?;
+    let id = worker.id.unwrap();
+
+    let entry = entry_of(app.find_all_temp_entries().await?, id).expect("recorded");
+    assert_eq!(entry.record.worker.as_ref(), Some(&worker));
+    assert_eq!(entry.record.job_id, Some(job.job_id));
+    assert_eq!(entry.record.timeout, 45_000);
+    assert!(entry.record.streaming);
+    assert!(entry.record.created_at >= before);
+    assert_eq!(entry.started_at, None);
+
+    assert!(app.mark_temp_started(&id, 1_700_000_000_000).await?);
+    let entry = entry_of(app.find_all_temp_entries().await?, id).expect("recorded");
+    assert_eq!(entry.started_at, Some(1_700_000_000_000));
+    assert_eq!(app.find_temp_entry(&id).await?, Some(entry));
+
+    assert!(app.delete_temp(&id).await?);
+    assert!(entry_of(app.find_all_temp_entries().await?, id).is_none());
+    assert_eq!(app.find_temp_entry(&id).await?, None);
+    assert!(!app.mark_temp_started(&id, 1_700_000_001_000).await?);
+    assert!(entry_of(app.find_all_temp_entries().await?, id).is_none());
+    Ok(())
+}
+
+pub(crate) fn validate_persistent_worker_name(name: &str) -> Result<()> {
+    if is_temp_worker_name(name) {
+        Err(JobWorkerError::InvalidParameter(format!(
+            "worker name must not start with {TEMP_WORKER_NAME_PREFIX:?}, which is reserved for temporary workers: {name}"
+        ))
+        .into())
+    } else {
+        Ok(())
+    }
+}
 
 /// Check if an anyhow::Error wraps a DB unique constraint violation.
 pub(crate) fn is_unique_violation(e: &anyhow::Error) -> bool {
@@ -29,7 +153,13 @@ pub(crate) fn is_unique_violation(e: &anyhow::Error) -> bool {
 #[async_trait]
 pub trait WorkerAppCacheHelper: Send + Sync {
     fn memory_cache(&self) -> &MokaCacheImpl<Arc<String>, Worker>;
+    /// Lists of persistent workers: every `find_list` and the persistent part
+    /// of `find_all_worker_list`.
     fn list_memory_cache(&self) -> &MokaCacheImpl<Arc<String>, Vec<Worker>>;
+    /// Drop the cached temp workers of `find_all_worker_list`, where they are
+    /// cached apart from `list_memory_cache` so that creating a temp worker
+    /// does not make every process reread the RDB list.
+    async fn clear_temp_list_cache(&self) {}
     //cache control
     // create cache for temporary worker
     async fn create_cache(&self, id: &WorkerId, worker: &Worker) -> Result<()> {
@@ -39,23 +169,49 @@ pub trait WorkerAppCacheHelper: Send + Sync {
             .await;
         Ok(())
     }
+    /// Drop the in-memory caches of one worker. The lists dropped follow the
+    /// kind its name tells; without a name it may be either, so both go.
+    /// Without an id either, everything goes (a delete-all event).
+    async fn clear_worker_cache(&self, id: Option<&WorkerId>, name: Option<&str>) {
+        if id.is_none() && name.is_none() {
+            return self.clear_cache_all().await;
+        }
+        if let Some(id) = id {
+            let k = Arc::new(Self::find_cache_key(id));
+            let _ = self.memory_cache().delete_cache(&k).await; // ignore error
+        }
+        if let Some(name) = name {
+            let k = Arc::new(Self::find_name_cache_key(name));
+            let _ = self.memory_cache().delete_cache(&k).await; // ignore error
+        }
+        match name {
+            Some(name) if is_temp_worker_name(name) => self.clear_temp_list_cache().await,
+            Some(_) => {
+                let _ = self.list_memory_cache().clear().await;
+            }
+            None => self.clear_all_list_cache().await,
+        }
+    }
     async fn clear_cache(&self, id: &WorkerId) {
-        let k = Arc::new(Self::find_cache_key(id));
-        let _ = self.memory_cache().delete_cache(&k).await; // ignore error
-        self.clear_all_list_cache().await;
+        self.clear_worker_cache(Some(id), None).await;
     }
     async fn clear_cache_by_name(&self, name: &str) {
-        let k = Arc::new(Self::find_name_cache_key(name));
+        self.clear_worker_cache(None, Some(name)).await;
+    }
+    /// Drop the caches of a worker known to be temporary, without its name.
+    async fn clear_temp_worker_cache(&self, id: &WorkerId) {
+        let k = Arc::new(Self::find_cache_key(id));
         let _ = self.memory_cache().delete_cache(&k).await; // ignore error
-        self.clear_all_list_cache().await;
+        self.clear_temp_list_cache().await;
     }
     async fn clear_all_list_cache(&self) {
-        let _ = self.list_memory_cache().clear().await; // XXX clear all list cache
+        let _ = self.list_memory_cache().clear().await;
+        self.clear_temp_list_cache().await;
     }
     // all clear
     async fn clear_cache_all(&self) {
         let _ = self.memory_cache().clear().await; // ignore error
-        let _ = self.list_memory_cache().clear().await; // ignore error
+        self.clear_all_list_cache().await;
     }
 
     fn find_list_cache_key(limit: Option<i32>, offset: Option<i64>) -> String {
@@ -89,8 +245,17 @@ pub trait WorkerApp: UseRunnerApp + fmt::Debug + Send + Sync + 'static {
     // async fn reflesh_redis_record_from_rdb(&self) -> Result<()> ;
 
     async fn create(&self, worker: &WorkerData) -> Result<WorkerId>;
-    // create a temp worker (only in redis or memory)
-    async fn create_temp(&self, worker: WorkerData, with_random_name: bool) -> Result<WorkerId>;
+    // create a temp worker (only in redis or memory) for `job` and return it
+    // as stored (`temp_worker_data`), so that callers enqueue the same
+    // definition. `job` is kept with it to decide when it may be reaped.
+    async fn create_temp(&self, worker: WorkerData, job: TempWorkerJob) -> Result<Worker>;
+    /// Every temp worker with the job it was created for.
+    async fn find_all_temp_entries(&self) -> Result<Vec<TempWorkerEntry>>;
+    /// One temp worker with the job it was created for.
+    async fn find_temp_entry(&self, id: &WorkerId) -> Result<Option<TempWorkerEntry>>;
+    /// Record when the job of a temp worker started running. Returns false
+    /// when the temp worker no longer exists (nothing is recorded then).
+    async fn mark_temp_started(&self, id: &WorkerId, started_at: i64) -> Result<bool>;
     // if worker is None, clear cache only
     async fn update(&self, id: &WorkerId, worker: &Option<WorkerData>) -> Result<bool>;
     // upsert: update-first by name, fallback to create if not found
@@ -303,32 +468,13 @@ pub trait WorkerApp: UseRunnerApp + fmt::Debug + Send + Sync + 'static {
             ..
         }) = self.runner_app().find_runner(&runner_id).await?
         {
-            let (output_type, schema_require_client_stream) =
-                if let Some(ref method_proto_map) = runner_data.method_proto_map {
-                    let method_name = using.unwrap_or(proto::DEFAULT_METHOD_NAME);
-                    let schema = method_proto_map.schemas.get(method_name).or_else(|| {
-                        if method_name != proto::DEFAULT_METHOD_NAME {
-                            tracing::debug!(
-                                "Schema not found for method '{}', falling back to default",
-                                method_name
-                            );
-                            method_proto_map.schemas.get(proto::DEFAULT_METHOD_NAME)
-                        } else {
-                            None
-                        }
-                    });
-                    (
-                        schema.map(|s| s.output_type).unwrap_or(
-                            proto::jobworkerp::data::StreamingOutputType::NonStreaming as i32,
-                        ),
-                        schema.map(|s| s.require_client_stream).unwrap_or(false),
-                    )
-                } else {
-                    (
-                        proto::jobworkerp::data::StreamingOutputType::NonStreaming as i32,
-                        false,
-                    )
-                };
+            let schema = crate::app::runner::find_method_schema(&runner_data, using);
+            let (output_type, schema_require_client_stream) = (
+                schema
+                    .map(|s| s.output_type)
+                    .unwrap_or(proto::jobworkerp::data::StreamingOutputType::NonStreaming as i32),
+                schema.map(|s| s.require_client_stream).unwrap_or(false),
+            );
 
             // Check streaming output compatibility
             match proto::jobworkerp::data::StreamingOutputType::try_from(output_type).ok() {
@@ -366,6 +512,13 @@ pub trait WorkerApp: UseRunnerApp + fmt::Debug + Send + Sync + 'static {
                     )
                     .into());
                 }
+                // Later periods would rerun the method without input.
+                if require && worker_data.periodic_interval > 0 {
+                    return Err(JobWorkerError::InvalidParameter(
+                        "client-streaming methods cannot run on a periodic worker".to_string(),
+                    )
+                    .into());
+                }
                 if !require && schema_require_client_stream {
                     return Err(JobWorkerError::InvalidParameter(
                         "runner requires client streaming input; use EnqueueWithClientStream"
@@ -384,4 +537,60 @@ pub trait WorkerApp: UseRunnerApp + fmt::Debug + Send + Sync + 'static {
 
 pub trait UseWorkerApp {
     fn worker_app(&self) -> &Arc<dyn WorkerApp + 'static>;
+}
+
+#[cfg(test)]
+mod temp_worker_name_tests {
+    use super::*;
+
+    #[test]
+    fn temp_names_carry_the_prefix_and_differ() {
+        let a = temp_worker_name("job");
+        let b = temp_worker_name("job");
+        assert!(a.starts_with("__job_"), "{a}");
+        assert!(is_temp_worker_name(&a));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn temp_worker_data_renames_and_drops_the_static_pool() {
+        let data = temp_worker_data(WorkerData {
+            name: "copy".to_string(),
+            use_static: true,
+            description: "kept".to_string(),
+            ..Default::default()
+        });
+        assert!(data.name.starts_with("__copy_"), "{}", data.name);
+        assert!(!data.use_static);
+        assert_eq!(data.description, "kept");
+    }
+
+    #[test]
+    fn only_workers_named_with_the_temp_prefix_are_reported() {
+        let worker = |id: i64, name: &str| Worker {
+            id: Some(WorkerId { value: id }),
+            data: Some(WorkerData {
+                name: name.to_string(),
+                ..Default::default()
+            }),
+        };
+        let workers = [worker(1, "__legacy"), worker(2, "_ok"), worker(3, "a__b")];
+        assert_eq!(temp_named_workers(&workers), vec![(1, "__legacy")]);
+    }
+
+    #[test]
+    fn only_names_starting_with_the_prefix_are_reserved() {
+        for reserved in ["__", "__x", "___x"] {
+            assert!(
+                validate_persistent_worker_name(reserved).is_err(),
+                "{reserved}"
+            );
+        }
+        for allowed in ["x", "_x", "a__b", "x__"] {
+            assert!(
+                validate_persistent_worker_name(allowed).is_ok(),
+                "{allowed}"
+            );
+        }
+    }
 }

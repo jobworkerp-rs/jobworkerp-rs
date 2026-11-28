@@ -4,7 +4,7 @@ use crate::app::log_redaction::redact_sensitive_args;
 use crate::app::runner::{
     RunnerApp, RunnerDataWithDescriptor, UseRunnerApp, UseRunnerParserWithCache,
 };
-use crate::app::worker::{UseWorkerApp, WorkerApp};
+use crate::app::worker::{TempWorkerJob, UseWorkerApp, WorkerApp};
 use crate::module::AppModule;
 use anyhow::{Result, anyhow};
 use command_utils::cache_ok;
@@ -77,6 +77,17 @@ impl UseJobExecutor for JobExecutorWrapper {}
 pub enum WorkerForEnqueue {
     Existing(Worker),
     Temp(WorkerData),
+}
+
+/// Settings JSON that means "no settings": a runner whose settings are all
+/// optional must accept these the same way as omitted settings.
+fn is_empty_settings(settings: &serde_json::Value) -> bool {
+    match settings {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(items) => items.is_empty(),
+        serde_json::Value::String(text) => text.is_empty(),
+        _ => false,
+    }
 }
 
 impl WorkerForEnqueue {
@@ -318,7 +329,6 @@ pub trait UseJobExecutor:
                             job_timeout_sec as u64 * 1000,
                             reserved_job_id,
                             streaming_type,
-                            true,
                             using,
                             overrides,
                         )
@@ -347,21 +357,22 @@ pub trait UseJobExecutor:
         overrides: Option<JobExecutionOverrides>,
     ) -> impl std::future::Future<Output = Result<(JobId, ChannelJobResultFuture)>> + Send {
         async move {
-            let worker = match worker {
-                WorkerForEnqueue::Existing(worker) => worker,
+            let timeout_millis = u64::from(job_timeout_sec) * 1000;
+            let (worker, job_id) = match worker {
+                WorkerForEnqueue::Existing(worker) => (worker, None),
                 WorkerForEnqueue::Temp(worker_data) => {
-                    // If the subsequent enqueue fails, the temp worker is left
-                    // behind with the same best-effort trade-off as
-                    // `enqueue_job_with_temp_worker` (temp workers carry a TTL
-                    // and are reaped, so this is not a lasting leak).
-                    let wid = self
+                    // The job id is fixed first so that the temp worker records
+                    // its job: if the enqueue below fails, the temp worker is
+                    // left behind and reaped once its job has no status.
+                    let job_id = self.job_app().generate_job_id()?;
+                    let worker = self
                         .worker_app()
-                        .create_temp(worker_data.clone(), true)
+                        .create_temp(
+                            worker_data,
+                            TempWorkerJob::new(job_id, timeout_millis, streaming_type),
+                        )
                         .await?;
-                    Worker {
-                        id: Some(wid),
-                        data: Some(worker_data),
-                    }
+                    (worker, Some(job_id))
                 }
             };
             self.job_app()
@@ -372,8 +383,8 @@ pub trait UseJobExecutor:
                     uniq_key,
                     0,
                     Priority::Medium as i32,
-                    job_timeout_sec as u64 * 1000,
-                    None,
+                    timeout_millis,
+                    job_id,
                     streaming_type,
                     using,
                     overrides,
@@ -404,6 +415,7 @@ pub trait UseJobExecutor:
                         runner_settings.as_ref().map(redact_sensitive_args)
                     );
                     runner_settings
+                        .filter(|j| !is_empty_settings(j))
                         .map(|j| {
                             ProtobufDescriptor::json_value_to_message(ope_desc, &j, true, true)
                         })
@@ -1007,13 +1019,143 @@ mod tests {
         })
     }
 
+    /// A temp worker must record the job enqueued with it, so that the reaper
+    /// can tell from that job's status whether the worker is still needed.
+    async fn assert_temp_workers_record_their_jobs(app_module: Arc<AppModule>) -> Result<()> {
+        use prost::Message;
+        let temp_data = || WorkerData {
+            name: "temp-job-record".to_string(),
+            runner_id: Some(RunnerId {
+                value: COMMAND_RUNNER_ID,
+            }),
+            queue_type: QueueType::Normal as i32,
+            response_type: ResponseType::NoResult as i32,
+            ..Default::default()
+        };
+        let args = jobworkerp_runner::jobworkerp::runner::CommandArgs {
+            command: "true".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let recorded = |job_id: JobId| {
+            crate::app::worker::find_temp_entry_by_job(app_module.worker_app.as_ref(), job_id)
+        };
+
+        // Without a reserved id: the generated id is the one recorded.
+        let (job_id, _, _) = app_module
+            .job_app
+            .enqueue_job_with_temp_worker(
+                Arc::new(HashMap::new()),
+                temp_data(),
+                args.clone(),
+                None,
+                0,
+                Priority::Medium as i32,
+                30_000,
+                None,
+                StreamingType::None,
+                None,
+                None,
+            )
+            .await?;
+        let entry = recorded(job_id).await?.expect("the job is recorded");
+        assert_eq!(entry.record.timeout, 30_000);
+        assert!(!entry.record.streaming);
+
+        // With a reserved id: that id is enqueued and recorded.
+        let reserved = app_module.job_app.generate_job_id()?;
+        let (job_id, _, _) = app_module
+            .job_app
+            .enqueue_job_with_temp_worker(
+                Arc::new(HashMap::new()),
+                temp_data(),
+                args.clone(),
+                None,
+                0,
+                Priority::Medium as i32,
+                30_000,
+                Some(reserved),
+                StreamingType::None,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(job_id, reserved);
+        assert!(recorded(reserved).await?.is_some());
+
+        // The channel variant creates the temp worker itself.
+        let wrapper = JobExecutorWrapper::new(app_module.clone());
+        let (job_id, _result) = wrapper
+            .enqueue_with_worker_or_temp_channel(
+                Arc::new(HashMap::new()),
+                WorkerForEnqueue::Temp(temp_data()),
+                args,
+                None,
+                45,
+                StreamingType::None,
+                None,
+                None,
+            )
+            .await?;
+        let entry = recorded(job_id).await?.expect("the job is recorded");
+        assert_eq!(entry.record.timeout, 45_000);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_temp_workers_record_their_jobs() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app_module = Arc::new(create_rdb_chan_test_app(false, false).await?);
+            assert_temp_workers_record_their_jobs(app_module).await
+        })
+    }
+
+    #[test]
+    fn scalable_temp_workers_record_their_jobs() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app_module = Arc::new(crate::module::test::create_hybrid_test_app().await?);
+            assert_temp_workers_record_their_jobs(app_module).await
+        })
+    }
+
+    #[test]
+    fn empty_settings_values_mean_no_settings() {
+        for empty in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!(""),
+        ] {
+            assert!(is_empty_settings(&empty), "{empty}");
+        }
+        for given in [
+            serde_json::json!({}),
+            serde_json::json!({"a": 1}),
+            serde_json::json!([1]),
+            serde_json::json!("x"),
+            serde_json::json!(0),
+        ] {
+            assert!(!is_empty_settings(&given), "{given}");
+        }
+    }
+
+    /// Valid COMMAND settings, distinct for each value.
+    fn command_settings(default_stream_timeout_ms: u64) -> Vec<u8> {
+        use jobworkerp_base::codec::UseProstCodec;
+        jobworkerp_base::codec::ProstMessageCodec::serialize_message(
+            &jobworkerp_runner::jobworkerp::runner::CommandRunnerSettings {
+                default_stream_timeout_ms: Some(default_stream_timeout_ms),
+            },
+        )
+        .unwrap()
+    }
+
     #[test]
     fn find_or_create_worker_updates_existing_static_worker_definition() -> Result<()> {
         TEST_RUNTIME.block_on(async {
             let app_module = Arc::new(create_rdb_chan_test_app(false, false).await?);
             let wrapper = JobExecutorWrapper::new(app_module.clone());
             let worker_name = "find-or-create-stale-static-worker";
-            let original_settings = b"old-settings".to_vec();
+            let original_settings = command_settings(1);
             let expected_settings = Vec::new();
 
             let original_id = app_module
@@ -1065,7 +1207,7 @@ mod tests {
             let app_module = Arc::new(create_rdb_chan_test_app(false, false).await?);
             let wrapper = JobExecutorWrapper::new(app_module.clone());
             let worker_name = "find-or-create-stale-static-worker-settings";
-            let expected_settings = b"updated-command-settings".to_vec();
+            let expected_settings = command_settings(2);
 
             let original_id = app_module
                 .worker_app
@@ -1075,7 +1217,7 @@ mod tests {
                     runner_id: Some(RunnerId {
                         value: COMMAND_RUNNER_ID,
                     }),
-                    runner_settings: b"old-command-settings".to_vec(),
+                    runner_settings: command_settings(3),
                     use_static: true,
                     ..Default::default()
                 })
@@ -1124,7 +1266,7 @@ mod tests {
             };
 
             let created = wrapper
-                .find_or_create_worker(requested("first", b"a"))
+                .find_or_create_worker(requested("first", &command_settings(10)))
                 .await?;
             assert_eq!(created.data.unwrap().channel.as_deref(), Some("first"));
             let ignored = |logs: &crate::module::test::LogBuffer| {
@@ -1138,9 +1280,9 @@ mod tests {
 
             // Matching definition, and a definition updated for new settings:
             // both keep the channel the worker was created with.
-            for settings in [b"a", b"b"] {
+            for settings in [command_settings(10), command_settings(11)] {
                 let worker = wrapper
-                    .find_or_create_worker(requested("second", settings))
+                    .find_or_create_worker(requested("second", &settings))
                     .await?;
                 assert_eq!(worker.id, created.id);
                 assert_eq!(worker.data.unwrap().channel.as_deref(), Some("first"));
@@ -1158,7 +1300,7 @@ mod tests {
             let app_module = Arc::new(create_rdb_chan_test_app(false, false).await?);
             let wrapper = JobExecutorWrapper::new(app_module.clone());
             let worker_name = "find-or-create-static-worker-noop";
-            let runner_settings = b"operator-owned-settings".to_vec();
+            let runner_settings = command_settings(4);
 
             let original_id = app_module
                 .worker_app
@@ -1245,7 +1387,7 @@ mod tests {
                     runner_id: Some(RunnerId {
                         value: COMMAND_RUNNER_ID,
                     }),
-                    runner_settings: b"old-runner-settings".to_vec(),
+                    runner_settings: command_settings(5),
                     channel: Some("operator-channel".to_string()),
                     queue_type: QueueType::WithBackup as i32,
                     response_type: ResponseType::NoResult as i32,

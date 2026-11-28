@@ -11,6 +11,7 @@ use crate::infra::job_result::rdb::{RdbJobResultRepositoryImpl, UseRdbJobResultR
 use crate::infra::runner::rdb::RdbRunnerRepositoryImpl;
 use crate::infra::worker::pubsub::{ChanWorkerPubSubRepositoryImpl, UseChanWorkerPubSubRepository};
 use crate::infra::worker::rdb::{RdbWorkerRepositoryImpl, UseRdbWorkerRepository};
+use crate::infra::worker_instance::memory::MemoryWorkerInstanceRepository;
 use crate::infra::{IdGeneratorWrapper, InfraConfigModule, JobQueueConfig};
 use jobworkerp_base::job_status_config::JobStatusConfig;
 use jobworkerp_runner::runner::factory::RunnerSpecFactory;
@@ -53,6 +54,7 @@ pub struct RdbChanRepositoryModule {
     pub job_repository: RdbChanJobRepositoryImpl,
     pub job_result_repository: RdbJobResultRepositoryImpl,
     pub memory_job_processing_status_repository: Arc<MemoryJobProcessingStatusRepository>,
+    pub memory_worker_instance_repository: Arc<MemoryWorkerInstanceRepository>,
     pub rdb_job_processing_status_index_repository:
         Option<Arc<RdbJobProcessingStatusIndexRepository>>,
     pub chan_job_result_pubsub_repository: ChanJobResultPubSubRepositoryImpl,
@@ -92,6 +94,7 @@ impl RdbChanRepositoryModule {
             memory_job_processing_status_repository: Arc::new(
                 MemoryJobProcessingStatusRepository::new(),
             ),
+            memory_worker_instance_repository: Arc::new(MemoryWorkerInstanceRepository::new()),
             rdb_job_processing_status_index_repository,
             chan_job_result_pubsub_repository: ChanJobResultPubSubRepositoryImpl::new(
                 ChanBuffer::new(
@@ -148,6 +151,7 @@ impl RdbChanRepositoryModule {
             memory_job_processing_status_repository: Arc::new(
                 MemoryJobProcessingStatusRepository::new(),
             ),
+            memory_worker_instance_repository: Arc::new(MemoryWorkerInstanceRepository::new()),
             rdb_job_processing_status_index_repository,
             chan_job_result_pubsub_repository: ChanJobResultPubSubRepositoryImpl::new(
                 ChanBuffer::new(
@@ -187,6 +191,7 @@ pub mod test {
     use crate::infra::module::test::TEST_PLUGIN_DIR;
     use crate::infra::runner::rdb::RdbRunnerRepositoryImpl;
     use crate::infra::worker::pubsub::ChanWorkerPubSubRepositoryImpl;
+    use crate::infra::worker_instance::memory::MemoryWorkerInstanceRepository;
     use crate::infra::{
         JobQueueConfig, job::status::memory::MemoryJobProcessingStatusRepository,
         job::status::rdb::RdbJobProcessingStatusIndexRepository,
@@ -268,6 +273,7 @@ pub mod test {
             memory_job_processing_status_repository: Arc::new(
                 MemoryJobProcessingStatusRepository::new(),
             ),
+            memory_worker_instance_repository: Arc::new(MemoryWorkerInstanceRepository::new()),
             rdb_job_processing_status_index_repository,
             chan_job_result_pubsub_repository: ChanJobResultPubSubRepositoryImpl::new(
                 ChanBuffer::new(Some(10_000), 10000),

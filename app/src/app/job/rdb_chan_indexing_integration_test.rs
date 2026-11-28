@@ -46,11 +46,7 @@ mod rdb_chan_indexing_integration_tests {
                 .expect("RDB indexing should be enabled");
             let _pool = repositories.job_repository.db_pool();
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker".to_string(),
                 description: "desc1".to_string(),
@@ -181,11 +177,7 @@ mod rdb_chan_indexing_integration_tests {
             let app_module = create_rdb_chan_test_app(false, true).await?;
             let app = &app_module.job_app;
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker2".to_string(),
                 description: "desc2".to_string(),
@@ -309,11 +301,7 @@ mod rdb_chan_indexing_integration_tests {
             let app_module = create_rdb_chan_test_app(false, true).await?;
             let app = &app_module.job_app;
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             // Default channel worker (channel omitted -> None in the domain).
             let wd = WorkerData {
                 name: "default-channel-index-worker".to_string(),
@@ -427,11 +415,7 @@ mod rdb_chan_indexing_integration_tests {
                 .memory_job_processing_status_repository
                 .as_ref();
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "sleep".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker_cancel".to_string(),
                 description: "Worker for cancellation test".to_string(),
@@ -554,11 +538,7 @@ mod rdb_chan_indexing_integration_tests {
                 .memory_job_processing_status_repository
                 .as_ref();
 
-            let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-                &proto::TestRunnerSettings {
-                    name: "ls".to_string(),
-                },
-            )?;
+            let runner_settings = Vec::<u8>::new();
             let wd = WorkerData {
                 name: "testworker_starttime".to_string(),
                 description: "Worker for start_time test".to_string(),

@@ -89,9 +89,14 @@ pub struct JobQueueConfig {
     /// Must be large enough to buffer cancel signals until all workers consume them.
     #[serde(default = "default_cancel_channel_capacity")]
     pub cancel_channel_capacity: usize,
-    /// timeout in milliseconds for feed channel dispatch (client streaming)
-    #[serde(default = "default_feed_dispatch_timeout")]
-    pub feed_dispatch_timeout: u64,
+    /// Seconds to keep the client-streaming input of a job: input sent before
+    /// the runner registers, and the closed mark that rejects input arriving
+    /// after the feed ended. Use `feed_retention()`.
+    #[serde(
+        default = "default_feed_retention_seconds",
+        deserialize_with = "deserialize_feed_retention_seconds"
+    )]
+    pub feed_retention_seconds: u64,
 }
 
 fn default_channel_capacity() -> usize {
@@ -110,8 +115,40 @@ fn default_cancel_channel_capacity() -> usize {
     1_000
 }
 
-fn default_feed_dispatch_timeout() -> u64 {
-    5000
+/// Default of `JobQueueConfig.feed_retention_seconds`.
+pub const DEFAULT_FEED_RETENTION_SECONDS: u64 = 3600;
+
+fn default_feed_retention_seconds() -> u64 {
+    DEFAULT_FEED_RETENTION_SECONDS
+}
+
+/// Upper bound of the feed retention: Redis rejects an EXPIRE whose deadline
+/// overflows, and a year is far beyond any wait for a runner to start.
+pub const MAX_FEED_RETENTION_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+/// Out-of-range values are replaced instead of failing the load: the job
+/// queue config is loaded with `unwrap_or_default`, which would silently reset
+/// every field. 0 would drop the input at once (a Redis EXPIRE of 0 deletes
+/// the key).
+fn deserialize_feed_retention_seconds<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let seconds = <u64 as Deserialize>::deserialize(deserializer)?;
+    if seconds == 0 {
+        tracing::warn!(
+            "JOB_QUEUE_FEED_RETENTION_SECONDS must be positive; using {}",
+            DEFAULT_FEED_RETENTION_SECONDS
+        );
+        return Ok(DEFAULT_FEED_RETENTION_SECONDS);
+    }
+    if seconds > MAX_FEED_RETENTION_SECONDS {
+        tracing::warn!(
+            "JOB_QUEUE_FEED_RETENTION_SECONDS exceeds the maximum; using {MAX_FEED_RETENTION_SECONDS}"
+        );
+        return Ok(MAX_FEED_RETENTION_SECONDS);
+    }
+    Ok(seconds)
 }
 
 impl Default for JobQueueConfig {
@@ -124,14 +161,14 @@ impl Default for JobQueueConfig {
             pubsub_channel_capacity: 128,
             max_channels: 10_000,
             cancel_channel_capacity: 1_000,
-            feed_dispatch_timeout: default_feed_dispatch_timeout(),
+            feed_retention_seconds: default_feed_retention_seconds(),
         }
     }
 }
 
 impl JobQueueConfig {
-    pub fn feed_dispatch_timeout_duration(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.feed_dispatch_timeout)
+    pub fn feed_retention(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.feed_retention_seconds)
     }
 }
 
@@ -209,7 +246,7 @@ pub mod test {
         pubsub_channel_capacity: 128,
         max_channels: 10_000,
         cancel_channel_capacity: 1_000,
-        feed_dispatch_timeout: 5000,
+        feed_retention_seconds: 3600,
     });
 
     #[cfg(feature = "mysql")]
@@ -239,5 +276,68 @@ pub mod test {
             job_queue_config: Arc::new(JOB_QUEUE_CONFIG.clone()),
             job_status_config: Arc::new(JOB_STATUS_CONFIG.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod job_queue_config_tests {
+    use super::{JobQueueConfig, MAX_FEED_RETENTION_SECONDS};
+    use std::time::Duration;
+
+    /// Loads the config from the required variables plus `vars`.
+    fn from_env(vars: &[(&str, &str)]) -> JobQueueConfig {
+        let vars = REQUIRED
+            .iter()
+            .chain(vars)
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        envy::prefixed("JOB_QUEUE_")
+            .from_iter::<_, JobQueueConfig>(vars)
+            .unwrap()
+    }
+
+    const REQUIRED: [(&str, &str); 2] = [
+        ("JOB_QUEUE_EXPIRE_JOB_RESULT_SECONDS", "60"),
+        ("JOB_QUEUE_FETCH_INTERVAL", "1000"),
+    ];
+
+    #[test]
+    fn feed_retention_defaults_to_an_hour() {
+        assert_eq!(from_env(&[]).feed_retention(), Duration::from_secs(3600));
+        assert_eq!(
+            JobQueueConfig::default().feed_retention(),
+            Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn feed_retention_reads_the_env_and_replaces_zero_with_the_default() {
+        let config = from_env(&[("JOB_QUEUE_FEED_RETENTION_SECONDS", "120")]);
+        assert_eq!(config.feed_retention(), Duration::from_secs(120));
+
+        let zero = from_env(&[("JOB_QUEUE_FEED_RETENTION_SECONDS", "0")]);
+        assert_eq!(zero.feed_retention(), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn feed_retention_is_capped_at_a_year() {
+        assert_eq!(MAX_FEED_RETENTION_SECONDS, 365 * 24 * 60 * 60);
+        for seconds in [
+            MAX_FEED_RETENTION_SECONDS,
+            MAX_FEED_RETENTION_SECONDS + 1,
+            u64::MAX,
+        ] {
+            let config = from_env(&[("JOB_QUEUE_FEED_RETENTION_SECONDS", &seconds.to_string())]);
+            assert_eq!(
+                config.feed_retention(),
+                Duration::from_secs(MAX_FEED_RETENTION_SECONDS),
+                "{seconds}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_removed_dispatch_timeout_is_ignored() {
+        let config = from_env(&[("JOB_QUEUE_FEED_DISPATCH_TIMEOUT", "5000")]);
+        assert_eq!(config.feed_retention(), Duration::from_secs(3600));
     }
 }

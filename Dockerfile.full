@@ -53,7 +53,7 @@ RUN sed -i '/"tests-with-worker"/d' Cargo.toml
 RUN cargo build --release --bin all-in-one
 
 # Runtime Stage
-FROM nvcr.io/nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+FROM nvcr.io/nvidia/cuda:12.9.2-cudnn-runtime-ubuntu24.04
 
 # docker-compose-v2: Ubuntu's docker-compose package is the obsolete Python v1.
 RUN apt-get update && apt-get -y dist-upgrade && apt-get install -y libssl3 libcurl4 libgomp1 libcap-ng0 docker.io docker-compose-v2 nginx gosu \
@@ -89,6 +89,9 @@ COPY --chmod=755 docker/start-all-in-one.sh /home/jobworkerp/start.sh
 ENV RUST_LOG=info,h2=warn,sqlx=warn
 # Enable gRPC-Web support (required for admin-ui browser access)
 ENV USE_GRPC_WEB=true
+# The bundled admin-ui (nginx :8080) calls gRPC-Web on :9000, a different origin.
+# Override when the UI is reached through another host name or port.
+ENV GRPC_WEB_ALLOWED_ORIGINS=http://localhost:8080
 # Enable MCP Server and AG-UI Server by default
 ENV MCP_ENABLED=true
 ENV AG_UI_ENABLED=true

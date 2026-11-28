@@ -303,6 +303,7 @@ pub trait RdbJobDispatcher:
 
         let job_id = job.id.as_ref().expect("validated job ID");
         let job_data = job.data.as_ref().expect("validated job data");
+        super::record_temp_worker_start(self.worker_app().as_ref(), &wid, &w, job_data).await;
         match super::resolve_dispatch_preflight(
             self,
             self.check_rdb_cancellation_status(job_id, &wid, &w, job.metadata.clone(), job_data)
@@ -592,6 +593,10 @@ impl RdbJobDispatcher for RdbJobDispatcherImpl {}
 
 #[async_trait]
 impl JobDispatcher for RdbJobDispatcherImpl {
+    fn discard_job_feed(&self, job_id: &proto::jobworkerp::data::JobId) {
+        self.unregister_feed_sender(job_id.value);
+    }
+
     fn dispatch_jobs_until(
         &'static self,
         lock: ShutdownLock,

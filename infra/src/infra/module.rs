@@ -157,8 +157,9 @@ impl UseWorkerInstanceRepository for RedisRdbOptionalRepositoryModule {
         match (&self.redis_module, &self.rdb_module) {
             // Scalable mode: use Redis for cross-instance coordination
             (Some(redis), _) => Arc::new(RedisWorkerInstanceRepository::new(redis.redis_pool)),
-            // Standalone mode (RDB only): use Memory (single process, no persistence needed)
-            (None, Some(_rdb)) => Arc::new(MemoryWorkerInstanceRepository::new()),
+            // Standalone mode (RDB only): the registrar and the gRPC readers each call
+            // this accessor, so they must all see the module's single in-memory registry.
+            (None, Some(rdb)) => rdb.memory_worker_instance_repository.clone(),
             // Fallback: use Memory with warning
             (None, None) => {
                 tracing::warn!(
@@ -327,6 +328,121 @@ mod status_sharing_tests {
                     .await
                     .unwrap(),
                 None
+            );
+        })
+    }
+}
+
+#[cfg(test)]
+mod worker_instance_sharing_tests {
+    use super::*;
+    use command_utils::util::datetime;
+    use infra_utils::infra::test::TEST_RUNTIME;
+    use proto::jobworkerp::data::{ChannelConfig, WorkerInstanceData, WorkerInstanceId};
+
+    fn instance_data(last_heartbeat: i64) -> WorkerInstanceData {
+        WorkerInstanceData {
+            ip_address: "192.168.1.10".to_string(),
+            hostname: Some("standalone-host".to_string()),
+            channels: vec![
+                ChannelConfig {
+                    name: "".to_string(),
+                    concurrency: 4,
+                },
+                ChannelConfig {
+                    name: "gpu".to_string(),
+                    concurrency: 1,
+                },
+            ],
+            registered_at: last_heartbeat,
+            last_heartbeat,
+            rdb_status_index_recovery_version: 0,
+        }
+    }
+
+    async fn standalone_module() -> RedisRdbOptionalRepositoryModule {
+        RedisRdbOptionalRepositoryModule::from(Arc::new(
+            rdb::test::setup_test_rdb_module(false).await,
+        ))
+    }
+
+    #[test]
+    fn standalone_module_shares_worker_instances_across_calls() {
+        TEST_RUNTIME.block_on(async {
+            let module = standalone_module().await;
+            let id = WorkerInstanceId { value: 80001 };
+            let registrar = module.worker_instance_repository();
+            registrar
+                .upsert(&id, &instance_data(datetime::now_millis()))
+                .await
+                .unwrap();
+
+            let reader = module.clone().worker_instance_repository();
+            let found = reader
+                .find(&id)
+                .await
+                .unwrap()
+                .expect("registered instance");
+            assert_eq!(
+                found.data.unwrap().hostname.as_deref(),
+                Some("standalone-host")
+            );
+
+            let aggregation = module
+                .worker_instance_repository()
+                .get_channel_aggregation(60_000)
+                .await
+                .unwrap();
+            assert_eq!(aggregation.len(), 2);
+        })
+    }
+
+    #[test]
+    fn standalone_module_shares_heartbeat_and_unregistration() {
+        TEST_RUNTIME.block_on(async {
+            let module = standalone_module().await;
+            let id = WorkerInstanceId { value: 80002 };
+            let stale_heartbeat = datetime::now_millis() - 10_000;
+            let registrar = module.worker_instance_repository();
+            registrar
+                .upsert(&id, &instance_data(stale_heartbeat))
+                .await
+                .unwrap();
+            assert!(registrar.update_heartbeat(&id).await.unwrap());
+
+            let reader = module.worker_instance_repository();
+            let heartbeat = reader
+                .find(&id)
+                .await
+                .unwrap()
+                .and_then(|instance| instance.data)
+                .map(|data| data.last_heartbeat)
+                .unwrap();
+            assert!(heartbeat > stale_heartbeat);
+
+            assert!(registrar.delete(&id).await.unwrap());
+            assert!(reader.find(&id).await.unwrap().is_none());
+        })
+    }
+
+    #[test]
+    fn standalone_worker_instances_do_not_leak_between_independent_modules() {
+        TEST_RUNTIME.block_on(async {
+            let first = standalone_module().await;
+            let second = standalone_module().await;
+            let id = WorkerInstanceId { value: 80003 };
+            first
+                .worker_instance_repository()
+                .upsert(&id, &instance_data(datetime::now_millis()))
+                .await
+                .unwrap();
+            assert!(
+                second
+                    .worker_instance_repository()
+                    .find(&id)
+                    .await
+                    .unwrap()
+                    .is_none()
             );
         })
     }

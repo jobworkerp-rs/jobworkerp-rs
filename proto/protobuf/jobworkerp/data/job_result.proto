@@ -84,6 +84,9 @@ message JobResultData {
 
   // # End Time
   // Timestamp when the job execution completed (Unix time in milliseconds)
+  // For a streaming job, the result delivered together with the stream is sent
+  // when the stream starts, so its end_time is the stream start time. The
+  // stored result is updated to the time the stream's End was published.
   int64 end_time = 16;
 
   // # Response Type

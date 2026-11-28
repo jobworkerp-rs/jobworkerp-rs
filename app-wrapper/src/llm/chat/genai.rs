@@ -1274,16 +1274,7 @@ impl GenaiChatService {
                         let job_id_val = enq.job_id.value;
 
                         // Phase B: Await result
-                        let result = if let Some(val) = enq.result {
-                            Ok(val)
-                        } else if let Some(handle) = enq.result_handle {
-                            self_clone
-                                .function_app
-                                .await_function_result(handle, &enq.runner_name, enq.using.as_deref())
-                                .await
-                        } else {
-                            Err(anyhow::anyhow!("No result or result_handle available"))
-                        };
+                        let result = self_clone.function_app.await_enqueued_function(enq).await;
 
                         match result {
                             Ok(value) => (value.to_string(), true, Some(job_id_val)),

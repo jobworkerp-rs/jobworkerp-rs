@@ -427,57 +427,68 @@ impl RunnerSpec for McpServerRunnerImpl {
     }
 
     /// Collect streaming MCP results into a single McpServerResult
-    ///
-    /// Strategy:
-    /// - Collects all McpServerResult chunks from the stream
-    /// - Merges TextContent items by concatenating their text
-    /// - Merges TextResourceContents items by concatenating their text
-    /// - Non-text content items (ImageContent, AudioContent, BlobResourceContents) are kept as-is
-    /// - is_error is set to true if any chunk has is_error=true
+    /// (see [`collect_mcp_result_stream`]).
     fn collect_stream(
         &self,
         stream: BoxStream<'static, ResultOutputItem>,
         _using: Option<&str>,
     ) -> super::CollectStreamFuture {
-        use futures::StreamExt;
-        use prost::Message;
-        use proto::jobworkerp::data::result_output_item;
+        collect_mcp_result_stream(stream)
+    }
+}
 
-        Box::pin(async move {
-            let mut collected_contents: Vec<mcp_server_result::Content> = Vec::new();
-            let mut is_error = false;
-            let mut metadata = HashMap::new();
-            let mut stream = stream;
+/// Collect streaming MCP results into a single McpServerResult.
+///
+/// Needs no server connection, so callers can collect a stream without
+/// creating a runner (which would spawn or connect to the MCP server).
+///
+/// Strategy:
+/// - Collects all McpServerResult chunks from the stream
+/// - Merges TextContent items by concatenating their text
+/// - Merges TextResourceContents items by concatenating their text
+/// - Non-text content items (ImageContent, AudioContent, BlobResourceContents) are kept as-is
+/// - is_error is set to true if any chunk has is_error=true
+pub fn collect_mcp_result_stream(
+    stream: BoxStream<'static, ResultOutputItem>,
+) -> super::CollectStreamFuture {
+    use futures::StreamExt;
+    use prost::Message;
+    use proto::jobworkerp::data::result_output_item;
 
-            while let Some(item) = stream.next().await {
-                match item.item {
-                    Some(result_output_item::Item::Data(data)) => {
-                        if let Ok(chunk) = McpServerResult::decode(data.as_slice()) {
-                            is_error = is_error || chunk.is_error;
-                            for content in chunk.content {
-                                collected_contents.push(content);
-                            }
+    Box::pin(async move {
+        let mut collected_contents: Vec<mcp_server_result::Content> = Vec::new();
+        let mut is_error = false;
+        let mut metadata = HashMap::new();
+        let mut stream = stream;
+
+        while let Some(item) = stream.next().await {
+            match item.item {
+                Some(result_output_item::Item::Data(data)) => {
+                    if let Ok(chunk) = McpServerResult::decode(data.as_slice()) {
+                        is_error = is_error || chunk.is_error;
+                        for content in chunk.content {
+                            collected_contents.push(content);
                         }
                     }
-                    Some(result_output_item::Item::End(trailer)) => {
-                        metadata = proto::stream_error::success_metadata(trailer)?;
-                        break;
-                    }
-                    Some(result_output_item::Item::FinalCollected(_)) | None => {}
                 }
+                Some(result_output_item::Item::End(trailer)) => {
+                    metadata = proto::stream_error::success_metadata(trailer)?;
+                    break;
+                }
+                Some(result_output_item::Item::FinalCollected(_)) | None => {}
             }
+        }
 
-            // Merge text contents
-            let merged_contents = merge_text_contents(collected_contents);
+        // Merge text contents
+        let merged_contents = merge_text_contents(collected_contents);
 
-            let result = McpServerResult {
-                content: merged_contents,
-                is_error,
-            };
-            let bytes = result.encode_to_vec();
-            Ok((bytes, metadata))
-        })
-    }
+        let result = McpServerResult {
+            content: merged_contents,
+            is_error,
+        };
+        let bytes = result.encode_to_vec();
+        Ok((bytes, metadata))
+    })
 }
 
 impl Tracing for McpServerRunnerImpl {}

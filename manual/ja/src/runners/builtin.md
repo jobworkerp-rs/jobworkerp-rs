@@ -5,11 +5,11 @@ worker_runnerに組み込み定義されている機能を以下に記載しま�
 
 | Runner ID | 名称 | 説明 | 設定項目 |
 |----------|------|------|---------|
-| COMMAND | コマンド実行 | Worker ホスト上で実行ファイルを直接起動（シェル構文は自動解釈しない） | worker.runner_settings: なし, job.args: コマンド名・引数配列 |
+| COMMAND | コマンド実行（マルチメソッド） | Worker ホスト上で実行ファイルを直接起動（シェル構文は自動解釈しない）。`run_with_client` で対話端末として実行 | worker.runner_settings: `default_stream_timeout_ms`（任意。省略可）, job.args: コマンド名・引数配列。worker.using: "run"（既定）、"run_with_client"（[COMMAND runner のメソッド](#command-runner-のメソッド)） |
 | PYTHON_COMMAND | pythonコマンド実行 | uvを利用したpython script実行 | worker.runner_settings: uv環境設定, job.args: python script、入力など |
 | HTTP_REQUEST | HTTPリクエスト | reqwestによるHTTP通信 | worker.runner_settings: base URL, job.args: headers, method, body, path など |
 | GRPC | gRPC通信（マルチメソッド） | gRPC unaryおよびサーバストリーミングリクエスト | worker.runner_settings: host, port, TLS設定, デフォルトmethod/metadata/timeout/as_json/proto（すべて任意）等, job.args: method, request, metadata, timeout, as_json, proto（settings側で設定時はすべて省略可）。proto指定時はリフレクション無しでJSON/protobuf変換可能。worker.using: "unary" or "streaming" |
-| DOCKER | Dockerコンテナ実行 | docker run相当 | worker.runner_settings: FromImage/Tag, job.args: Image/Cmd など |
+| DOCKER | Dockerコンテナ実行（マルチメソッド） | docker run相当。`run_stream` で出力を逐次取得、`run_with_client` で対話端末として実行 | worker.runner_settings: FromImage/Tag など, job.args: Image/Cmd など。worker.using: "run"（既定）、"run_stream"、"run_with_client"（[DOCKER runner のメソッド](#docker-runner-のメソッド)） |
 | SANDBOX | microVM コマンド実行 | microsandbox による隔離 VM 内での一回実行・対話実行 | 詳細は [SANDBOX Runner](sandbox.md) を参照 |
 | LLM | LLM実行（マルチメソッド） | 各種LLMを外部サーバ経由で利用 | 詳細は[LLM](../llm.md)を参照 |
 | WORKFLOW | ワークフロー実行（マルチメソッド） | 複数のジョブを定義された順序で実行 | 詳細は[ワークフロー](../workflow.md)を参照 |
@@ -22,15 +22,83 @@ worker_runnerに組み込み定義されている機能を以下に記載しま�
 
 | Runner | End に `error` を設定する失敗 | 結果データとして返す（`error` なし） |
 |---|---|---|
-| COMMAND | 起動失敗、stdout/stderr を取得できない、stdin 書き込み失敗（`EXECUTION_FAILED`）。`treat_nonzero_as_error=true` での非 0 終了（`EXECUTION_FAILED`）。キャンセル（`CANCELLED`） | `treat_nonzero_as_error=false` での非 0 終了 |
+| COMMAND | 起動失敗、stdout/stderr を取得できない、stdin 書き込み失敗（`EXECUTION_FAILED`）。`treat_nonzero_as_error=true` での非 0 終了（`EXECUTION_FAILED`）。キャンセル（`CANCELLED`）。`run_with_client` の `stream_timeout_ms` の超過（`TIMEOUT`） | `treat_nonzero_as_error=false` での非 0 終了 |
 | HTTP_REQUEST | 接続失敗や本文受信の途中失敗（`TRANSPORT_FAILED`）。不正な method / URL（`INVALID_ARGUMENT`）。キャンセル（`CANCELLED`） | HTTP の 4xx/5xx 応答 |
 | GRPC | キャンセル（`CANCELLED`。End の `grpc-status` metadata も維持） | 下流サービスの非 OK status（`grpc-status` / `grpc-message` metadata） |
 | LLM | プロバイダのストリームの中断、終端の結果が届く前の終了（`PROVIDER_STREAM_FAILED`）。キャンセル（`CANCELLED`） | — |
 | WORKFLOW | workflow の実行エラー（`EXECUTION_FAILED`。Faulted の `WorkflowResult` Data の後に送る） | Faulted / Cancelled の結果 |
 | MCP_SERVER | ツール呼び出しの失敗（`EXECUTION_FAILED`）。キャンセル（`CANCELLED`） | ツールの `is_error` |
 | Plugin | plugin の `run_stream` のエラー（`EXECUTION_FAILED`）。キャンセル（`CANCELLED`） | — |
+| DOCKER（`run_stream` / `run_with_client`） | `treat_nonzero_as_error=true` での非 0 終了（`EXECUTION_FAILED`。exit の Data の後に送る）。終了後のコンテナ削除の失敗（`EXECUTION_FAILED`）。キャンセル（`CANCELLED`）。`stream_timeout_ms` の超過（`TIMEOUT`） | `treat_nonzero_as_error=false` での非 0 終了 |
 
-Worker の `JobData.timeout` による stream の idle timeout は、どの Runner でも `TIMEOUT` になります。
+Worker の `JobData.timeout` による stream の idle timeout は、どの Runner でも `TIMEOUT` になります。ただし、クライアントの入力を待つ `run_with_client`（SANDBOX、DOCKER、COMMAND）には idle timeout がかかりません。
+
+## COMMAND runner のメソッド
+
+| メソッド（`using`） | 出力 | 引数 | 結果 |
+|---|---|---|---|
+| `run`（既定） | 非ストリーミング・ストリーミングの両方 | `CommandArgs` | `CommandResult`。ストリーミングでは行ごとに届きます |
+| `run_with_client` | ストリーミングのみ。`EnqueueWithClientStream` でだけ実行できます | `CommandSessionArgs` | `CommandStreamResult`。出力は `output`（`stream` は常に `stdout`、`data` は生のバイト列）として届いた時点で返り、最後に `exit`（`exitCode`、`executionTimeMs`、`startedAt`、`maxMemoryUsageKb`）と End が届きます |
+
+`using` を指定しない場合と空文字列の場合は `run` として実行します。存在しないメソッド名を指定したジョブは、入力パラメータのエラーで失敗します（以前は `run` として実行していました）。
+
+### run_with_client（Worker ホストの対話端末）
+
+`run_with_client` は、Worker ホスト上でプロセスを疑似端末（pty）に接続して起動し、`EnqueueWithClientStream` で送られた入力（feed）をその stdin へ書き込み、出力を逐次返します。シェルや REPL を対話的に操作できます。DOCKER と SANDBOX の `run_with_client` と同じ手順で使えます。
+
+- 引数は `CommandSessionArgs` です。`command`、`args`、`working_dir`、`treat_nonzero_as_error`、`success_exit_codes`、`with_memory_monitoring` は `CommandArgs` と同じ意味です。`stdin` はありません（入力は feed で送ります）。`with_memory_monitoring` が測るのは起動したプロセスだけで、そこから起動されたプロセスのメモリは含みません。
+- 端末で実行するので、stdout と stderr は併合され、入力のエコーが出力に含まれ、改行は `\r\n` になります。端末を検出したプログラムは行ごとに出力するので、プロンプトなども入力を待つ間に届きます。Worker が `TERM` を持たない場合は `TERM=xterm` で起動します。
+- final の feed を受けると、その内容を書き込んだ後に EOT（`0x04`）を二回送ります。行の先頭の EOT は、シェルや `cat` などの行単位で読むプログラムには入力の終わりになります。端末自体は閉じません。raw mode のプログラムは EOT では終わらないので、プログラム自身で終了させるか、キャンセルか `stream_timeout_ms` で止めてください。
+- 入力は端末の行規則（line discipline）を通ります。行単位の入力（canonical mode）では、改行のない一行は 4095 バイトまでで、超えた分は捨てられます。`0x03` は SIGINT、`0x1a` は SIGTSTP、`0x1c` は SIGQUIT になり、`0x7f` などは行の編集として扱われます。バイト列をそのまま渡すには、プロセスの側で `stty raw` などにしてください。
+- 端末の初期サイズは `tty_rows` と `tty_cols`（両方を指定、1〜65535）で指定します。端末を作るときに設定するので、プロセスの最初の出力から反映されます。セッション中のサイズ変更には対応していません。
+- 入力を待つ間は出力が止まるので、`JobData.timeout` による出力の間隔の上限はかかりません。セッション全体の上限は `stream_timeout_ms`、未指定なら `worker.runner_settings.default_stream_timeout_ms` で指定します（ミリ秒、正の値。両方とも未指定なら上限なし）。超えるとプロセスを止めて `TIMEOUT` で終わります。放置されたセッションが残らないよう、上限を決めておくことを勧めます。
+- 起動したプロセスが終わると、端末に残った出力を読み切ってから（出力が続く場合も最大 2 秒で）セッションを終えます。このとき、同じ端末のセッションに残っているプロセス（シェルのバックグラウンドジョブなど）も止めます。キャンセル、時間上限の超過、stream の切断でも、セッションのすべてのプロセスを止めます（SIGTERM を送り、短い猶予の後に SIGKILL）。ただし、`setsid` などで別のセッションに移ったプロセスは止まりません。止めたプロセスのうち親が先に終わったものは PID 1 が回収するので、コンテナで Worker を PID 1 として動かす場合は、init（`docker run --init` や tini など）の下で動かしてください。そうしないと、止めたプロセスが zombie として残ります。
+- static の Worker（`use_static=true`）では、セッションの間 pool の枠を一つ占有するので、同時セッション数は channel concurrency までです。
+- `run_with_client` のジョブは retry されません。また、workflow、function（LLM のツール呼び出し、MCP サーバーのツール）など `EnqueueWithClientStream` 以外の経路からは実行できず、ツールの一覧にも現れません（[ストリーミング](../streaming.md)を参照）。
+- Worker の停止は、開いているセッションの終了を待ちません。Worker のプロセスが強制終了（SIGKILL など）された場合は、セッションのプロセスが残ることがあります。
+
+`worker.runner_settings` は `CommandRunnerSettings` です。現在の項目は `default_stream_timeout_ms` だけで、すべて省略できます（settings を持たない既存の Worker もそのまま動きます）。`run` は settings を使いません。`CommandRunnerSettings` として読めない settings を持つ Worker は、作成・更新が入力パラメータのエラーになり、ジョブの実行も失敗します。古い形式の settings が残っている場合は、settings を空にしてください。
+
+セキュリティ上の注意: `run_with_client` では、Worker の実行ユーザーの権限と環境変数を持つ、Worker ホストの対話シェルが得られます。権限は `run` と同じですが、任意のコマンドを対話的に続けて実行できます。COMMAND の Worker は専用のユーザーやホストで動かし、Worker を使える利用者を運用で制限してください。
+
+## DOCKER runner のメソッド
+
+| メソッド（`using`） | 出力 | 結果 |
+|---|---|---|
+| `run`（既定） | 非ストリーミング | `DockerResult`（stdout / stderr をまとめて返す） |
+| `run_stream` | ストリーミングのみ（`EnqueueForStream` など） | `DockerStreamResult`。出力は `output`（`stream` が `stdout` / `stderr`、`data` は生のバイト列）として書き込まれた時点で届き、最後に `exit`（`exitCode`、`executionTimeMs`、`containerId`、`startedAt`）と End が届きます |
+| `run_with_client` | ストリーミングのみ。`EnqueueWithClientStream` でだけ実行できます | `DockerStreamResult`（`run_stream` と同じ形）。端末で実行するため、stdout と stderr は併合され、すべて `stdout` の `output` として届きます |
+
+`run_stream` の出力は行単位に区切らず、UTF-8 である必要もありません。ワークフローの `useStreaming: true`、LLM のツール呼び出し、MCP サーバーのツールなど一つの結果が必要な呼び出しでは、stream 全体が `exit.stdout` / `exit.stderr` に全出力を入れた一つの `DockerStreamResult` にまとめられます。
+
+時間の上限:
+
+- `run_stream` では、`JobRequest.timeout`（`JobData.timeout`）は他のストリーミング実行と同じく出力の間隔の上限です。出力のないまま長く動くコマンドでは、0（上限なし）か十分な値を指定してください。
+- 実行全体の上限（`run_stream`、`run_with_client`）は `job.args.stream_timeout_ms`、未指定なら `worker.runner_settings.default_stream_timeout_ms` で指定します（ミリ秒、正の値。両方とも未指定なら上限なし）。超えるとプロセスを止めて `TIMEOUT` で終わります。`stream_timeout_ms` は `run` では指定できません。
+- `timeout_sec` は Docker API の呼び出しのタイムアウトで、実行時間の上限ではありません。
+
+停止の動作:
+
+- run モード（`use_static=false`）では、キャンセル、時間上限の超過、stream の切断のいずれでも、そのジョブ専用のコンテナを削除します。
+- exec モード（`use_static=true`）では、Docker API に exec プロセスを止める手段がないため、常駐コンテナを kill し、次のジョブの前に再起動します（`run` / `run_stream` 共通）。コンテナ ID とファイルシステムは残りますが、メインプロセスは起動し直し、前のジョブが残したバックグラウンドプロセスも止まります。正常に終了したジョブの後には再起動しません。
+- Docker からの出力の受信が途中で失敗した場合（接続の切断など）は、出力が欠けていてプロセスも動き続けている可能性があるため、ジョブを失敗とし、上と同じ方法でプロセスを止めます。
+
+### run_with_client（対話端末）
+
+`run_with_client` は、`EnqueueWithClientStream` で送られた入力（feed）を、TTY 付きで起動したプロセスの stdin へ書き込み、出力を逐次返します。コンテナを対話端末として使えます。run モードは引数の image でジョブ専用のコンテナを起動し、exec モードは常駐コンテナで exec します。
+
+- 端末で実行するので、stdout と stderr は併合され、入力のエコーが出力に含まれ、改行は `\r\n` になります。
+- final の feed を受けると、その内容を書き込んだ後に EOT（`0x04`）を二回送ります。行の先頭の EOT は、シェルや `cat` などの行単位で読むプログラムには入力の終わりになります。stdin 自体は閉じません（Docker は stdin が閉じられると、まだ届いていない出力を待たずに出力を打ち切るためです）。エディタなど raw mode のプログラムは EOT では終わらないので、プログラム自身で終了させるか、キャンセルか `stream_timeout_ms` で止めてください。
+- 端末の初期サイズは `job.args.tty_rows` と `tty_cols`（両方を指定、1〜65535）で指定し、プロセスの開始直後に一度だけ設定します。設定より前の出力は既定のサイズで表示されます。設定の前にプロセスが終わった場合は設定せず、ジョブはそのまま続きます。セッション中のサイズ変更には対応していません。`run_with_client` 以外のメソッドでは指定できません。
+- 入力を待つ間は出力が止まるので、`JobData.timeout` による出力の間隔の上限はかかりません。放置されたセッションが残らないよう、`stream_timeout_ms` か `default_stream_timeout_ms` で全体の上限を決めてください。
+- exec モード（`use_static=true`）では、セッションの間 static の pool の枠を一つ占有するので、同時セッション数は channel concurrency までです。それを超えるジョブは枠が空くまで待ちます。
+- `run_with_client` のジョブは retry されません。また、workflow、function（LLM のツール呼び出し、MCP サーバーのツール）など `EnqueueWithClientStream` 以外の経路からは実行できません（[ストリーミング](../streaming.md)を参照）。
+- 入力は端末の行規則（line discipline）を通ります。行単位の入力では改行のない一行は 4095 バイトまでで、`0x03` などの制御文字は signal や行の編集として扱われます（[COMMAND runner のメソッド](#command-runner-のメソッド)の `run_with_client` と同じです）。
+- 制約: 0x00〜0x02 のバイトで始まる出力（一部の制御文字やバイナリ）は、Docker クライアントのライブラリの制約で失われ、ジョブは失敗します。
+
+セキュリティ上の注意: run モードでは、引数で指定した image、bind mount（`volumes`）、`network_mode`、`user` を持つ対話シェルが得られます。exec モードでは image と mount は Worker の settings で決まり、引数で変えられるのは `user`、`env`、`working_dir` です。権限は `run` と同じですが、任意のコマンドを対話的に続けて実行できるので、DOCKER の Worker を使える利用者を運用で制限してください。
+
+DOCKER runner が作るコンテナには、所有者を表す label を付けます: `jobworkerp.runner=DOCKER`、`jobworkerp.mode`（`run` / `exec`）、`jobworkerp.process`（Worker プロセスごとの ID）。run モードのコンテナには、さらに `jobworkerp.worker_id` と `jobworkerp.job_id` を付けます。
 
 ## DOCKER runner のマウントとネットワーク
 

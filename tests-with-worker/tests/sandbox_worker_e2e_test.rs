@@ -5,12 +5,12 @@ use anyhow::{Context, Result, ensure};
 use futures::StreamExt;
 use infra_utils::infra::test::TEST_RUNTIME;
 use jobworkerp_runner::jobworkerp::runner::{
-    SandboxExecArgs, SandboxExecResult, SandboxRunnerSettings, SandboxVmConfig, sandbox_exec_result,
+    SandboxExecArgs, SandboxExecResult, sandbox_exec_result,
 };
 use prost::Message;
-use proto::jobworkerp::data::{ResponseType, StreamingType, WorkerData, result_output_item};
+use proto::jobworkerp::data::{StreamingType, result_output_item};
 use std::{collections::HashMap, sync::Arc};
-use tests_with_worker::start_test_worker_with_sandbox;
+use tests_with_worker::{create_sandbox_test_worker, start_test_worker_with_sandbox};
 use tokio::time::{Duration, timeout};
 
 #[test]
@@ -18,41 +18,7 @@ use tokio::time::{Duration, timeout};
 fn sandbox_executes_in_real_worker() -> Result<()> {
     TEST_RUNTIME.block_on(async {
         let app = Arc::new(app::module::test::create_hybrid_test_app().await?);
-        let catalog = app.runner_app.find_runner_list(false, None, None).await?;
-        let runner = catalog
-            .into_iter()
-            .find(|runner| {
-                runner
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| data.name == "SANDBOX")
-            })
-            .context("SANDBOX must be visible in the RunnerService FindList catalog")?;
-        let runner_id = runner.id.context("SANDBOX runner ID is missing")?;
-        let settings = SandboxRunnerSettings {
-            vm: Some(SandboxVmConfig {
-                image: Some("alpine:3.21".into()),
-                cpus: Some(1),
-                memory_mib: Some(512),
-                root_disk_mib: Some(1024),
-                ..Default::default()
-            }),
-            allowed_images: vec!["alpine:3.21".into()],
-            ..Default::default()
-        };
-        let worker = app
-            .worker_app
-            .create(&WorkerData {
-                name: format!("sandbox_e2e_{}", app.job_app.generate_job_id()?.value),
-                runner_id: Some(runner_id),
-                runner_settings: settings.encode_to_vec(),
-                use_static: false,
-                response_type: ResponseType::Direct as i32,
-                store_success: false,
-                store_failure: false,
-                ..Default::default()
-            })
-            .await?;
+        let (worker, _) = create_sandbox_test_worker(&app, "sandbox_e2e").await?;
 
         let handle = start_test_worker_with_sandbox(app.clone()).await?;
         tokio::time::sleep(Duration::from_millis(500)).await;

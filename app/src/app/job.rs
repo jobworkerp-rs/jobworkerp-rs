@@ -9,6 +9,8 @@ pub mod cancellation_test;
 #[cfg(test)]
 pub mod enqueue_outcome_test;
 #[cfg(test)]
+pub mod enqueue_rdb_record_test;
+#[cfg(test)]
 pub mod find_list_with_processing_status_test;
 #[cfg(test)]
 pub mod hybrid_indexing_integration_test;
@@ -20,6 +22,8 @@ pub mod purge_stale_status_test;
 pub mod rdb_chan_cancellation_test;
 #[cfg(test)]
 pub mod rdb_chan_indexing_integration_test;
+#[cfg(test)]
+pub mod rdb_only_cancellation_test;
 use super::JobBuilder;
 use super::job_result::stream_for_successful_result;
 use super::worker::WorkerApp;
@@ -34,7 +38,7 @@ use infra::infra::{
     UseJobQueueConfig,
     job::{
         queue::redis::{RedisEnqueueOutcomeUnknown, RedisJobQueueRepository},
-        rdb::{RdbChanJobRepositoryImpl, RdbJobRepository},
+        rdb::{RdbChanJobRepositoryImpl, RdbJobRepository, UseRdbChanJobRepository},
         redis::{RedisJobRepository, UseRedisJobRepository, schedule::RedisJobScheduleRepository},
         status::{
             JobProcessingStatusRecord, StatusTransitionResult, UseJobProcessingStatusRepository,
@@ -208,7 +212,7 @@ impl Drop for OneshotCompletionGuard {
 }
 
 /// Resolved execution settings after merging worker defaults with per-job overrides.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedJobParams {
     pub response_type: i32,
     pub store_success: bool,
@@ -225,13 +229,84 @@ pub struct ResolvedJobParams {
 pub(crate) enum PendingStatusPublication {
     /// The enqueue operation creates PENDING and compensates if publication fails.
     NewEnqueue,
+    /// As `NewEnqueue`, for a job whose backup record is already in the RDB:
+    /// the record is withdrawn too if the job never reaches its queue.
+    NewEnqueueWithBackup,
     /// The retry transition already owns PENDING through a CAS.
     Retry,
 }
 
 impl PendingStatusPublication {
     fn creates_status(self) -> bool {
-        matches!(self, Self::NewEnqueue)
+        matches!(self, Self::NewEnqueue | Self::NewEnqueueWithBackup)
+    }
+}
+
+/// Withdraw the RDB record of a job whose enqueue failed before the job was
+/// queued, so that the failure returned to the caller holds: the RDB
+/// dispatcher, or a restore of backed-up jobs, would otherwise run it later.
+/// If the record cannot be removed either, the job may still run, and the
+/// outcome is reported as unknown.
+pub(crate) async fn withdraw_rdb_record(
+    repository: &RdbChanJobRepositoryImpl,
+    job_id: JobId,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    match repository.delete(&job_id).await {
+        Ok(_) => error,
+        Err(withdraw_error) => {
+            tracing::warn!(
+                job_id = job_id.value,
+                ?withdraw_error,
+                "failed to withdraw the RDB record of a job whose enqueue failed"
+            );
+            error.context(JobEnqueueOutcomeUnknown { job_id })
+        }
+    }
+}
+
+/// The error of a job that failed before reaching its queue, after
+/// withdrawing its backup record if it has one.
+pub(crate) async fn abandon_unqueued_job(
+    repository: &RdbChanJobRepositoryImpl,
+    job_id: JobId,
+    pending_status_publication: PendingStatusPublication,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if pending_status_publication == PendingStatusPublication::NewEnqueueWithBackup {
+        withdraw_rdb_record(repository, job_id, error).await
+    } else {
+        error
+    }
+}
+
+/// Publish the PENDING status of a job just written to the RDB queue. The RDB
+/// dispatcher runs a recorded job even without a status, so when the status
+/// cannot be written the record is withdrawn and the enqueue fails. A
+/// periodic job is kept instead and the enqueue succeeds: its next run is
+/// enqueued the same way when a run ends, and dropping it would stop a
+/// repetition already under way.
+pub(crate) async fn publish_rdb_job_pending(
+    repository: &RdbChanJobRepositoryImpl,
+    status_repository: &dyn infra::infra::job::status::JobProcessingStatusRepository,
+    job_id: JobId,
+    periodic: bool,
+) -> Result<()> {
+    let Err(error) = status_repository
+        .upsert_status(&job_id, &JobProcessingStatus::Pending)
+        .await
+    else {
+        return Ok(());
+    };
+    if periodic {
+        tracing::warn!(
+            job_id = job_id.value,
+            ?error,
+            "failed to record PENDING for a periodic job; it stays queued in the RDB"
+        );
+        Ok(())
+    } else {
+        Err(withdraw_rdb_record(repository, job_id, error).await)
     }
 }
 
@@ -327,6 +402,22 @@ pub fn resolve_job_params(
             },
         },
     }
+}
+
+/// Overrides of a client-streaming job: it never retries, because its input
+/// is fed once and is consumed or closed, so a rerun (by the worker or by the
+/// recovery of a lost worker) would wait for input that never comes.
+pub fn without_retry(overrides: Option<JobExecutionOverrides>) -> Option<JobExecutionOverrides> {
+    Some(JobExecutionOverrides {
+        retry_policy: Some(RetryPolicy {
+            r#type: proto::jobworkerp::data::RetryType::None as i32,
+            interval: 0,
+            max_interval: 0,
+            max_retry: 0,
+            basis: 0.0,
+        }),
+        ..overrides.unwrap_or_default()
+    })
 }
 
 /// Reject response and queue combinations whose semantics cannot be honored.
@@ -441,6 +532,26 @@ pub trait JobApp: fmt::Debug + Send + Sync {
         overrides: Option<JobExecutionOverrides>,
     ) -> Result<(JobId, ChannelJobResultFuture)>;
 
+    /// Enqueues a job of a client-streaming method (`require_client_stream`)
+    /// whose input arrives through the feed of `job_id`, returning like
+    /// `enqueue_job_with_channel`. The other enqueue methods reject those
+    /// methods, because nothing would feed them and the job would wait for
+    /// input forever.
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_with_client_stream<'a>(
+        &'a self,
+        meta: Arc<HashMap<String, String>>,
+        worker: Worker,
+        arg: Vec<u8>,
+        uniq_key: Option<String>,
+        run_after_time: i64,
+        priority: i32,
+        timeout: u64,
+        job_id: JobId,
+        using: Option<String>,
+        overrides: Option<JobExecutionOverrides>,
+    ) -> Result<(JobId, ChannelJobResultFuture)>;
+
     #[allow(clippy::too_many_arguments)]
     async fn enqueue_job_with_temp_worker<'a>(
         &'a self,
@@ -453,7 +564,6 @@ pub trait JobApp: fmt::Debug + Send + Sync {
         timeout: u64,
         reserved_job_id: Option<JobId>,
         streaming_type: StreamingType,
-        with_random_name: bool,
         using: Option<String>,
         overrides: Option<JobExecutionOverrides>,
     ) -> Result<(
@@ -715,7 +825,12 @@ where
     }
 }
 
-pub(crate) async fn remove_unpublished_rdb_only_job<F>(
+/// Removes the RDB record of a job that has no status: an RDB-only job may be
+/// recorded before its status is published, and a backed-up job is left so
+/// when its enqueue outcome is unknown. A backed-up job without a status is
+/// never run from its queue (the dispatchers skip it), so only its record
+/// could bring it back, through a restore.
+pub(crate) async fn remove_unpublished_rdb_job<F>(
     repository: &RdbChanJobRepositoryImpl,
     worker_app: &Arc<dyn WorkerApp + 'static>,
     id: &JobId,
@@ -727,7 +842,18 @@ where
     let Some(job) = repository.find(id).await? else {
         return Ok(false);
     };
-    if !is_rdb_only_pending_job(&job, worker_app, is_run_after(&job)).await? {
+    let removable = is_run_after(&job) || {
+        let worker = match job.data.as_ref().and_then(|data| data.worker_id.as_ref()) {
+            Some(worker_id) => worker_app.find_data(worker_id).await?,
+            None => None,
+        };
+        worker.is_some_and(|data| {
+            data.periodic_interval > 0
+                || data.queue_type == QueueType::DbOnly as i32
+                || data.queue_type == QueueType::WithBackup as i32
+        })
+    };
+    if !removable {
         return Ok(false);
     }
 
@@ -747,12 +873,23 @@ pub(crate) trait JobCancellationLifecycle: UseJobProcessingStatusRepository {
         Ok(PendingCancellationDisposition::AwaitQueuedDelivery)
     }
 
-    /// Removes an RDB-only job that is visible before its PENDING status is published.
+    /// Removes an RDB-only job that is visible before its PENDING status is
+    /// published. The job ends there, so it is cleaned up as a finished job
+    /// is (its cached copy and status index included).
     async fn cancel_unpublished_rdb_job(&self, _id: &JobId) -> Result<bool> {
         Ok(false)
     }
 
-    async fn record_pending_cancellation_completion(&self, _id: &JobId) {}
+    /// End a pending job cancelled out of the RDB queue: it is not delivered,
+    /// so nothing else cleans it up. Implementations clean it up as a finished
+    /// job is (its cached copy and status index included); this default only
+    /// removes its status.
+    async fn finish_pending_cancellation(&self, id: &JobId) -> Result<()> {
+        self.job_processing_status_repository()
+            .delete_status(id)
+            .await
+            .map(|_| ())
+    }
 
     async fn cancel_job_lifecycle(&self, id: &JobId) -> Result<bool> {
         let Some(mut record) = self
@@ -788,10 +925,7 @@ pub(crate) trait JobCancellationLifecycle: UseJobProcessingStatusRepository {
                         if self.remove_pending_rdb_queue_entry(id).await?
                             == PendingCancellationDisposition::FinalizedWithoutDelivery
                         {
-                            self.record_pending_cancellation_completion(id).await;
-                            self.job_processing_status_repository()
-                                .delete_status(id)
-                                .await?;
+                            self.finish_pending_cancellation(id).await?;
                         }
                     } else {
                         self.broadcast_cancelled_job(id).await?;
@@ -943,6 +1077,7 @@ pub(crate) fn spawn_end_marker_if_needed<P: JobResultPublisher + Clone + Send + 
 #[async_trait]
 pub(crate) trait RedisJobAppHelper:
     UseRedisJobRepository
+    + UseRdbChanJobRepository
     + UseRedisJobResultPubSubRepository
     + JobBuilder
     + UseJobQueueConfig
@@ -1053,13 +1188,34 @@ where
                 worker,
             ),
         )
-        .await?;
+        .await;
+        let prepared_stream = match prepared_stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                return Err(abandon_unqueued_job(
+                    self.rdb_job_repository(),
+                    job_id,
+                    pending_status_publication,
+                    error,
+                )
+                .await);
+            }
+        };
         let should_record_pending = !load_only && pending_status_publication.creates_status();
 
-        if should_record_pending {
-            self.job_processing_status_repository()
+        if should_record_pending
+            && let Err(error) = self
+                .job_processing_status_repository()
                 .upsert_status(&job_id, &JobProcessingStatus::Pending)
-                .await?;
+                .await
+        {
+            return Err(abandon_unqueued_job(
+                self.rdb_job_repository(),
+                job_id,
+                pending_status_publication,
+                error,
+            )
+            .await);
         }
 
         // Wait before processing to handle scheduled jobs
@@ -1136,9 +1292,23 @@ where
                     Ok((job_id, None, None))
                 }
             }
-            Err(error) => Err(self
-                .settle_failed_redis_enqueue(job_id, error, should_record_pending)
-                .await),
+            Err(error) => {
+                let error = self
+                    .settle_failed_redis_enqueue(job_id, error, should_record_pending)
+                    .await;
+                // A write that may have landed keeps its record: the job may run.
+                if error.downcast_ref::<JobEnqueueOutcomeUnknown>().is_some() {
+                    Err(error)
+                } else {
+                    Err(abandon_unqueued_job(
+                        self.rdb_job_repository(),
+                        job_id,
+                        pending_status_publication,
+                        error,
+                    )
+                    .await)
+                }
+            }
         }?;
         Ok(res)
     }
@@ -1160,6 +1330,23 @@ where
 mod resolve_tests {
     use super::*;
     use proto::jobworkerp::data::{RetryPolicy, RetryType, RunnerId};
+
+    #[test]
+    fn client_stream_jobs_resolve_to_no_retry_and_keep_other_overrides() {
+        let overrides = without_retry(Some(JobExecutionOverrides {
+            store_success: Some(true),
+            retry_policy: test_worker().retry_policy,
+            ..Default::default()
+        }));
+        let resolved = resolve_job_params(&test_worker(), overrides.as_ref());
+        let policy = resolved.retry_policy.expect("an explicit policy");
+        assert_eq!(policy.r#type, RetryType::None as i32);
+        assert_eq!(policy.max_retry, 0);
+        assert!(resolved.store_success);
+
+        let resolved = resolve_job_params(&test_worker(), without_retry(None).as_ref());
+        assert_eq!(resolved.retry_policy.unwrap().max_retry, 0);
+    }
 
     fn test_worker() -> WorkerData {
         WorkerData {

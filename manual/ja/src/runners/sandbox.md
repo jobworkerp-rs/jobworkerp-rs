@@ -9,7 +9,7 @@
 既存の DB では新しい migration を適用してから再起動してください。`RunnerService/FindList` は Runner の定義を DB から取得します。microsandbox の導入だけでは `SANDBOX` は一覧に表示されません。
 
 - 実行ホストは Linux、KVM、および microsandbox runtime を必要とします。
-- microsandbox Rust SDK 0.7.6 を使用します。runtime の UDP 同時接続数制限が非対応の場合、ネットワークを有効にした VM の起動は失敗します。
+- microsandbox Rust SDK 0.7.16 を使用します。runtime の UDP 同時接続数制限が非対応の場合、ネットワークを有効にした VM の起動は失敗します。
 - v1 は microsandbox local backend を対象とします。
 - ネットワークは既定で無効です。必要な通信だけを Worker 設定で許可してください。
 - `use_static=true` では同じ VM を使用したジョブ間でファイルシステムを共有します。異なるテナント、認可境界、秘密情報を扱うジョブを同じ Worker に投入してはいけません。
@@ -18,7 +18,7 @@
 
 1. `msb doctor` で KVM へのアクセスを確認し、`msb run alpine:3.21 --name <重複しない確認用の名前> -- sh -c 'printf ok'` が動作することを確認します。確認用 VM が残った場合は `msb list` で照合して削除してください。
 2. テスト専用の Redis を用意します。テスト初期化時に Redis の **全 DB に対して `FLUSHALL`** が実行されるため、業務データや別プロセスと共有してはいけません。例: `redis-server --port 16389 --bind 127.0.0.1 --save '' --appendonly no --daemonize yes`。
-3. `TEST_REDIS_URL=redis://127.0.0.1:16389 UV_VENV_CLEAR=1 cargo test -p tests-with-worker --test sandbox_worker_e2e_test -- --ignored --test-threads=1 --nocapture` を実行します。`SANDBOX` が一覧から見つかり、実 worker で VM 内のコマンドが成功して終了・出力が検証されます。CI では実行されません。
+3. `TEST_REDIS_URL=redis://127.0.0.1:16389 UV_VENV_CLEAR=1 cargo test -p tests-with-worker --test sandbox_worker_e2e_test -- --ignored --test-threads=1 --nocapture` を実行します。`SANDBOX` が一覧から見つかり、実 worker で VM 内のコマンドが成功して終了・出力が検証されます。CI では実行されません。同じ前提で `--test stream_collect_e2e_test` を実行すると、LLM のツール呼び出し・MCP のツール・ワークフローの `useStreaming: true` で出力全体がまとめて返ることを確認できます。microsandbox runtime の版は jobworkerp がリンクする SDK と一致している必要があります（不一致だと `no tested sandbox launch contract for runtime` で VM を作れません）。別の版の `msb` を入れている場合は、一致する版の `msb` と `libkrunfw` を `MSB_PATH` / `MSB_LIBKRUNFW_PATH` で、専用の `MSB_HOME` とともに指定します。
 4. 専用 Redis を `redis-cli -p 16389 shutdown nosave` で停止します。テスト用ポートを変更した場合は同じポートを指定してください。
 
 `use_static` は `SandboxRunnerSettings` ではなく、Worker 作成時の `worker.data.use_static` に設定します。
@@ -52,6 +52,7 @@ Kubernetes など Compose 以外で使う場合も、同じ `docker/sandbox/Dock
 - `run` では出力チャンク間に `JobRequest.timeout` で指定した時間だけ出力がないと実行をキャンセルし、End の `Trailer.error` に `TIMEOUT` を設定します。コマンド全体の上限を指定する `timeout_ms` とは別です。
 - `run` は通常の enqueue を使用できないため、定期ジョブには使用できません。
 - `run_with_client` も client streaming 専用のため、定期ジョブには使用できません。
+- `run_with_client` はワークフローなど `EnqueueWithClientStream` 以外の経路からは実行できず、Worker に retry policy を設定していても retry されません（[ストリーミング](../streaming.md)を参照）。
 - `run_with_client` は `EnqueueWithClientStream` 専用です。最初の `job_request.using` に `run_with_client` を指定し、以後に stdin のバイト列である `feed_data` を送信します。`is_final=true` では、通常の端末入力で EOF を伝える EOT を送って stdin を閉じます。ゲストが端末を raw mode に切り替えた場合、EOT は EOF として解釈されず、制御文字（`0x04`）としてアプリケーションへ届き、入力内容や挙動に影響することがあります。その場合はアプリケーション固有の終了操作か `timeout_ms` を使用してください。
 - `run_with_client` は入力待ちで出力が途切れても `JobRequest.timeout` の出力間隔による制限では終了しません。`timeout_ms` または Worker 設定の `default_exec_timeout_ms` を指定すると、プロセス全体の実行時間を制限できます。両方未指定の場合、実行ごとの時間上限は設けません。`JobRequest.timeout` による stream 開始待ちの制限は引き続き適用されます。
 - 異なる job ID の `run_with_client` セッションは並列に実行できます。channel concurrency を増やすと、static Worker では VM も増えます。同じ job ID を複数セッションで共有することはできません。
@@ -225,9 +226,21 @@ microsandbox local backend では、**一つの sandbox が一つの独立した
 | --- | --- | --- |
 | `SandboxExecResult` | `oneof { output: SandboxExecOutput, exit: SandboxExecExit }` | Data ごとに出力か最終終了結果の一方。 |
 | `SandboxExecOutput` | `stream: string`, `data: bytes` | stream は `stdout` または `stderr`。PTY では stdout に併合。 |
-| `SandboxExecExit` | `exit_code: int32`, `execution_time_ms: uint64`, `sandbox_id: string` | exit_code はプロセスの終了コード。sandbox_id は比較・記録用の不透明な VM 識別子。 |
+| `SandboxExecExit` | `exit_code: int32`, `execution_time_ms: uint64`, `sandbox_id: string`, `stdout: optional string`, `stderr: optional string` | exit_code はプロセスの終了コード。sandbox_id は比較・記録用の不透明な VM 識別子。stdout / stderr は、まとめた結果でだけ埋まる（次節）。 |
 
 非成功終了をエラーとして扱う場合でも、終了コードを取得できた場合は最終 `exit` の Data を返します。起動失敗や timeout のように終了コードを得られない場合は `exit` を作りません。stream を返す前の失敗は JobResult に反映されますが、**stream 開始後の失敗は End の `Trailer.error` で通知**します。先に決まった JobResult の status が `Success` でも、コマンドが最後まで成功したとは限りません。`EnqueueForStream` / `EnqueueWithClientStream` の初期応答に入るのは JobResult ではなく job ID です。
+
+### まとめた結果
+
+ワークフローの `useStreaming: true`、LLM のツール呼び出し、MCP サーバーのツールのように一つの結果が必要な呼び出しでは、stream 全体を一つの `SandboxExecResult` にまとめて渡します。まとめた結果は `exit` で、`stdout` / `stderr` に全出力が入ります。出力の chunk を stream ごとに連結してから UTF-8 に変換するため、chunk の境界で切れた文字も化けません（不正なバイト列は U+FFFD）。PTY を使う実行では、stderr も `stdout` に入ります。
+
+```json
+{"exit": {"exitCode": 0, "executionTimeMs": 120, "sandboxId": "local:1", "stdout": "hello\n", "stderr": ""}}
+```
+
+通常のストリーミング実行（`EnqueueForStream` / `EnqueueWithClientStream`）で届く chunk は変わらず、最後の `exit` の chunk の `stdout` / `stderr` は空のままです。まとめた結果は End が正常なときだけ作られ、エラー End や `End` の不在はエラーになります。
+
+`run_with_client` はクライアントからの入力を必要とするため、LLM のツールや MCP のツールとしては呼び出せません。
 
 ### 実行完了と終端エラー
 

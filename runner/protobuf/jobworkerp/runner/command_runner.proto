@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package jobworkerp.runner;
+
+// # COMMAND runner settings (optional; every field may be omitted)
+message CommandRunnerSettings {
+  // # default limit in milliseconds of a `run_with_client` session
+  // # used when CommandSessionArgs.stream_timeout_ms is unset. must be positive;
+  // # unset means no limit. not used by the `run` method.
+  optional uint64 default_stream_timeout_ms = 1;
+}

@@ -87,6 +87,14 @@ LLM Runnerの`chat`メソッドでFunctionSetを指定すると、LLMにツー�
 
 LLMの設定やプロバイダーの詳細は[LLM Runner](llm.md)を参照してください。
 
+### ツールの結果
+
+LLMのツール呼び出しとMCPサーバーのツールは、結果を一つだけ返します。ストリーミング実行されたツールの出力は、Runnerの`collect_stream`で一つの結果にまとめられます（COMMANDならstdout/stderrの連結、SANDBOXなら`exit.stdout` / `exit.stderr`を埋めた終了結果）。最後のchunkだけを結果にすることはありません。
+
+- ストリーミング専用（`Streaming`）のメソッド（SANDBOXの`run`など）も、ツールとして呼び出せます。内部ではストリーミング実行して結果をまとめます。このときツールのタイムアウトは、結果全体を待つ時間の上限になり、Worker側では出力の間隔の上限として働きます。
+- クライアントからの入力を必要とするメソッド（`require_client_stream=true`。SANDBOX、DOCKER、COMMANDの`run_with_client`など）は、ツールから入力を送れないため、ツールの一覧（LLMのツール、MCPのツール、`FunctionService`の一覧）に含まれません。名前を指定して呼び出しても、入力パラメータのエラーになります。Runnerのメソッドをすべて列挙するには、`RunnerService`（`method_proto_map`）を使ってください。
+- `FunctionService.Call`を`streaming=true`で呼び出した場合は、従来どおり出力をchunkごとに返します（まとめません）。
+
 ### AutoSelection（FunctionSetの階層的選択）
 
 多数のツールが登録されている場合、すべてをLLMに提供するとコンテキストを浪費し、性能が低下する可能性があります。AutoSelectionは2フェーズのアプローチでこの問題に対処します：

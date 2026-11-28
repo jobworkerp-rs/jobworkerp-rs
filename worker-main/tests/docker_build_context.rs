@@ -62,7 +62,10 @@ fn workspace_manifests_are_in_docker_build_context() {
 /// building the image.
 const LICENSE_FILES: [&str; 3] = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt"];
 const LICENSE_DIR: &str = "/usr/share/doc/jobworkerp-rs/";
-const LICENSES_SCRIPT: &str = "scripts/generate-license-listing.sh";
+const LICENSES_SCRIPT: &str = "scripts/generate-third-party-licenses.sh";
+/// The listing script needs the pinned cargo-about the release uses; without
+/// it the script falls back to a `cargo about` the image runner does not have.
+const CARGO_ABOUT_ACTION: &str = "sutr-app/portable-binary-release/install-cargo-about@";
 
 /// Workflows that publish images, with the Dockerfiles they build (`file:`).
 fn image_workflows() -> Vec<(String, Vec<String>)> {
@@ -99,6 +102,10 @@ fn every_published_image_ships_the_licenses() {
         assert!(
             text.contains(LICENSES_SCRIPT),
             "{workflow} builds images but does not generate THIRD-PARTY-LICENSES.txt"
+        );
+        assert!(
+            text.contains(CARGO_ABOUT_ACTION),
+            "{workflow} generates THIRD-PARTY-LICENSES.txt without installing the pinned cargo-about"
         );
         for dockerfile in dockerfiles {
             let text = std::fs::read_to_string(workspace_root().join(&dockerfile)).unwrap();

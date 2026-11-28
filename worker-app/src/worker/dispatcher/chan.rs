@@ -320,6 +320,7 @@ pub trait ChanJobDispatcher:
             return Ok(result);
         }
 
+        super::record_temp_worker_start(self.worker_app().as_ref(), &wid, &wdat, &jdat).await;
         match super::resolve_dispatch_preflight(
             self,
             self.check_cancellation_status(&jid, &wid, &wdat, metadata.clone(), &jdat)
@@ -649,6 +650,10 @@ impl infra::infra::job::status::rdb::UseRdbJobProcessingStatusIndexRepository
 
 #[async_trait]
 impl JobDispatcher for ChanJobDispatcherImpl {
+    fn discard_job_feed(&self, job_id: &proto::jobworkerp::data::JobId) {
+        self.unregister_feed_sender(job_id.value);
+    }
+
     fn dispatch_jobs_until(
         &'static self,
         lock: ShutdownLock,

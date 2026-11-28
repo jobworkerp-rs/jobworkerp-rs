@@ -45,9 +45,11 @@ before upgrading an existing database.
 | **Storage Settings** | STORAGE_TYPE | Standalone: Single instance, Scalable: Multiple instances | Standalone |
 | | JOB_QUEUE_EXPIRE_JOB_RESULT_SECONDS | Retention time for completed results when `worker.broadcast_results=true`; it does not limit active result streams or Direct response waits | 86400 (dot.env recommends 3600) |
 | | JOB_QUEUE_FETCH_INTERVAL | Interval for periodic fetch of jobs stored in RDB | 1000 |
+| | JOB_QUEUE_FEED_RETENTION_SECONDS | Retention (seconds) of client streaming input. 0 uses the default; capped at 31536000 (one year). See the client streaming section of [Streaming](streaming.md) for details | 3600 |
 | | STORAGE_RESTORE_AT_STARTUP | Flag for restoring jobs after crashes | false |
 | **gRPC Settings** | GRPC_ADDR | gRPC server address:port | 0.0.0.0:9000 |
 | | USE_GRPC_WEB | Whether to use gRPC web on the gRPC server (boolean) | false |
+| | GRPC_WEB_ALLOWED_ORIGINS | Comma-separated origins allowed to call gRPC-Web from browsers (CORS). `*` allows every origin (development only). Unset allows no cross-origin access. Only used when USE_GRPC_WEB is true | (unset) |
 | | AUTH_TOKEN | Token required by protected gRPC RPCs via `jobworkerp-auth` metadata when set | - |
 | **Feature Flags** | MCP_ENABLED | Enable MCP server mode (all-in-one mode only) | false |
 | | MCP_ADDR | MCP server bind address | 127.0.0.1:8000 |
@@ -61,6 +63,7 @@ before upgrading an existing database.
 | | WORKER_INSTANCE_HEARTBEAT_INTERVAL_SEC | Heartbeat interval | 30 |
 | | WORKER_INSTANCE_TIMEOUT_SEC | Inactive timeout (Scalable only) | 90 |
 | | WORKER_INSTANCE_CLEANUP_INTERVAL_SEC | Cleanup interval (seconds) | 300 |
+| **Temporary Worker Settings** | TEMP_WORKER_REAP_INTERVAL_SEC | Interval (seconds) to remove temporary workers left behind by jobs that did not finish normally (e.g. a failed enqueue or a crashed worker process). 0 disables it. Runs in grpc-front, all-in-one, the MCP servers and the AG-UI servers. A temporary worker is removed when its job no longer exists, after max(interval, 300) seconds, or when its job has run past its timeout by max(interval, 300, WORKER_INSTANCE_TIMEOUT_SEC + 2 × WORKER_INSTANCE_CLEANUP_INTERVAL_SEC + 5) seconds; the latter does not apply to jobs with timeout 0 or streaming jobs | 600 |
 | **Workflow Settings** | WORKFLOW_TASK_DEFAULT_TIMEOUT_SEC | Default timeout (seconds) for run/call tasks without their own `timeout`; used for both the task deadline and the child job timeout. Never applied to other task kinds | None (no limit). 0 also means no limit |
 | | WORKFLOW_CHECKPOINT_EXPIRE_SEC | Checkpoint expiration (seconds) | None (no limit). dot.env uses 86400 as example |
 | | WORKFLOW_CHECKPOINT_MAX_COUNT | Maximum checkpoint count | None (no limit). dot.env uses 100000 as example |

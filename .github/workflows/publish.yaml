@@ -83,9 +83,11 @@ jobs:
         run: |
           cargo build --release --features "mysql"
       # Uses the `docker/login-action` action to log in to the Container registry registry using the account and password that will publish the packages. Once published, the packages are scoped to the account defined here.
+      - name: Install cargo-about
+        uses: sutr-app/portable-binary-release/install-cargo-about@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
       # Shipped in the image under /usr/share/doc/jobworkerp-rs/.
       - name: Generate license listing
-        run: bash scripts/generate-license-listing.sh THIRD-PARTY-LICENSES.txt
+        run: bash scripts/generate-third-party-licenses.sh THIRD-PARTY-LICENSES.txt
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Log in to the Container registry
@@ -196,9 +198,11 @@ jobs:
       #          command: build
       #          args: --release
       # Uses the `docker/login-action` action to log in to the Container registry registry using the account and password that will publish the packages. Once published, the packages are scoped to the account defined here.
+      - name: Install cargo-about
+        uses: sutr-app/portable-binary-release/install-cargo-about@7e7d28fa9aa973cac57b1fbb8e556861f9467481 # v1.0.1
       # Shipped in the image under /usr/share/doc/jobworkerp-rs/.
       - name: Generate license listing
-        run: bash scripts/generate-license-listing.sh THIRD-PARTY-LICENSES.txt
+        run: bash scripts/generate-third-party-licenses.sh THIRD-PARTY-LICENSES.txt
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Log in to the Container registry

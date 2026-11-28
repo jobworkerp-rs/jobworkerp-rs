@@ -41,12 +41,7 @@ mod purge_stale_status_tests {
     }
 
     fn test_worker_data(name: &str) -> WorkerData {
-        let runner_settings = jobworkerp_base::codec::ProstMessageCodec::serialize_message(
-            &proto::TestRunnerSettings {
-                name: "ls".to_string(),
-            },
-        )
-        .unwrap();
+        let runner_settings = Vec::<u8>::new();
         WorkerData {
             name: name.to_string(),
             description: "Worker for purge test".to_string(),

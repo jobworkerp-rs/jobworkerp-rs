@@ -237,58 +237,23 @@ impl McpHandler {
         let meta = Arc::new(HashMap::new());
 
         if self.config.streaming {
-            // Streaming execution: collect all results from the stream
+            // The stream yields only the terminal item, which carries the whole
+            // job output collected into one result.
             let stream = self.function_app.call_function_for_llm_streaming(
                 meta,
                 name,
                 arguments,
                 self.config.timeout_sec,
             );
-
-            let mut collected_output = Vec::new();
-            let mut last_error: Option<anyhow::Error> = None;
-            let mut final_info = None;
-
-            futures::pin_mut!(stream);
-            while let Some(result) = stream.next().await {
-                match result {
-                    Ok(function_result) => {
-                        // Collect non-empty output chunks
-                        if !function_result.output.is_empty() {
-                            collected_output.push(function_result.output);
-                        }
-                        // Preserve execution info from final chunk
-                        if function_result.last_info.is_some() {
-                            final_info = function_result.last_info;
-                        }
-                    }
-                    Err(e) => {
-                        last_error = Some(e);
-                        break;
-                    }
-                }
-            }
-
-            if let Some(e) = last_error {
-                if is_generic_grpc {
-                    return Ok(generic_grpc_error(e));
-                }
-                return Err(Self::map_error(e));
-            }
-
-            // Combine all collected outputs
-            let combined_output = if collected_output.is_empty() {
-                serde_json::json!({
-                    "status": "success",
-                    "output": "",
-                    "execution_info": final_info
-                })
-            } else {
-                serde_json::json!({
-                    "status": "success",
-                    "output": collected_output.join(""),
-                    "execution_info": final_info
-                })
+            let terminal: anyhow::Result<Vec<_>> =
+                stream.collect::<Vec<_>>().await.into_iter().collect();
+            let output = terminal.and_then(|results| {
+                streaming_tool_output(results.into_iter().find(|r| r.last_info.is_some()))
+            });
+            let combined_output = match output {
+                Ok(output) => output,
+                Err(e) if is_generic_grpc => return Ok(generic_grpc_error(e)),
+                Err(e) => return Err(Self::map_error(e)),
             };
 
             if is_generic_grpc {
@@ -445,6 +410,38 @@ fn fallback_instructions() -> String {
         })
 }
 
+/// Builds the `MCP_STREAMING` tool result from the terminal item of the
+/// function result stream, which carries the collected result of the job.
+fn streaming_tool_output(
+    terminal: Option<proto::jobworkerp::function::data::FunctionResult>,
+) -> anyhow::Result<serde_json::Value> {
+    use jobworkerp_base::error::JobWorkerError;
+    use proto::jobworkerp::data::ResultStatus;
+
+    let terminal = terminal.ok_or_else(|| {
+        JobWorkerError::RuntimeError("tool execution ended without a final result".to_string())
+    })?;
+    if terminal
+        .status
+        .is_some_and(|status| status != ResultStatus::Success as i32)
+    {
+        return Err(JobWorkerError::RuntimeError(format!(
+            "tool execution failed ({}): {}",
+            terminal.error_code.as_deref().unwrap_or("UNKNOWN"),
+            terminal
+                .error_message
+                .as_deref()
+                .unwrap_or("no error message")
+        ))
+        .into());
+    }
+    Ok(serde_json::json!({
+        "status": "success",
+        "output": terminal.output,
+        "execution_info": terminal.last_info
+    }))
+}
+
 fn generic_grpc_error(error: anyhow::Error) -> CallToolResult {
     use jobworkerp_base::error::JobWorkerError;
 
@@ -463,8 +460,47 @@ fn generic_grpc_error(error: anyhow::Error) -> CallToolResult {
 
 #[cfg(test)]
 mod tests {
-    use super::generic_grpc_error;
+    use super::{generic_grpc_error, streaming_tool_output};
     use jobworkerp_base::error::JobWorkerError;
+    use proto::jobworkerp::data::ResultStatus;
+    use proto::jobworkerp::function::data::{FunctionExecutionInfo, FunctionResult};
+
+    fn terminal(status: ResultStatus, output: &str) -> FunctionResult {
+        FunctionResult {
+            output: output.to_string(),
+            status: Some(status as i32),
+            error_message: (status != ResultStatus::Success).then(|| "runner failed".to_string()),
+            error_code: (status != ResultStatus::Success).then(|| "EXECUTION_FAILED".to_string()),
+            last_info: Some(FunctionExecutionInfo {
+                job_id: "7".to_string(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn streaming_tool_output_uses_the_collected_terminal_result() {
+        let value =
+            streaming_tool_output(Some(terminal(ResultStatus::Success, r#"{"stdout":"a b"}"#)))
+                .unwrap();
+        assert_eq!(value["status"], "success");
+        // The output is the collected result as JSON text.
+        assert_eq!(value["output"], r#"{"stdout":"a b"}"#);
+        assert_eq!(value["execution_info"]["job_id"], "7");
+    }
+
+    #[test]
+    fn streaming_tool_output_reports_a_failed_terminal_result() {
+        let error = streaming_tool_output(Some(terminal(ResultStatus::MaxRetry, ""))).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("runner failed"), "{message}");
+        assert!(message.contains("EXECUTION_FAILED"), "{message}");
+    }
+
+    #[test]
+    fn streaming_tool_output_requires_a_terminal_result() {
+        assert!(streaming_tool_output(None).is_err());
+    }
 
     #[test]
     fn generic_grpc_invalid_parameter_is_a_tool_input_error() {

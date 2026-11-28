@@ -45,6 +45,7 @@
 //! - See `McpServerConfig` for additional configuration options.
 
 use anyhow::Result;
+use app::module::background::{BackgroundTasks, ProcessRole};
 use app::module::{AppConfigModule, AppModule};
 use command_utils::util::tracing::LoggingConfig;
 use dotenvy::dotenv;
@@ -94,6 +95,8 @@ async fn main() -> Result<()> {
     let app_module = Arc::new(AppModule::new_by_env(app_config_module).await?);
 
     app_module.on_start_all_in_one().await?;
+    // The periodic tasks of this process (see app::module::background).
+    let background_tasks = BackgroundTasks::spawn_owned(app_module.clone(), ProcessRole::Front);
 
     let function_app = app_module.function_app.clone();
     let function_set_app = app_module.function_set_app.clone();
@@ -101,7 +104,9 @@ async fn main() -> Result<()> {
 
     let handler = McpHandler::new_resolved(function_app, function_set_app, mcp_config).await;
 
-    mcp_server::boot_stdio_server(handler).await?;
+    let server_result = mcp_server::boot_stdio_server(handler).await;
+    background_tasks.stop().await;
+    server_result?;
 
     tracing::info!("MCP Stdio Server shutdown");
     command_utils::util::tracing::shutdown_tracer_provider();

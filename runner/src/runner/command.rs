@@ -1,5 +1,16 @@
-use crate::jobworkerp::runner::{CommandArgs, CommandResult};
+mod method;
+mod result;
+mod session;
+#[cfg(test)]
+mod session_tests;
+
+use crate::jobworkerp::runner::{
+    CommandArgs, CommandResult, CommandRunnerSettings, CommandSessionArgs,
+};
 use crate::schema_to_json_string;
+use method::Method;
+
+use super::terminal_session::{stream_timeout, terminal_size};
 
 use super::{RunnerSpec, RunnerTrait};
 use anyhow::{Context, Result};
@@ -11,9 +22,8 @@ use jobworkerp_base::{
     codec::{ProstMessageCodec, UseProstCodec},
     error::JobWorkerError,
 };
-use proto::DEFAULT_METHOD_NAME;
+use proto::jobworkerp::data::result_output_item::Item;
 use proto::jobworkerp::data::{ResultOutputItem, RunnerType, StreamErrorCode, Trailer};
-use proto::jobworkerp::data::{StreamingOutputType, result_output_item::Item};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::{
@@ -26,14 +36,16 @@ use std::{
 use sysinfo::System;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_stream::wrappers::SplitStream;
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
+use super::FeedData;
 use super::cancellation::CancelMonitoring;
 use super::cancellation_helper::{CancelMonitoringHelper, UseCancelMonitoringHelper};
+use super::client_feed::open_client_feed;
 use proto::jobworkerp::data::{JobData, JobId, JobResult};
 
 /// When args is empty, split the command string into command name and arguments
@@ -73,17 +85,46 @@ fn configure_stdin(command: &mut Command, has_input: bool) {
     });
 }
 
+/// Runner name, as `RunnerType::Command`; also the origin of stream errors.
+const RUNNER_NAME: &str = "COMMAND";
+
 fn command_error_end(
     trailer: &Trailer,
     code: StreamErrorCode,
     message: impl Into<String>,
 ) -> ResultOutputItem {
-    proto::stream_error::error_end_item(
-        trailer.metadata.clone(),
-        code,
-        message,
-        RunnerType::Command.as_str_name(),
-    )
+    proto::stream_error::error_end_item(trailer.metadata.clone(), code, message, RUNNER_NAME)
+}
+
+/// Records the peak memory (bytes) of `pid` into `peak`, polling every 100ms
+/// until `stop` fires or the process is gone.
+async fn monitor_memory_usage(
+    pid: usize,
+    peak: Arc<Mutex<u64>>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut sys = System::new();
+    let mut current_max = 0u64;
+    loop {
+        if stop.try_recv().is_ok() {
+            tracing::debug!("Memory monitoring task received stop signal");
+            break;
+        }
+        let pids = [sysinfo::Pid::from(pid)];
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids[..]), false);
+        match sys.process(pids[0]) {
+            Some(process) => {
+                let memory = process.memory();
+                if memory > current_max {
+                    current_max = memory;
+                    *peak.lock().await = current_max;
+                }
+            }
+            // The process has exited.
+            None => break,
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 fn spawn_stdin_writer(
@@ -155,6 +196,10 @@ pub struct CommandRunnerImpl {
     pub stream_process_pid: Arc<RwLock<Option<u32>>>,
     // Helper for DI integration (Optional)
     cancel_helper: Option<CancelMonitoringHelper>,
+    /// Client input of the next `run_with_client` session, registered by the
+    /// worker before `run_stream`.
+    feed_receiver: Option<mpsc::Receiver<FeedData>>,
+    default_stream_timeout_ms: Option<u64>,
 }
 impl Default for CommandRunnerImpl {
     fn default() -> Self {
@@ -219,6 +264,8 @@ impl CommandRunnerImpl {
             process: None,
             stream_process_pid: Arc::new(RwLock::new(None)),
             cancel_helper: None, // Explicitly None
+            feed_receiver: None,
+            default_stream_timeout_ms: None,
         }
     }
 
@@ -228,6 +275,8 @@ impl CommandRunnerImpl {
             process: None,
             stream_process_pid: Arc::new(RwLock::new(None)),
             cancel_helper: Some(cancel_helper), // Explicitly Some
+            feed_receiver: None,
+            default_stream_timeout_ms: None,
         }
     }
 
@@ -274,26 +323,13 @@ impl RunnerSpec for CommandRunnerImpl {
         RunnerType::Command.as_str_name().to_string()
     }
     fn runner_settings_proto(&self) -> String {
-        "".to_string()
+        include_str!("../../protobuf/jobworkerp/runner/command_runner.proto").to_string()
     }
     fn method_proto_map(&self) -> HashMap<String, proto::jobworkerp::data::MethodSchema> {
-        let mut schemas = HashMap::new();
-        schemas.insert(
-            DEFAULT_METHOD_NAME.to_string(),
-            proto::jobworkerp::data::MethodSchema {
-                args_proto: include_str!("../../protobuf/jobworkerp/runner/command_args.proto")
-                    .to_string(),
-                result_proto: include_str!("../../protobuf/jobworkerp/runner/command_result.proto")
-                    .to_string(),
-                description: Some("Execute shell command".to_string()),
-                output_type: StreamingOutputType::Both as i32,
-                ..Default::default()
-            },
-        );
-        schemas
+        method::method_schemas()
     }
     fn settings_schema(&self) -> String {
-        schema_to_json_string!(crate::jobworkerp::runner::Empty, "settings_schema")
+        schema_to_json_string!(CommandRunnerSettings, "settings_schema")
     }
 
     /// Collect streaming CommandResult chunks into a single CommandResult
@@ -305,9 +341,13 @@ impl RunnerSpec for CommandRunnerImpl {
     fn collect_stream(
         &self,
         stream: BoxStream<'static, ResultOutputItem>,
-        _using: Option<&str>,
+        using: Option<&str>,
     ) -> super::CollectStreamFuture {
         use prost::Message;
+
+        if Method::is_client_stream(using) {
+            return result::collect_session_stream(stream);
+        }
         use proto::jobworkerp::data::result_output_item;
 
         Box::pin(async move {
@@ -378,8 +418,12 @@ impl RunnerSpec for CommandRunnerImpl {
 
 #[async_trait]
 impl RunnerTrait for CommandRunnerImpl {
-    async fn load(&mut self, _settings: Vec<u8>) -> Result<()> {
-        // do nothing
+    async fn load(&mut self, settings: Vec<u8>) -> Result<()> {
+        // Workers created before the settings existed have empty settings,
+        // which decode to the defaults.
+        let settings = ProstMessageCodec::deserialize_message::<CommandRunnerSettings>(&settings)
+            .context("on decoding COMMAND runner settings")?;
+        self.default_stream_timeout_ms = settings.default_stream_timeout_ms;
         Ok(())
     }
     // arg: assumed as utf-8 string, specify multiple arguments with \n separated
@@ -387,8 +431,11 @@ impl RunnerTrait for CommandRunnerImpl {
         &mut self,
         args: &[u8],
         metadata: HashMap<String, String>,
-        _using: Option<&str>,
+        using: Option<&str>,
     ) -> (Result<Vec<u8>>, HashMap<String, String>) {
+        if let Err(e) = method::ensure_run_method(using) {
+            return (Err(e), metadata);
+        }
         // let (span, cx) =
         //     Self::tracing_span_from_metadata(&metadata, APP_WORKER_NAME, "COMMAND::run");
         // let _guard = span.enter();
@@ -470,46 +517,9 @@ impl RunnerTrait for CommandRunnerImpl {
                     // Set up memory monitoring if we have a valid PID
                     if let Some(process_pid) = pid {
                         let max_mem = Arc::clone(&max_memory);
-                        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
-
-                        // Spawn a task to monitor memory usage
+                        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
                         Some((
-                            tokio::spawn(async move {
-                                let mut sys = System::new();
-                                let mut current_max = 0u64;
-
-                                // Poll every 100ms for memory usage
-                                loop {
-                                    if rx.try_recv().is_ok() {
-                                        tracing::debug!(
-                                            "Memory monitoring task received stop signal"
-                                        );
-                                        break;
-                                    }
-
-                                    let pids = [sysinfo::Pid::from(process_pid)];
-                                    sys.refresh_processes(
-                                        sysinfo::ProcessesToUpdate::Some(&pids[..]),
-                                        false,
-                                    );
-                                    if let Some(process) = sys.process(pids[0]) {
-                                        let memory = process.memory(); // in Byte
-                                        tracing::debug!(
-                                            "Memory usage: {:.3}KB",
-                                            memory as f64 / 1024.0
-                                        );
-                                        if memory > current_max {
-                                            current_max = memory;
-                                            let mut max = max_mem.lock().await;
-                                            *max = current_max;
-                                        }
-                                    } else {
-                                        // Process not found, probably exited
-                                        break;
-                                    }
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                }
-                            }),
+                            tokio::spawn(monitor_memory_usage(process_pid, max_mem, rx)),
                             tx,
                         ))
                     } else {
@@ -701,27 +711,18 @@ impl RunnerTrait for CommandRunnerImpl {
                 };
 
                 // Check if non-zero exit code should be treated as error
-                if data.treat_nonzero_as_error {
-                    let is_success = match exit_code_value {
-                        Some(code) => {
-                            if data.success_exit_codes.is_empty() {
-                                code == 0
-                            } else {
-                                data.success_exit_codes.contains(&code)
-                            }
-                        }
-                        None => false, // signal terminated = error
-                    };
-
-                    if !is_success {
-                        return Err(JobWorkerError::RuntimeError(format!(
-                            "Command '{}' exited with code {:?}. stderr: {}",
-                            data.command,
-                            exit_code_value,
-                            result.stderr.as_deref().unwrap_or("")
-                        ))
-                        .into());
-                    }
+                if super::exit_is_failure(
+                    data.treat_nonzero_as_error,
+                    &data.success_exit_codes,
+                    exit_code_value,
+                ) {
+                    return Err(JobWorkerError::RuntimeError(format!(
+                        "Command '{}' exited with code {:?}. stderr: {}",
+                        data.command,
+                        exit_code_value,
+                        result.stderr.as_deref().unwrap_or("")
+                    ))
+                    .into());
                 }
 
                 // Serialize the result
@@ -752,8 +753,11 @@ impl RunnerTrait for CommandRunnerImpl {
         &mut self,
         args: &[u8],
         metadata: HashMap<String, String>,
-        _using: Option<&str>,
+        using: Option<&str>,
     ) -> Result<BoxStream<'static, ResultOutputItem>> {
+        if Method::parse(using)? == Method::RunWithClient {
+            return self.run_session(args, metadata).await;
+        }
         // Set up cancellation token using manager
         let cancellation_token = self.get_cancellation_token().await;
 
@@ -832,36 +836,8 @@ impl RunnerTrait for CommandRunnerImpl {
                         let process_pid = pid as usize;
                         let max_mem = Arc::clone(&max_memory);
 
-                        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
-
-                        // Spawn a task to monitor memory usage
-                        Some((tokio::spawn(async move {
-                            let mut sys = System::new();
-                            let mut current_max = 0u64;
-
-                            // Poll every 100ms for memory usage
-                            loop {
-                                if rx.try_recv().is_ok() {
-                                    tracing::debug!("Memory monitoring task in stream mode received stop signal");
-                                    break;
-                                }
-
-                                let pids = [sysinfo::Pid::from(process_pid)];
-                                sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids[..]), false);
-                                if let Some(process) = sys.process(pids[0]) {
-                                    let memory = process.memory(); // in Byte
-                                    if memory > current_max {
-                                        current_max = memory;
-                                        let mut max = max_mem.lock().await;
-                                        *max = current_max;
-                                    }
-                                } else {
-                                    // Process not found, probably exited
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                        }), tx))
+                        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                        Some((tokio::spawn(monitor_memory_usage(process_pid, max_mem, rx)), tx))
                     } else {
                         None
                     };
@@ -1212,29 +1188,12 @@ impl RunnerTrait for CommandRunnerImpl {
                     };
 
                     // Check if non-zero exit code should be treated as error
-                    let exit_code_error = if treat_nonzero_as_error {
-                        let is_success = match exit_code {
-                            Some(code) => {
-                                if success_exit_codes.is_empty() {
-                                    code == 0
-                                } else {
-                                    success_exit_codes.contains(&code)
-                                }
-                            }
-                            None => false, // signal terminated = error
-                        };
-                        if !is_success {
-                                Some(format!(
-                                    "Command '{}' exited with code {:?}",
-                                    command_str,
-                                    exit_code
-                                ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let exit_code_error = super::exit_is_failure(
+                        treat_nonzero_as_error,
+                        &success_exit_codes,
+                        exit_code,
+                    )
+                    .then(|| format!("Command '{}' exited with code {:?}", command_str, exit_code));
 
                     // Serialize the final CommandResult
                     match ProstMessageCodec::serialize_message(&final_result) {
@@ -1312,6 +1271,68 @@ impl RunnerTrait for CommandRunnerImpl {
 
         Ok(Box::pin(stream))
     }
+
+    fn supports_client_stream(&self, using: Option<&str>) -> bool {
+        Method::is_client_stream(using)
+    }
+
+    fn setup_client_stream_channel(
+        &mut self,
+        using: Option<&str>,
+    ) -> Option<mpsc::Sender<FeedData>> {
+        self.supports_client_stream(using)
+            .then(|| open_client_feed(&mut self.feed_receiver))
+    }
+
+    // A session waits for client input without output, so the gap between
+    // chunks says nothing about a hang; stream_timeout_ms bounds it instead.
+    fn skip_stream_idle_timeout(&self, using: Option<&str>) -> bool {
+        Method::is_client_stream(using)
+    }
+}
+
+impl CommandRunnerImpl {
+    /// Starts a `run_with_client` session fed by the registered client input.
+    async fn run_session(
+        &mut self,
+        args: &[u8],
+        metadata: HashMap<String, String>,
+    ) -> Result<BoxStream<'static, ResultOutputItem>> {
+        let feed = self.feed_receiver.take().ok_or_else(|| {
+            super::invalid(
+                "the COMMAND run_with_client method requires client input; request it with EnqueueWithClientStream",
+            )
+        })?;
+        let args = ProstMessageCodec::deserialize_message::<CommandSessionArgs>(args)
+            .context("on run_with_client job")?;
+        let size = terminal_size(args.tty_rows, args.tty_cols)?;
+        let timeout = stream_timeout(args.stream_timeout_ms, self.default_stream_timeout_ms)?;
+        let (program, program_args) = parse_command_with_args(&args.command, &args.args);
+        let report = result::SessionReport {
+            subject: format!("COMMAND '{program}'"),
+            started_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("Time went backwards")
+                .as_millis() as u64,
+            start: Instant::now(),
+            treat_nonzero_as_error: args.treat_nonzero_as_error,
+            success_exit_codes: args.success_exit_codes,
+        };
+        let cancel = self.get_cancellation_token().await;
+        let events = session::start(
+            session::SessionCommand {
+                program,
+                args: program_args,
+                working_dir: args.working_dir,
+                size,
+                monitor_memory: args.with_memory_monitoring,
+            },
+            feed,
+            cancel,
+            timeout,
+        )?;
+        Ok(result::into_result_items(events, report, metadata))
+    }
 }
 
 // CancelMonitoring implementation for CommandRunnerImpl
@@ -1334,6 +1355,8 @@ impl CancelMonitoring for CommandRunnerImpl {
 
     /// Cleanup cancellation monitoring
     async fn cleanup_cancellation_monitoring(&mut self) -> Result<()> {
+        // A feed registered for a job that never started must not reach the next job.
+        self.feed_receiver = None;
         if let Some(helper) = &mut self.cancel_helper {
             helper.cleanup_monitoring_impl().await
         } else {
@@ -1405,6 +1428,7 @@ impl CancelMonitoring for CommandRunnerImpl {
     /// Complete state reset for pool recycling
     /// Resets CommandRunner-specific state (stream_process_pid etc.) to prevent state contamination for next job
     async fn reset_for_pooling(&mut self) -> Result<()> {
+        self.feed_receiver = None;
         let has_active_stream_process = {
             let pid_guard = self.stream_process_pid.read().await;
             pid_guard.is_some()

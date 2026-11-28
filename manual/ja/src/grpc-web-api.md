@@ -4,6 +4,18 @@
 
 jobworkerp-rsでは、ブラウザベースのWebクライアント向けにgRPC-Web対応の`FunctionService`インターフェースを提供しています。このインターフェースにより、ブラウザから直接、JSON形式でrunner設定、引数、結果を扱うことができます。
 
+## CORS(許可オリジン)
+
+ブラウザからgRPC-Webを呼び出せるのは、`GRPC_WEB_ALLOWED_ORIGINS`(カンマ区切り。例: `https://admin.example.com,http://localhost:5173`)に含まれるオリジンのみです。
+
+- 各オリジンは、ブラウザが`Origin`ヘッダーで送る形のまま`scheme://host[:port]`で書きます(`http`または`https`。パスや末尾の`/`は付けない)。不正な値があるとサーバーは起動時にエラーで停止します。
+- 未設定(既定): CORSヘッダーを返さないため、他オリジンからのブラウザ要求は拒否されます。同一オリジン(リバースプロキシ経由など)のアクセスには影響しません。
+- `*`: 全オリジンを許可します。`AUTH_TOKEN`を設定しない限りAPIは認証なしで呼べるため、ブラウザで開いた任意のサイトからAPIを呼べてしまいます。開発用途に限ってください。
+- `Content-Type`がgRPCまたはgRPC-Webでない要求は415で拒否します。CORSはページから応答を隠すだけなので、プリフライトを伴わない`text/plain`の要求でブラウザからRPCが実行されるのを防ぐためです。
+- Dockerイメージは、同梱のAdmin UIからポート9000を呼べるよう`GRPC_WEB_ALLOWED_ORIGINS=http://localhost:8080`を設定しています。別のホスト名やポートでUIにアクセスする場合は変更してください。
+
+**破壊的変更**: 従来は`USE_GRPC_WEB=true`のとき常に全オリジンを許可していました。別オリジンのブラウザクライアントを使う場合は`GRPC_WEB_ALLOWED_ORIGINS`の設定が必要です。
+
 ## アーキテクチャと概念
 
 ### Function Service の位置づけ

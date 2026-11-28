@@ -4,6 +4,18 @@
 
 jobworkerp-rs provides a gRPC-Web compatible `FunctionService` interface for browser-based web clients. This interface allows browsers to directly handle runner settings, arguments, and results in JSON format.
 
+## CORS (Allowed Origins)
+
+Browsers may only call the gRPC-Web endpoints from origins listed in `GRPC_WEB_ALLOWED_ORIGINS` (comma-separated, e.g. `https://admin.example.com,http://localhost:5173`).
+
+- Write each origin as `scheme://host[:port]` exactly as the browser sends it in the `Origin` header (`http` or `https`, no path or trailing slash). An invalid value stops the server at startup.
+- Unset (default): no CORS headers are returned, so cross-origin browser requests are rejected. Same-origin access (e.g. through a reverse proxy) is unaffected.
+- `*`: every origin is allowed. Use it for development only: unless `AUTH_TOKEN` is set the API requires no authentication, so any website opened in the browser could call it.
+- Requests whose `Content-Type` is not gRPC or gRPC-Web are rejected with 415. CORS only hides responses from the page, so this stops browsers from running RPCs through `text/plain` requests that skip the preflight.
+- The Docker image sets `GRPC_WEB_ALLOWED_ORIGINS=http://localhost:8080` so that the bundled Admin UI can call port 9000. Change it when the UI is reached through another host name or port.
+
+**Breaking change**: previous versions allowed every origin whenever `USE_GRPC_WEB=true`. Set `GRPC_WEB_ALLOWED_ORIGINS` to keep browser clients working from another origin.
+
 ## Architecture and Concepts
 
 ### Position of Function Service

@@ -59,6 +59,9 @@ COPY --chmod=755 docker/start-all-in-one.sh /home/jobworkerp/start.sh
 ENV RUST_LOG=info,h2=warn,sqlx=warn
 # Enable gRPC-Web support (required for admin-ui browser access)
 ENV USE_GRPC_WEB=true
+# The bundled admin-ui (nginx :8080) calls gRPC-Web on :9000, a different origin.
+# Override when the UI is reached through another host name or port.
+ENV GRPC_WEB_ALLOWED_ORIGINS=http://localhost:8080
 # Enable MCP Server and AG-UI Server by default
 ENV MCP_ENABLED=true
 ENV AG_UI_ENABLED=true

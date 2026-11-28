@@ -110,8 +110,20 @@ mod tests {
         async fn create_temp(
             &self,
             _worker: WorkerData,
-            _with_random_name: bool,
-        ) -> Result<WorkerId> {
+            _job: crate::app::worker::TempWorkerJob,
+        ) -> Result<Worker> {
+            unimplemented!()
+        }
+        async fn find_all_temp_entries(&self) -> Result<Vec<crate::app::worker::TempWorkerEntry>> {
+            unimplemented!()
+        }
+        async fn find_temp_entry(
+            &self,
+            _id: &WorkerId,
+        ) -> Result<Option<crate::app::worker::TempWorkerEntry>> {
+            unimplemented!()
+        }
+        async fn mark_temp_started(&self, _id: &WorkerId, _started_at: i64) -> Result<bool> {
             unimplemented!()
         }
         async fn update(&self, _id: &WorkerId, _worker: &Option<WorkerData>) -> Result<bool> {
@@ -229,6 +241,49 @@ mod tests {
     }
 
     // --- Tests ---
+
+    /// A periodic worker would rerun a client-streaming method every period
+    /// without input, so EnqueueWithClientStream rejects it up front.
+    #[test]
+    fn a_periodic_worker_cannot_take_client_streaming_input() {
+        TEST_RUNTIME.block_on(async {
+            let periodic = |require_client_stream| MockWorkerApp {
+                worker_data: Some(WorkerData {
+                    periodic_interval: 60_000,
+                    ..make_worker_data()
+                }),
+                runner_schema: Some(make_runner_schema(
+                    StreamingOutputType::Streaming,
+                    require_client_stream,
+                )),
+            };
+            let wid = WorkerId { value: 1 };
+            let err = periodic(true)
+                .check_worker_streaming(&wid, true, Some(true), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<JobWorkerError>(),
+                    Some(JobWorkerError::InvalidParameter(msg)) if msg.contains("periodic")
+                ),
+                "{err:#}"
+            );
+            // Other methods of a periodic worker are unaffected.
+            assert!(
+                periodic(false)
+                    .check_worker_streaming(&wid, true, Some(false), None)
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                periodic(false)
+                    .check_worker_streaming(&wid, true, None, None)
+                    .await
+                    .is_ok()
+            );
+        });
+    }
 
     #[test]
     fn test_client_stream_runner_with_require_client_stream_true() {

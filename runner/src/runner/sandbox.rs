@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_stream::stream;
 use async_trait::async_trait;
 use command_utils::protobuf::resolve::resolve_proto_imports;
-use futures::{StreamExt, stream::BoxStream};
+use futures::stream::BoxStream;
 use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};
 use microsandbox::{ExecControl, ExecEvent};
 use prost::Message;
@@ -32,20 +32,18 @@ use crate::{
     schema_to_json_string,
 };
 
+use super::client_feed::{ClientInputSink, open_client_feed, spawn_client_feed};
 use super::{
     CollectStreamFuture, FeedData, RunnerSpec, RunnerTrait,
     cancellation::CancelMonitoring,
     cancellation_helper::{CancelMonitoringHelper, UseCancelMonitoringHelper},
+    exit_is_failure,
+    stream_collect::{CollectedOutput, ExecStreamEvent, STDERR, STDOUT, collect_exec_stream},
 };
-#[cfg(test)]
-use client_feed::{ClientInputSink, forward_client_feed};
-use client_feed::{ExecInputSink, FeedTaskGuard};
 use runtime::SandboxRuntime;
 
 #[path = "sandbox/cleanup.rs"]
 mod cleanup;
-#[path = "sandbox/client_feed.rs"]
-mod client_feed;
 #[path = "sandbox/config.rs"]
 mod config;
 #[path = "sandbox/runtime.rs"]
@@ -58,8 +56,7 @@ pub use config::{
     build_network_policy, resolve_execution_settings, validate_settings,
 };
 
-const METHOD_RUN_WITH_CLIENT: &str = "run_with_client";
-const CLIENT_FEED_CAPACITY: usize = 16;
+use super::terminal_session::METHOD_RUN_WITH_CLIENT;
 const EXEC_KILL_TIMEOUT: Duration = Duration::from_secs(3);
 const RUNNER_NAME: &str = "SANDBOX";
 
@@ -520,7 +517,7 @@ impl SandboxRunner {
         let started_at = Instant::now();
 
         let feed_task = match (feed_receiver, stdin) {
-            (Some(receiver), Some(stdin)) => Some(FeedTaskGuard::spawn(
+            (Some(receiver), Some(stdin)) => Some(spawn_client_feed(
                 receiver,
                 ExecInputSink(stdin),
                 local_cancel.clone(),
@@ -606,11 +603,11 @@ impl SandboxRunner {
                 match next_event {
                     Some(ExecutionWake::Event(Some(ExecEvent::Started { .. }))) => {}
                     Some(ExecutionWake::Event(Some(ExecEvent::Stdout(data)))) => {
-                        let output = encode_output_result("stdout", data.to_vec());
+                        let output = encode_output_result(STDOUT, data.to_vec());
                         yield ResultOutputItem { item: Some(Item::Data(output.encode_to_vec())) };
                     }
                     Some(ExecutionWake::Event(Some(ExecEvent::Stderr(data)))) => {
-                        let stream_name = if client_stream || resolved.tty { "stdout" } else { "stderr" };
+                        let stream_name = if client_stream || resolved.tty { STDOUT } else { STDERR };
                         let output = encode_output_result(stream_name, data.to_vec());
                         yield ResultOutputItem { item: Some(Item::Data(output.encode_to_vec())) };
                     }
@@ -621,13 +618,7 @@ impl SandboxRunner {
                         let exit = encode_exit_result(code, started_at.elapsed(), &sandbox_id);
                         cancel_guard.complete();
                         yield ResultOutputItem { item: Some(Item::Data(exit.encode_to_vec())) };
-                        if treat_nonzero_as_error
-                            && !(if success_exit_codes.is_empty() {
-                                code == 0
-                            } else {
-                                success_exit_codes.contains(&code)
-                            })
-                        {
+                        if exit_is_failure(treat_nonzero_as_error, &success_exit_codes, Some(code)) {
                             let message = format!("Sandbox command exited with code {code}");
                             yield error_end(trailer_metadata, StreamErrorCode::ExecutionFailed, &message);
                         } else {
@@ -739,17 +730,11 @@ impl RunnerSpec for SandboxRunner {
             ),
             (
                 METHOD_RUN_WITH_CLIENT.to_string(),
-                proto::jobworkerp::data::MethodSchema {
-                    args_proto: RESOLVED_ARGS_PROTO.clone(),
-                    result_proto: RESULT_PROTO.to_string(),
-                    description: Some(
-                        "Execute a command in a local microsandbox VM with client stdin"
-                            .to_string(),
-                    ),
-                    output_type: streaming,
-                    require_client_stream: true,
-                    client_stream_data_proto: Some(String::new()),
-                },
+                super::terminal_session::run_with_client_schema(
+                    RESOLVED_ARGS_PROTO.clone(),
+                    RESULT_PROTO.to_string(),
+                    "Execute a command in a local microsandbox VM with client stdin",
+                ),
             ),
         ])
     }
@@ -767,27 +752,40 @@ impl RunnerSpec for SandboxRunner {
         stream: BoxStream<'static, ResultOutputItem>,
         _using: Option<&str>,
     ) -> CollectStreamFuture {
-        Box::pin(async move {
-            let mut stream = stream;
-            let mut last_data = None;
-            let mut metadata = HashMap::new();
-            let mut saw_end = false;
-            while let Some(item) = stream.next().await {
-                match item.item {
-                    Some(Item::Data(data)) => last_data = Some(data),
-                    Some(Item::FinalCollected(data)) => last_data = Some(data),
-                    Some(Item::End(trailer)) => {
-                        metadata = proto::stream_error::success_metadata(trailer)?;
-                        saw_end = true;
-                        break;
-                    }
-                    None => {}
-                }
-            }
-            ensure!(saw_end, "SANDBOX stream ended without an End item");
-            Ok((last_data.unwrap_or_default(), metadata))
-        })
+        // Both methods emit the same item shapes, so one collector serves both.
+        collect_exec_stream(
+            RUNNER_NAME,
+            stream,
+            decode_stream_event,
+            encode_collected_result,
+        )
     }
+}
+
+pub(crate) fn decode_stream_event(bytes: &[u8]) -> Result<ExecStreamEvent<SandboxExecExit>> {
+    match SandboxExecResult::decode(bytes)
+        .context("failed to decode a SANDBOX stream item")?
+        .result
+    {
+        Some(sandbox_exec_result::Result::Output(output)) => Ok(ExecStreamEvent::Output {
+            stream: output.stream,
+            data: output.data,
+        }),
+        Some(sandbox_exec_result::Result::Exit(exit)) => Ok(ExecStreamEvent::Exit(exit)),
+        None => Err(anyhow!("SANDBOX stream item has no result")),
+    }
+}
+
+pub(crate) fn encode_collected_result(
+    mut exit: SandboxExecExit,
+    output: CollectedOutput,
+) -> Vec<u8> {
+    exit.stdout = Some(output.stdout);
+    exit.stderr = Some(output.stderr);
+    SandboxExecResult {
+        result: Some(sandbox_exec_result::Result::Exit(exit)),
+    }
+    .encode_to_vec()
 }
 
 #[async_trait]
@@ -890,9 +888,11 @@ impl RunnerTrait for SandboxRunner {
             );
             return None;
         }
-        let (sender, receiver) = mpsc::channel(CLIENT_FEED_CAPACITY);
-        self.feed_receiver = Some(receiver);
-        Some(sender)
+        Some(open_client_feed(&mut self.feed_receiver))
+    }
+
+    fn skip_stream_idle_timeout(&self, using: Option<&str>) -> bool {
+        self.supports_client_stream(using)
     }
 }
 
@@ -1216,6 +1216,7 @@ pub fn encode_exit_result(
             exit_code,
             execution_time_ms: execution_time.as_millis().min(u128::from(u64::MAX)) as u64,
             sandbox_id: sandbox_id.to_string(),
+            ..Default::default()
         })),
     }
 }
@@ -1262,11 +1263,33 @@ async fn clear_active_generation(
     }
 }
 
+struct ExecInputSink(microsandbox::sandbox::exec::ExecSink);
+
+#[async_trait]
+impl ClientInputSink for ExecInputSink {
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.0
+            .write(bytes)
+            .await
+            .context("failed to write guest stdin")
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        self.0.close().await.context("failed to close guest stdin")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
+
+    #[test]
+    fn only_run_with_client_skips_the_worker_idle_timeout() {
+        let runner = SandboxRunner::new();
+        assert!(runner.skip_stream_idle_timeout(Some(METHOD_RUN_WITH_CLIENT)));
+        assert!(!runner.skip_stream_idle_timeout(Some(DEFAULT_METHOD_NAME)));
+        assert!(!runner.skip_stream_idle_timeout(None));
+    }
 
     #[test]
     fn both_end_variants_sanitize_untrusted_reserved_metadata() {
@@ -1308,186 +1331,6 @@ mod tests {
                 if parsed.origin == RUNNER_NAME
                     && parsed.code == StreamErrorCode::ExecutionFailed as i32
         ));
-    }
-
-    #[derive(Clone, Default)]
-    struct RecordedInput {
-        chunks: Arc<Mutex<Vec<Vec<u8>>>>,
-        closed: Arc<AtomicBool>,
-        fail_next_write: Arc<AtomicBool>,
-        writes: Arc<std::sync::atomic::AtomicUsize>,
-        fail_on_write: Option<usize>,
-    }
-
-    #[async_trait]
-    impl ClientInputSink for RecordedInput {
-        async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-            let write_number = self.writes.fetch_add(1, Ordering::AcqRel) + 1;
-            if self.fail_next_write.swap(false, Ordering::AcqRel)
-                || self.fail_on_write == Some(write_number)
-            {
-                bail!("simulated guest stdin error");
-            }
-            self.chunks.lock().await.push(bytes.to_vec());
-            Ok(())
-        }
-
-        async fn close(&mut self) -> Result<()> {
-            self.closed.store(true, Ordering::Release);
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn client_feed_forwards_ordered_bytes_and_closes_on_final_chunk() {
-        let (sender, receiver) = mpsc::channel(4);
-        let input = RecordedInput::default();
-        let observed = input.clone();
-        let task = tokio::spawn(forward_client_feed(
-            receiver,
-            input,
-            CancellationToken::new(),
-        ));
-        sender
-            .send(FeedData {
-                data: vec![0, 255],
-                is_final: false,
-            })
-            .await
-            .unwrap();
-        sender
-            .send(FeedData {
-                data: b"last".to_vec(),
-                is_final: true,
-            })
-            .await
-            .unwrap();
-        task.await.unwrap();
-
-        assert_eq!(
-            *observed.chunks.lock().await,
-            vec![vec![0, 255], b"last".to_vec(), vec![0x04, 0x04]]
-        );
-        assert!(observed.closed.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn empty_final_feed_still_sends_canonical_pty_eof() {
-        let (sender, receiver) = mpsc::channel(1);
-        let input = RecordedInput::default();
-        let observed = input.clone();
-        let task = tokio::spawn(forward_client_feed(
-            receiver,
-            input,
-            CancellationToken::new(),
-        ));
-        sender
-            .send(FeedData {
-                data: Vec::new(),
-                is_final: true,
-            })
-            .await
-            .unwrap();
-        task.await.unwrap();
-
-        assert_eq!(
-            *observed.chunks.lock().await,
-            vec![Vec::new(), vec![0x04, 0x04]]
-        );
-        assert!(observed.closed.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn failed_pty_eof_write_still_closes_guest_stdin() {
-        let (sender, receiver) = mpsc::channel(1);
-        let input = RecordedInput {
-            fail_on_write: Some(2),
-            ..Default::default()
-        };
-        let observed = input.clone();
-        let task = tokio::spawn(forward_client_feed(
-            receiver,
-            input,
-            CancellationToken::new(),
-        ));
-        sender
-            .send(FeedData {
-                data: b"payload".to_vec(),
-                is_final: true,
-            })
-            .await
-            .unwrap();
-        task.await.unwrap();
-
-        assert_eq!(*observed.chunks.lock().await, vec![b"payload".to_vec()]);
-        assert!(observed.closed.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn client_feed_write_failure_does_not_stop_output_drain_or_later_feed() {
-        let (sender, receiver) = mpsc::channel(4);
-        let input = RecordedInput {
-            fail_next_write: Arc::new(AtomicBool::new(true)),
-            ..Default::default()
-        };
-        let observed = input.clone();
-        let task = tokio::spawn(forward_client_feed(
-            receiver,
-            input,
-            CancellationToken::new(),
-        ));
-        sender
-            .send(FeedData {
-                data: b"unwritable".to_vec(),
-                is_final: false,
-            })
-            .await
-            .unwrap();
-        sender
-            .send(FeedData {
-                data: b"still delivered".to_vec(),
-                is_final: true,
-            })
-            .await
-            .unwrap();
-        task.await.unwrap();
-
-        assert_eq!(
-            *observed.chunks.lock().await,
-            vec![b"still delivered".to_vec(), vec![0x04, 0x04]]
-        );
-        assert!(observed.closed.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn client_feed_cancellation_stops_forwarding_without_waiting_for_final_feed() {
-        let (sender, receiver) = mpsc::channel(4);
-        let input = RecordedInput::default();
-        let observed = input.clone();
-        let cancel = CancellationToken::new();
-        let task = tokio::spawn(forward_client_feed(receiver, input, cancel.clone()));
-        sender
-            .send(FeedData {
-                data: b"partial".to_vec(),
-                is_final: false,
-            })
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if observed.chunks.lock().await.len() == 1 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        cancel.cancel();
-        task.await.unwrap();
-
-        assert_eq!(*observed.chunks.lock().await, vec![b"partial".to_vec()]);
-        assert!(!observed.closed.load(Ordering::Acquire));
     }
 
     #[tokio::test]

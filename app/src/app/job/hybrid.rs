@@ -2,11 +2,11 @@ use crate::app::{UseWorkerConfig, WorkerConfig};
 use crate::module::AppConfigModule;
 
 use super::super::JobBuilder;
-use super::super::worker::{UseWorkerApp, WorkerApp};
+use super::super::worker::{TempWorkerJob, UseWorkerApp, WorkerApp};
 use super::{
     JobApp, JobCacheKeys, JobCancellationLifecycle, PendingCancellationDisposition,
-    PendingStatusPublication, RedisJobAppHelper, remove_pending_rdb_job,
-    remove_unpublished_rdb_only_job, resolve_and_validate_job_params, resolve_job_params,
+    PendingStatusPublication, RedisJobAppHelper, publish_rdb_job_pending, remove_pending_rdb_job,
+    remove_unpublished_rdb_job, resolve_and_validate_job_params, resolve_job_params,
     subscribe_stream_if_requested,
 };
 use anyhow::Result;
@@ -213,6 +213,146 @@ impl HybridJobAppImpl {
         }
         Ok(())
     }
+
+    /// `enqueue_job_with_channel`, accepting client-streaming methods only
+    /// when `client_stream` is set (EnqueueWithClientStream).
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_with_channel_checked(
+        &self,
+        meta: Arc<HashMap<String, String>>,
+        worker: Worker,
+        args: Vec<u8>,
+        uniq_key: Option<String>,
+        run_after_time: i64,
+        priority: i32,
+        timeout: u64,
+        reserved_job_id: Option<JobId>,
+        streaming_type: StreamingType,
+        using: Option<String>,
+        overrides: Option<JobExecutionOverrides>,
+        client_stream: bool,
+    ) -> Result<(JobId, super::ChannelJobResultFuture)> {
+        let Worker {
+            id: Some(wid),
+            data: Some(w),
+        } = worker
+        else {
+            return Err(
+                JobWorkerError::WorkerNotFound("worker id or data is missing".to_string()).into(),
+            );
+        };
+
+        let request_streaming = streaming_type != StreamingType::None;
+        self.worker_app()
+            .check_worker_data_streaming(
+                &wid,
+                &w,
+                request_streaming,
+                Some(client_stream),
+                using.as_deref(),
+            )
+            .await?;
+        let resolved = resolve_and_validate_job_params(&w, overrides.as_ref())?;
+
+        // Channel separation applies to instant Direct-response jobs that use
+        // the Redis queue. Internal streaming returns immediately anyway, and
+        // run_after / periodic workers do not block on a Direct result — fall
+        // back to the regular enqueue and wrap its already-resolved outcome in
+        // a ready future.
+        let is_instant_direct_redis = resolved.response_type == ResponseType::Direct as i32
+            && streaming_type != StreamingType::Internal
+            && run_after_time == 0
+            && w.periodic_interval == 0
+            && (w.queue_type == QueueType::Normal as i32
+                || w.queue_type == QueueType::WithBackup as i32);
+
+        if !is_instant_direct_redis {
+            let (job_id, result, stream) = self
+                .enqueue_job_with_worker(
+                    meta,
+                    &Worker {
+                        id: Some(wid),
+                        data: Some(w),
+                    },
+                    args,
+                    uniq_key,
+                    run_after_time,
+                    priority,
+                    timeout,
+                    reserved_job_id,
+                    streaming_type,
+                    using,
+                    overrides,
+                    client_stream,
+                )
+                .await?;
+            return Ok((
+                job_id,
+                super::ChannelJobResultFuture::new(Box::pin(async move { Ok(result) }), stream),
+            ));
+        }
+
+        let job_data = JobData {
+            worker_id: Some(wid),
+            args,
+            uniq_key,
+            enqueue_time: datetime::now_millis(),
+            grabbed_until_time: None,
+            run_after_time,
+            retried: 0u32,
+            priority,
+            timeout,
+            streaming_type: streaming_type as i32,
+            using,
+            overrides,
+        };
+        let jid = reserved_job_id.unwrap_or(JobId {
+            value: self.id_generator().generate_id()?,
+        });
+        let job = Job {
+            id: Some(jid),
+            data: Some(job_data.clone()),
+            metadata: (*meta).clone(),
+        };
+        // Subscribe before publishing the job: Redis pub/sub does not retain
+        // stream messages, and a fast runner may otherwise publish End before
+        // the front-end starts listening.
+        let result_stream = subscribe_stream_if_requested(
+            self.job_result_pubsub_repository(),
+            &jid,
+            request_streaming,
+        )
+        .await?;
+
+        // Enqueue phase: mark Pending, push to the Redis queue, run the hook,
+        // and create the TTL record for running-job visibility — everything
+        // `enqueue_job_to_redis_with_wait_if_needed` does before it blocks.
+        self.job_processing_status_repository()
+            .upsert_status(&jid, &JobProcessingStatus::Pending)
+            .await?;
+        if let Err(error) = self
+            .redis_job_repository()
+            .enqueue_job(w.channel.as_ref(), &job)
+            .await
+        {
+            return Err(self.settle_failed_redis_enqueue(jid, error, true).await);
+        }
+        self.after_enqueue_to_redis_hook(jid, &job, &w, streaming_type);
+        if w.queue_type == QueueType::Normal as i32 {
+            self.record_queued_job_visibility(&jid, &job_data).await;
+        }
+
+        // Build the result-wait future owning a clone of the redis repository so
+        // it does not borrow `self` and can be returned to the caller.
+        let repo = self.redis_job_repository().clone();
+        let fut: BoxFuture<'static, _> = Box::pin(async move {
+            repo.wait_for_result_queue_for_response(&jid, None, false)
+                .await
+                .map(|(r, _)| Some(r))
+        });
+        Ok((jid, super::ChannelJobResultFuture::new(fut, result_stream)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn enqueue_job_with_worker(
         &self,
@@ -227,6 +367,7 @@ impl HybridJobAppImpl {
         streaming_type: StreamingType,
         using: Option<String>,
         overrides: Option<JobExecutionOverrides>,
+        client_stream: bool,
     ) -> Result<(
         JobId,
         Option<JobResult>,
@@ -237,12 +378,19 @@ impl HybridJobAppImpl {
             data: Some(w),
         } = worker
         {
-            // Check streaming output type only; client stream validation is the gRPC layer's responsibility
+            // Client-streaming methods are accepted only from
+            // EnqueueWithClientStream, the one path that feeds them input.
             // The worker data is already resolved, so validate against it directly
             // instead of re-fetching the worker from the store.
             let request_streaming = streaming_type != StreamingType::None;
             self.worker_app()
-                .check_worker_data_streaming(wid, w, request_streaming, None, using.as_deref())
+                .check_worker_data_streaming(
+                    wid,
+                    w,
+                    request_streaming,
+                    Some(client_stream),
+                    using.as_deref(),
+                )
                 .await?;
 
             let resolved = resolve_and_validate_job_params(w, overrides.as_ref())?;
@@ -310,9 +458,13 @@ impl HybridJobAppImpl {
                 };
                 // enqueue rdb only
                 if self.rdb_job_repository().create(&job).await? {
-                    self.job_processing_status_repository()
-                        .upsert_status(&jid, &JobProcessingStatus::Pending)
-                        .await?;
+                    publish_rdb_job_pending(
+                        self.rdb_job_repository(),
+                        self.job_processing_status_repository().as_ref(),
+                        jid,
+                        w.periodic_interval > 0,
+                    )
+                    .await?;
                     // Index PENDING status to RDB asynchronously
                     self.index_job_status_async(
                         jid,
@@ -348,7 +500,7 @@ impl HybridJobAppImpl {
                                 w,
                                 streaming_type,
                                 false,
-                                PendingStatusPublication::NewEnqueue,
+                                PendingStatusPublication::NewEnqueueWithBackup,
                             )
                             .await
                         }
@@ -358,9 +510,13 @@ impl HybridJobAppImpl {
                     // use only rdb queue (not recommended for hybrid storage)
                     let created = self.rdb_job_repository().create(&job).await?;
                     if created {
-                        self.job_processing_status_repository()
-                            .upsert_status(&jid, &JobProcessingStatus::Pending)
-                            .await?;
+                        publish_rdb_job_pending(
+                            self.rdb_job_repository(),
+                            self.job_processing_status_repository().as_ref(),
+                            jid,
+                            w.periodic_interval > 0,
+                        )
+                        .await?;
                         // Index PENDING status to RDB asynchronously
                         self.index_job_status_async(
                             jid,
@@ -521,21 +677,19 @@ impl JobCancellationLifecycle for HybridJobAppImpl {
     }
 
     async fn cancel_unpublished_rdb_job(&self, id: &JobId) -> Result<bool> {
-        remove_unpublished_rdb_only_job(self.rdb_job_repository(), self.worker_app(), id, |job| {
-            self.is_run_after_job(job)
-        })
-        .await
+        let removed =
+            remove_unpublished_rdb_job(self.rdb_job_repository(), self.worker_app(), id, |job| {
+                self.is_run_after_job(job)
+            })
+            .await?;
+        if removed {
+            self.cleanup_job(id).await?;
+        }
+        Ok(removed)
     }
 
-    async fn record_pending_cancellation_completion(&self, id: &JobId) {
-        if let Some(index_repo) = self.job_status_index_repository.as_ref()
-            && let Err(error) = index_repo.mark_deleted_by_job_id(id).await
-        {
-            tracing::warn!(
-                "Failed to mark cancelled RDB-only job {} as deleted in index: {error:?}",
-                id.value
-            );
-        }
+    async fn finish_pending_cancellation(&self, id: &JobId) -> Result<()> {
+        self.cleanup_job(id).await
     }
 
     async fn record_cancelling_index(&self, id: &JobId) {
@@ -582,6 +736,7 @@ impl JobApp for HybridJobAppImpl {
             streaming_type,
             using,
             overrides,
+            false,
         )
         .await
     }
@@ -597,7 +752,6 @@ impl JobApp for HybridJobAppImpl {
         timeout: u64,
         reserved_job_id: Option<JobId>,
         streaming_type: StreamingType,
-        with_random_name: bool,
         using: Option<String>,
         overrides: Option<JobExecutionOverrides>,
     ) -> Result<(
@@ -605,14 +759,16 @@ impl JobApp for HybridJobAppImpl {
         Option<JobResult>,
         Option<BoxStream<'static, ResultOutputItem>>,
     )> {
-        let id = self
+        // The job id is fixed first so that the temp worker records its job.
+        let job_id = reserved_job_id.map_or_else(|| self.generate_job_id(), Ok)?;
+        // As stored, so that the job carries the temp worker's own definition.
+        let worker = self
             .worker_app()
-            .create_temp(worker_data.clone(), with_random_name)
+            .create_temp(
+                worker_data,
+                TempWorkerJob::new(job_id, timeout, streaming_type),
+            )
             .await?;
-        let worker = Worker {
-            id: Some(id),
-            data: Some(worker_data),
-        };
         self.enqueue_job_with_worker(
             meta,
             &worker,
@@ -621,10 +777,11 @@ impl JobApp for HybridJobAppImpl {
             run_after_time,
             priority,
             timeout,
-            reserved_job_id,
+            Some(job_id),
             streaming_type,
             using,
             overrides,
+            false,
         )
         .await
     }
@@ -691,11 +848,11 @@ impl JobApp for HybridJobAppImpl {
             data: Some(w),
         }) = worker_res.as_ref()
         {
-            // Check streaming output type only; client stream validation is the gRPC layer's responsibility
+            // Client-streaming methods are accepted only from
+            // EnqueueWithClientStream, the one path that feeds them input.
             let request_streaming = streaming_type != StreamingType::None;
-            let _ = self
-                .worker_app()
-                .check_worker_streaming(wid, request_streaming, None, using.as_deref())
+            self.worker_app()
+                .check_worker_streaming(wid, request_streaming, Some(false), using.as_deref())
                 .await?;
 
             let resolved = resolve_and_validate_job_params(w, overrides.as_ref())?;
@@ -763,9 +920,13 @@ impl JobApp for HybridJobAppImpl {
                 };
                 // enqueue rdb only
                 if self.rdb_job_repository().create(&job).await? {
-                    self.job_processing_status_repository()
-                        .upsert_status(&jid, &JobProcessingStatus::Pending)
-                        .await?;
+                    publish_rdb_job_pending(
+                        self.rdb_job_repository(),
+                        self.job_processing_status_repository().as_ref(),
+                        jid,
+                        w.periodic_interval > 0,
+                    )
+                    .await?;
                     Ok((jid, None, None))
                 } else {
                     Err(
@@ -790,7 +951,7 @@ impl JobApp for HybridJobAppImpl {
                                 w,
                                 streaming_type,
                                 false,
-                                PendingStatusPublication::NewEnqueue,
+                                PendingStatusPublication::NewEnqueueWithBackup,
                             )
                             .await
                         }
@@ -800,9 +961,13 @@ impl JobApp for HybridJobAppImpl {
                     // use only rdb queue (not recommended for hybrid storage)
                     let created = self.rdb_job_repository().create(&job).await?;
                     if created {
-                        self.job_processing_status_repository()
-                            .upsert_status(&jid, &JobProcessingStatus::Pending)
-                            .await?;
+                        publish_rdb_job_pending(
+                            self.rdb_job_repository(),
+                            self.job_processing_status_repository().as_ref(),
+                            jid,
+                            w.periodic_interval > 0,
+                        )
+                        .await?;
                         Ok((job.id.unwrap(), None, None))
                     } else {
                         // storage error?
@@ -844,118 +1009,52 @@ impl JobApp for HybridJobAppImpl {
         using: Option<String>,
         overrides: Option<JobExecutionOverrides>,
     ) -> Result<(JobId, super::ChannelJobResultFuture)> {
-        let Worker {
-            id: Some(wid),
-            data: Some(w),
-        } = worker
-        else {
-            return Err(
-                JobWorkerError::WorkerNotFound("worker id or data is missing".to_string()).into(),
-            );
-        };
-
-        let request_streaming = streaming_type != StreamingType::None;
-        self.worker_app()
-            .check_worker_data_streaming(&wid, &w, request_streaming, None, using.as_deref())
-            .await?;
-        let resolved = resolve_and_validate_job_params(&w, overrides.as_ref())?;
-
-        // Channel separation applies to instant Direct-response jobs that use
-        // the Redis queue. Internal streaming returns immediately anyway, and
-        // run_after / periodic workers do not block on a Direct result — fall
-        // back to the regular enqueue and wrap its already-resolved outcome in
-        // a ready future.
-        let is_instant_direct_redis = resolved.response_type == ResponseType::Direct as i32
-            && streaming_type != StreamingType::Internal
-            && run_after_time == 0
-            && w.periodic_interval == 0
-            && (w.queue_type == QueueType::Normal as i32
-                || w.queue_type == QueueType::WithBackup as i32);
-
-        if !is_instant_direct_redis {
-            let (job_id, result, stream) = self
-                .enqueue_job_with_worker(
-                    meta,
-                    &Worker {
-                        id: Some(wid),
-                        data: Some(w),
-                    },
-                    args,
-                    uniq_key,
-                    run_after_time,
-                    priority,
-                    timeout,
-                    reserved_job_id,
-                    streaming_type,
-                    using,
-                    overrides,
-                )
-                .await?;
-            return Ok((
-                job_id,
-                super::ChannelJobResultFuture::new(Box::pin(async move { Ok(result) }), stream),
-            ));
-        }
-
-        let job_data = JobData {
-            worker_id: Some(wid),
+        self.enqueue_job_with_channel_checked(
+            meta,
+            worker,
             args,
             uniq_key,
-            enqueue_time: datetime::now_millis(),
-            grabbed_until_time: None,
             run_after_time,
-            retried: 0u32,
             priority,
             timeout,
-            streaming_type: streaming_type as i32,
+            reserved_job_id,
+            streaming_type,
             using,
             overrides,
-        };
-        let jid = reserved_job_id.unwrap_or(JobId {
-            value: self.id_generator().generate_id()?,
-        });
-        let job = Job {
-            id: Some(jid),
-            data: Some(job_data.clone()),
-            metadata: (*meta).clone(),
-        };
-        // Subscribe before publishing the job: Redis pub/sub does not retain
-        // stream messages, and a fast runner may otherwise publish End before
-        // the front-end starts listening.
-        let result_stream = subscribe_stream_if_requested(
-            self.job_result_pubsub_repository(),
-            &jid,
-            request_streaming,
+            false,
         )
-        .await?;
+        .await
+    }
 
-        // Enqueue phase: mark Pending, push to the Redis queue, run the hook,
-        // and create the TTL record for running-job visibility — everything
-        // `enqueue_job_to_redis_with_wait_if_needed` does before it blocks.
-        self.job_processing_status_repository()
-            .upsert_status(&jid, &JobProcessingStatus::Pending)
-            .await?;
-        if let Err(error) = self
-            .redis_job_repository()
-            .enqueue_job(w.channel.as_ref(), &job)
-            .await
-        {
-            return Err(self.settle_failed_redis_enqueue(jid, error, true).await);
-        }
-        self.after_enqueue_to_redis_hook(jid, &job, &w, streaming_type);
-        if w.queue_type == QueueType::Normal as i32 {
-            self.record_queued_job_visibility(&jid, &job_data).await;
-        }
-
-        // Build the result-wait future owning a clone of the redis repository so
-        // it does not borrow `self` and can be returned to the caller.
-        let repo = self.redis_job_repository().clone();
-        let fut: BoxFuture<'static, _> = Box::pin(async move {
-            repo.wait_for_result_queue_for_response(&jid, None, false)
-                .await
-                .map(|(r, _)| Some(r))
-        });
-        Ok((jid, super::ChannelJobResultFuture::new(fut, result_stream)))
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_with_client_stream<'a>(
+        &'a self,
+        meta: Arc<HashMap<String, String>>,
+        worker: Worker,
+        args: Vec<u8>,
+        uniq_key: Option<String>,
+        run_after_time: i64,
+        priority: i32,
+        timeout: u64,
+        job_id: JobId,
+        using: Option<String>,
+        overrides: Option<JobExecutionOverrides>,
+    ) -> Result<(JobId, super::ChannelJobResultFuture)> {
+        self.enqueue_job_with_channel_checked(
+            meta,
+            worker,
+            args,
+            uniq_key,
+            run_after_time,
+            priority,
+            timeout,
+            Some(job_id),
+            StreamingType::Response,
+            using,
+            super::without_retry(overrides),
+            true,
+        )
+        .await
     }
 
     // update (re-enqueue) job with id (redis: upsert, rdb: update)
@@ -1618,6 +1717,7 @@ impl UseWorkerConfig for HybridJobAppImpl {
         &self.app_config_module.worker_config
     }
 }
+#[async_trait]
 impl RedisJobAppHelper for HybridJobAppImpl {
     fn after_enqueue_to_redis_hook(
         &self,
@@ -1706,7 +1806,7 @@ pub mod tests {
             pubsub_channel_capacity: 128,
             max_channels: 10_000,
             cancel_channel_capacity: 1_000,
-            feed_dispatch_timeout: 5000,
+            feed_retention_seconds: 3600,
         });
         let worker_config = Arc::new(WorkerConfig {
             default_concurrency: 4,

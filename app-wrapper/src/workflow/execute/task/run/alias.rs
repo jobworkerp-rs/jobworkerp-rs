@@ -5,6 +5,7 @@ use crate::workflow::definition::{
 use crate::workflow::execute::context::{TaskContext, context_variables_to_json};
 use crate::workflow::execute::expression::ExpressionContext;
 use anyhow::{Result, anyhow};
+use jobworkerp_runner::runner::docker;
 use serde_json::{Map, Value, json};
 use std::{str::FromStr, sync::Arc};
 
@@ -28,6 +29,33 @@ impl NormalizedRun {
     /// so call sites don't re-derive it from the segment string.
     pub(crate) fn produces_process_result(&self) -> bool {
         matches!(self.position_name, "shell" | "container")
+    }
+
+    /// The invocation used under `useStreaming: true`. The default DOCKER
+    /// method of `run.container` does not stream, so the streaming one is
+    /// selected; the other aliases already name a streaming-capable method.
+    pub(crate) fn for_streaming(mut self) -> Self {
+        if self.position_name == "container" && self.using.is_none() {
+            self.using = Some(docker::METHOD_RUN_STREAM.to_string());
+        }
+        self
+    }
+}
+
+/// A collected streaming process result (DOCKER `run_stream`) nests the exit
+/// code and the output under `exit`; the process return reads them at the top.
+pub(crate) fn unwrap_collected_exit(raw_output: Value) -> Value {
+    match raw_output {
+        Value::Object(mut fields) => match fields.remove("exit") {
+            Some(exit @ Value::Object(_)) => exit,
+            other => {
+                if let Some(other) = other {
+                    fields.insert("exit".to_string(), other);
+                }
+                Value::Object(fields)
+            }
+        },
+        other => other,
     }
 }
 
@@ -487,6 +515,56 @@ mod tests {
         assert_eq!(normalized.arguments["timeoutSec"], 30);
         assert_eq!(normalized.arguments["treatNonzeroAsError"], true);
         assert_eq!(normalized.arguments["successExitCodes"], json!([0]));
+    }
+
+    #[test]
+    fn streaming_selects_the_streaming_docker_method_for_containers_only() {
+        let container = normalize_alias_value(json!({
+            "container": {"image": "alpine:3.20", "command": ["echo", "hello"]}
+        }))
+        .unwrap();
+        assert_eq!(container.using, None, "run is used without streaming");
+        assert_eq!(
+            container.for_streaming().using.as_deref(),
+            Some(docker::METHOD_RUN_STREAM)
+        );
+
+        let shell = normalize_alias_value(json!({ "shell": "echo hello" })).unwrap();
+        assert_eq!(shell.for_streaming().using, None);
+        let workflow = normalize_alias_value(json!({
+            "workflow": {"workflowData": "do: []", "input": {}}
+        }))
+        .unwrap();
+        assert_eq!(workflow.for_streaming().using.as_deref(), Some("run"));
+    }
+
+    #[test]
+    fn only_an_exit_object_is_unwrapped() {
+        let plain = json!({"exitCode": 1, "stdout": "x"});
+        assert_eq!(unwrap_collected_exit(plain.clone()), plain);
+        let scalar_exit = json!({"exit": 3, "stdout": "x"});
+        assert_eq!(unwrap_collected_exit(scalar_exit.clone()), scalar_exit);
+    }
+
+    #[test]
+    fn process_return_reads_a_collected_exit_result() {
+        let input = json!({"original": true});
+        // Collected run_stream result; exit code 0 is kept by the optional field.
+        let raw = unwrap_collected_exit(
+            json!({"exit": {"exitCode": 0, "stdout": "out", "stderr": "err", "containerId": "c"}}),
+        );
+        assert_eq!(
+            adapt_process_return_output(raw.clone(), ProcessReturnType::Code, &input).unwrap(),
+            json!(0)
+        );
+        assert_eq!(
+            adapt_process_return_output(raw.clone(), ProcessReturnType::Stdout, &input).unwrap(),
+            json!("out")
+        );
+        assert_eq!(
+            adapt_process_return_output(raw, ProcessReturnType::All, &input).unwrap(),
+            json!({"code": 0, "stdout": "out", "stderr": "err"})
+        );
     }
 
     #[test]

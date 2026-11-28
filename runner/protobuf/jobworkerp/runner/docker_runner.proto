@@ -68,4 +68,12 @@ message DockerRunnerSettings {
     // If not set, defaults to 3600 seconds (1 hour).
     // When use_static=false (run mode), can be overridden per-job via DockerArgs.timeout_sec.
     optional uint64 timeout_sec = 13;
+
+    // # Default Stream Timeout (milliseconds)
+    // Upper limit of the whole execution for the `run_stream` and
+    // `run_with_client` methods when the job does not set
+    // DockerArgs.stream_timeout_ms. Must be positive; unset means no limit.
+    // Lets operators bound how long a streaming execution or an interactive
+    // session of this worker can run.
+    optional uint64 default_stream_timeout_ms = 14;
 }

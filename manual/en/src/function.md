@@ -87,6 +87,14 @@ When using the LLM runner's `chat` method, you can specify a FunctionSet to prov
 
 For details on LLM configuration and providers, see [LLM Runner](llm.md).
 
+### Tool results
+
+LLM tool calls and MCP server tools return a single result. The output of a tool executed as a stream is merged into one result by the runner's `collect_stream` (COMMAND concatenates stdout/stderr; SANDBOX returns the exit result with `exit.stdout` / `exit.stderr` filled in). Only the last chunk is never used as the result.
+
+- Streaming-only (`Streaming`) methods, such as SANDBOX `run`, can also be called as tools. They run as streams internally and the result is merged. The tool timeout then limits how long the whole result is awaited, and on the worker side it limits the gap between outputs.
+- Methods that require client input (`require_client_stream=true`, such as `run_with_client` of SANDBOX, DOCKER and COMMAND) cannot receive input from a tool call, so they are left out of the tool lists (LLM tools, MCP tools and the `FunctionService` list). Calling one by name still returns an invalid-parameter error. To list every method of a runner, use `RunnerService` (`method_proto_map`).
+- `FunctionService.Call` with `streaming=true` still returns the output chunk by chunk (it is not merged).
+
 ### AutoSelection (Hierarchical FunctionSet Selection)
 
 When many tools are registered, providing all of them to the LLM wastes context and can degrade performance. AutoSelection solves this with a two-phase approach:

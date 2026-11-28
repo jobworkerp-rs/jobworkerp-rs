@@ -188,6 +188,12 @@ impl ResultProcessorImpl {
     /// published to the end, and signals completion only afterwards so the
     /// worker holds the job (and graceful shutdown waits) until the stored
     /// result is final.
+    ///
+    /// Only the stored result (RDB / listen_after cache) is settled. The result
+    /// returned by `process_result` and the one published with the stream are
+    /// sent when the stream starts, before the End exists, so they keep the
+    /// recorded status and `end_time`; stream subscribers learn the outcome
+    /// from the End itself.
     fn settle_result_after_stream(
         &self,
         id: JobResultId,
@@ -201,7 +207,7 @@ impl ResultProcessorImpl {
             let _guard = OneshotCompletionGuard::new(tx);
             // A dropped sender also means the publish task has ended.
             let _ = published.await;
-            let Some(outcome) = probe.outcome() else {
+            let (Some(outcome), Some(end_time)) = (probe.outcome(), probe.end_time()) else {
                 tracing::warn!(
                     result_id = id.value,
                     job_id = ?recorded.job_id.map(|j| j.value),
@@ -210,10 +216,21 @@ impl ResultProcessorImpl {
                 );
                 return;
             };
-            let proto::stream_error::StreamErrorOutcome::Failed(error) = outcome else {
-                return;
+            let settled = match outcome {
+                proto::stream_error::StreamErrorOutcome::Failed(error) => {
+                    stream_outcome::settled_result(&recorded, &error, end_time)
+                }
+                // This costs one more write per successful stream, and readers
+                // see the stream-start end_time until it lands. Both are
+                // accepted: storing only after the End would leave no result
+                // behind if the worker died mid-stream.
+                proto::stream_error::StreamErrorOutcome::Success => {
+                    if end_time == recorded.end_time {
+                        return;
+                    }
+                    stream_outcome::with_end_time(&recorded, end_time)
+                }
             };
-            let settled = stream_outcome::settled_result(&recorded, &error);
             if let Err(e) = job_result_app
                 .replace_job_result(&id, &recorded, &settled)
                 .await
@@ -303,9 +320,10 @@ impl ResultProcessorImpl {
                 );
             };
 
-            // Delete temp worker if use_static is false (after all processing is done).
-            // No runner pool release needed: non-static workers never have pooled runners.
-            if !worker.use_static
+            // Delete a temp worker once its job is done (after all processing).
+            // Only the name marks a temp worker: `use_static` is about pooling
+            // runners, and a persistent worker without a pool must stay listed.
+            if app::app::worker::is_temp_worker_name(&worker.name)
                 && let Some(wid) = dat.worker_id.as_ref()
             {
                 if let Err(e) = self.worker_app().delete_temp(wid).await {
@@ -559,6 +577,8 @@ mod stream_settlement_tests {
                 worker_id: Some(WorkerId { value: 1 }),
                 status: ResultStatus::Success as i32,
                 output: Some(ResultOutput { items: vec![] }),
+                start_time: 10,
+                end_time: 10,
                 streaming_type: streaming_type as i32,
                 response_type: ResponseType::Direct as i32,
                 store_success: true,
@@ -703,6 +723,214 @@ mod stream_settlement_tests {
             )
             .await?;
             assert_eq!(status_of(&stored), Some(ResultStatus::Success));
+            Ok(())
+        })
+    }
+
+    const DELAY_MS: u64 = 300;
+
+    fn delayed(
+        stream: BoxStream<'static, ResultOutputItem>,
+    ) -> BoxStream<'static, ResultOutputItem> {
+        stream
+            .then(|item| async move {
+                tokio::time::sleep(Duration::from_millis(DELAY_MS)).await;
+                item
+            })
+            .boxed()
+    }
+
+    fn duration_of(stored: &Option<JobResultData>) -> i64 {
+        let data = stored.as_ref().expect("stored result");
+        data.end_time - data.start_time
+    }
+
+    #[test]
+    fn end_time_is_settled_after_the_stream_ends() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = Arc::new(create_hybrid_test_app().await?);
+            let cases: [(StreamingType, StreamFixture); 4] = [
+                (StreamingType::Response, successful_stream),
+                (StreamingType::Response, failing_stream),
+                (StreamingType::Internal, successful_stream),
+                (StreamingType::Internal, failing_stream),
+            ];
+            for (streaming_type, stream) in cases {
+                let stored = process_and_wait(
+                    app.clone(),
+                    stream_started(streaming_type),
+                    delayed(stream()),
+                )
+                .await?;
+                assert!(
+                    duration_of(&stored) >= DELAY_MS as i64,
+                    "{streaming_type:?}: {stored:?}"
+                );
+                assert_eq!(stored.unwrap().start_time, 10);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn end_time_is_kept_when_the_stream_has_no_end() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = Arc::new(create_hybrid_test_app().await?);
+            let no_end = futures::stream::iter(vec![ResultOutputItem {
+                item: Some(proto::jobworkerp::data::result_output_item::Item::Data(
+                    b"x".to_vec(),
+                )),
+            }])
+            .boxed();
+            let stored = process_and_wait(
+                app,
+                stream_started(StreamingType::Response),
+                delayed(no_end),
+            )
+            .await?;
+            assert_eq!(stored.unwrap().end_time, 10);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn end_time_is_kept_when_the_result_is_kept_nowhere() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = Arc::new(create_hybrid_test_app().await?);
+            let mut result = stream_started(StreamingType::Response);
+            let data = result.data.as_mut().unwrap();
+            data.store_success = false;
+            data.store_failure = false;
+            data.broadcast_results = false;
+            let id = result.id.unwrap();
+            let processor = ResultProcessorImpl::new(app.config_module.clone(), app.clone());
+            let (processed, completion_rx) = processor
+                .process_result(result, Some(delayed(successful_stream())), worker())
+                .await?;
+            if let Some(rx) = completion_rx {
+                tokio::time::timeout(Duration::from_secs(10), rx).await??;
+            }
+            assert_eq!(processed.data.unwrap().end_time, 10);
+            assert!(
+                app.job_result_app
+                    .find_job_result_from_db(&id)
+                    .await?
+                    .is_none()
+            );
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod worker_cleanup_tests {
+    use super::*;
+    use app::module::test::create_hybrid_test_app;
+    use infra::infra::job::rows::{JobqueueAndCodec, UseJobqueueAndCodec};
+    use infra_utils::infra::test::TEST_RUNTIME;
+    use proto::jobworkerp::data::{JobId, ResponseType, RunnerId, WorkerId};
+
+    fn finished(worker_id: WorkerId) -> JobResult {
+        JobResult {
+            id: Some(JobResultId {
+                value: rand::random::<i64>().abs(),
+            }),
+            data: Some(JobResultData {
+                job_id: Some(JobId {
+                    value: rand::random::<i64>().abs(),
+                }),
+                worker_id: Some(worker_id),
+                status: ResultStatus::Success as i32,
+                output: Some(ResultOutput { items: vec![] }),
+                start_time: 10,
+                end_time: 10,
+                response_type: ResponseType::NoResult as i32,
+                ..Default::default()
+            }),
+            metadata: HashMap::new(),
+        }
+    }
+
+    fn command_worker(name: &str, use_static: bool) -> WorkerData {
+        WorkerData {
+            name: name.to_string(),
+            runner_id: Some(RunnerId { value: 1 }),
+            response_type: ResponseType::NoResult as i32,
+            use_static,
+            ..Default::default()
+        }
+    }
+
+    // A persistent worker is not temporary because it does not pool its
+    // runner; finishing its job must not drop it from the dispatcher's list.
+    #[test]
+    fn a_persistent_worker_stays_listed_after_its_job() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = Arc::new(create_hybrid_test_app().await?);
+            let worker = command_worker("cleanup_persistent", false);
+            let id = app.worker_app.create(&worker).await?;
+            app.worker_app
+                .create_temp(
+                    command_worker("cleanup_temp", false),
+                    app::app::worker::test_temp_job(),
+                )
+                .await?
+                .id
+                .unwrap();
+            // Puts the persistent worker into the shared cache as listing does.
+            let _ = app
+                .worker_app
+                .find_list(vec![], None, None, None, None, None, vec![], None, None)
+                .await?;
+
+            let processor = ResultProcessorImpl::new(app.config_module.clone(), app.clone());
+            processor.process_result(finished(id), None, worker).await?;
+
+            let ids = app
+                .worker_app
+                .find_worker_ids_by_channel(&JobqueueAndCodec::DEFAULT_CHANNEL_NAME.to_string())
+                .await?;
+            assert!(ids.contains(&id), "persistent worker missing: {ids:?}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn workers_are_removed_after_their_jobs_only_when_temporary() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = Arc::new(create_hybrid_test_app().await?);
+            let processor = ResultProcessorImpl::new(app.config_module.clone(), app.clone());
+            let default_channel = JobqueueAndCodec::DEFAULT_CHANNEL_NAME.to_string();
+
+            let temp_id = app
+                .worker_app
+                .create_temp(
+                    command_worker("cleanup_removed", false),
+                    app::app::worker::test_temp_job(),
+                )
+                .await?
+                .id
+                .unwrap();
+            let temp = app
+                .worker_app
+                .find_data(&temp_id)
+                .await?
+                .expect("the temp worker exists");
+            processor
+                .process_result(finished(temp_id), None, temp)
+                .await?;
+            assert!(app.worker_app.find(&temp_id).await?.is_none());
+
+            for use_static in [false, true] {
+                let worker = command_worker(&format!("cleanup_kept_{use_static}"), use_static);
+                let id = app.worker_app.create(&worker).await?;
+                processor.process_result(finished(id), None, worker).await?;
+                let ids = app
+                    .worker_app
+                    .find_worker_ids_by_channel(&default_channel)
+                    .await?;
+                assert!(ids.contains(&id), "use_static={use_static}: {ids:?}");
+            }
             Ok(())
         })
     }

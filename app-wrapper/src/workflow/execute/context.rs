@@ -44,7 +44,7 @@ pub fn context_variables_to_json(
         .collect()
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct WorkflowContext {
     pub id: Uuid,
     pub name: String,
@@ -83,7 +83,66 @@ pub struct WorkflowContext {
     /// Values of the context's `_secrets`, longest first, masked in debug logs.
     /// `serde(skip)` keeps them out of checkpoints and expression contexts.
     #[serde(skip)]
-    pub log_secret_values: Arc<[String]>,
+    pub log_secret_values: SecretValues,
+}
+
+/// Secret values to mask in logs. Its `Debug` prints only the count so that
+/// formatting a context never exposes the values themselves.
+#[derive(Clone, Default)]
+pub struct SecretValues(Arc<[String]>);
+
+impl SecretValues {
+    pub fn as_arc(&self) -> Arc<[String]> {
+        self.0.clone()
+    }
+}
+
+impl Deref for SecretValues {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl From<Vec<String>> for SecretValues {
+    fn from(values: Vec<String>) -> Self {
+        Self(values.into())
+    }
+}
+
+impl fmt::Debug for SecretValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[REDACTED; {}]", self.0.len())
+    }
+}
+
+/// Hand-written so that `context_variables` (which holds `_secrets`), `input`
+/// and `output` never reach a log through `{:?}`: only variable names are shown.
+impl fmt::Debug for WorkflowContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variable_names = match self.context_variables.try_lock() {
+            Ok(vars) => format!("{:?}", vars.keys().collect::<Vec<_>>()),
+            Err(_) => "<locked>".to_string(),
+        };
+        let mut authentication_names: Vec<_> = self.authentications.keys().collect();
+        authentication_names.sort();
+        let mut declared_secrets: Vec<_> = self.declared_secrets.iter().collect();
+        declared_secrets.sort();
+        f.debug_struct("WorkflowContext")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("status", &self.status)
+            .field("started_at", &self.started_at)
+            .field("position", &self.position)
+            .field("checkpoint_position", &self.checkpoint_position)
+            .field("resume_position", &self.resume_position)
+            .field("context_variables", &format_args!("{variable_names}"))
+            .field("authentications", &authentication_names)
+            .field("declared_secrets", &declared_secrets)
+            .field("log_secret_values", &self.log_secret_values)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Run `future` with the run's context secrets masked in the job argument
@@ -95,7 +154,7 @@ pub async fn scope_log_secrets<F: std::future::Future>(
     workflow_context: &RwLock<WorkflowContext>,
     future: F,
 ) -> F::Output {
-    let secret_values = workflow_context.read().await.log_secret_values.clone();
+    let secret_values = workflow_context.read().await.log_secret_values.as_arc();
     if secret_values.is_empty() {
         future.await
     } else {
@@ -327,7 +386,7 @@ impl WorkflowContext {
             child_job_scope: ChildJobScope::new_root(),
             authentications: Arc::new(std::collections::HashMap::new()),
             declared_secrets: Arc::new(HashSet::new()),
-            log_secret_values: Arc::from([]),
+            log_secret_values: SecretValues::default(),
         }
     }
 
@@ -1186,6 +1245,57 @@ mod tests {
                 .into_owned(),
             serde_json::json!([redacted, redacted])
         );
+    }
+
+    fn secret_context() -> WorkflowContext {
+        let workflow = serde_json::from_value::<workflow::WorkflowSchema>(serde_json::json!({
+            "document": {"dsl": "1.0.0", "namespace": "test", "name": "secrets", "version": "1.0.0"},
+            "do": [{"noop": {"set": {"done": true}}}]
+        }))
+        .unwrap();
+        WorkflowContext::new(
+            &workflow,
+            Arc::new(serde_json::json!({"leak": "tok-1"})),
+            Arc::new(serde_json::json!({"_secrets": {"token": "tok-1"}})),
+            None,
+        )
+    }
+
+    #[test]
+    fn debug_output_hides_secret_values() {
+        let context = secret_context();
+        for out in [format!("{context:?}"), format!("{context:#?}")] {
+            assert!(!out.contains("tok-1"), "{out}");
+            assert!(out.contains("_secrets"), "{out}");
+            assert!(out.contains("[REDACTED; 1]"), "{out}");
+        }
+    }
+
+    #[test]
+    fn debug_output_without_secrets_shows_zero_count() {
+        let out = format!("{:?}", WorkflowContext::new_empty());
+        assert!(out.contains("[REDACTED; 0]"), "{out}");
+    }
+
+    #[test]
+    fn debug_output_does_not_block_on_locked_variables() {
+        let context = secret_context();
+        let _guard = context.context_variables.try_lock().unwrap();
+        let out = format!("{context:?}");
+        assert!(out.contains("<locked>"), "{out}");
+        assert!(!out.contains("tok-1"), "{out}");
+    }
+
+    #[test]
+    fn debug_output_hides_secrets_after_restore_checkpoint() {
+        let mut context = secret_context();
+        context.restore_checkpoint(&checkpoint::CheckPointContext::for_test(
+            serde_json::json!({"_secrets": {"token": "tok-2"}}),
+            "/ROOT/do/0/noop",
+        ));
+        let out = format!("{context:?}");
+        assert!(!out.contains("tok-1") && !out.contains("tok-2"), "{out}");
+        assert!(out.contains("[REDACTED; 2]"), "{out}");
     }
 
     #[test]

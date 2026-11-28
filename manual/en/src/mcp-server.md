@@ -152,6 +152,14 @@ A non-`run` WORKFLOW method invoked as `worker_name___create` is **not** wrapped
 
 When `MCP_STREAMING=true`, results from long-running jobs are streamed server-side and collected into the tool result. This helps with commands that produce large output and with real-time LLM text generation.
 
+A tool call returns one result either way. The streamed output is merged into one result by the runner's `collect_stream` (COMMAND concatenates stdout/stderr; SANDBOX returns the exit result with `exit.stdout` / `exit.stderr` filled in), and its JSON text is placed in `output`. When the job ends with an error (cancellation, timeout, a non-zero exit treated as an error, and so on), the tool call returns an error.
+
+### Calling streaming-only methods
+
+Streaming-only (`Streaming`) methods, such as SANDBOX `run`, can be called as tools regardless of `MCP_STREAMING`. They run as streaming jobs internally and the whole output is returned as one result. In that case `MCP_TIMEOUT_SEC` limits how long the whole result is awaited; on the worker side the same value limits the gap between outputs (how `JobRequest.timeout` applies to streaming jobs).
+
+Methods that require client input (`require_client_stream=true`, such as `run_with_client` of SANDBOX, DOCKER and COMMAND) cannot receive input from a tool call, so they are left out of `list_tools`. Calling one by name still returns an invalid-parameter error.
+
 ## Authentication
 
 `mcp-http` supports Bearer token authentication:

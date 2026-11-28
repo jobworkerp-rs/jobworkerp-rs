@@ -760,7 +760,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
         let reserved_id_clone = reserved_job_id;
 
         let enqueue_handle = tokio::spawn(async move {
-            app.enqueue_job_with_channel(
+            app.enqueue_job_with_client_stream(
                 meta_clone,
                 worker,
                 job_request_clone.args,
@@ -770,10 +770,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
                     .priority
                     .unwrap_or(Priority::Medium as i32),
                 job_request_clone.timeout.unwrap_or(Self::DEFAULT_TIMEOUT),
-                Some(reserved_id_clone),
-                // Currently hardcoded to Response; other StreamingTypes (e.g. Notify)
-                // are not supported for client-streaming jobs yet.
-                StreamingType::Response,
+                reserved_id_clone,
                 job_request_clone.using,
                 job_request_clone.overrides,
             )
@@ -782,14 +779,13 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
 
         let feed_publisher = app_module.feed_publisher.clone();
         let cleanup_feed_publisher = app_module.feed_publisher.clone();
-        let cleanup_feed_sender_store = app_module.feed_sender_store.clone();
-        // Discard any feeds buffered before the runner registered its feed
-        // sender. Safe to call on any path: it is a no-op once a sender is
-        // registered (the runner owns the buffer in that case) and a no-op
-        // in Scalable mode (the store is `None`).
-        let cleanup_pending = || {
-            if let Some(s) = cleanup_feed_sender_store.as_ref() {
-                s.cleanup_pending(job_id_value);
+        let feed_sender_store = app_module.feed_sender_store.clone();
+        // Ends the feed of a job that was never enqueued, so its buffered input
+        // is freed and later input is rejected (Standalone; in Scalable mode
+        // the store is `None` and the Redis key expires after the retention).
+        let discard_feed = || {
+            if let Some(s) = feed_sender_store.as_ref() {
+                s.remove(job_id_value);
             }
         };
 
@@ -874,14 +870,13 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
         let enqueue_join_result = enqueue_handle.await;
 
         // Whether enqueue panicked or returned an Err, the runner will never
-        // register a feed sender — abort the forwarder and clear any buffered
-        // feeds so resources are reclaimed immediately rather than after the
-        // wait_for_feed_ready timeout.
+        // register a feed sender — abort the forwarder and end the feed so
+        // resources are reclaimed immediately rather than after the retention.
         let enqueue_result = match enqueue_join_result {
             Ok(r) => r,
             Err(join_err) => {
                 feed_handle.abort();
-                cleanup_pending();
+                discard_feed();
                 return Err(tonic::Status::internal(format!(
                     "enqueue task panicked: {join_err}"
                 )));
@@ -890,10 +885,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
 
         if enqueue_result.is_err() {
             feed_handle.abort();
-            // Job never started — discard any feeds buffered before runner
-            // registration (Standalone mode) so the orphan buffer is reclaimed
-            // immediately instead of waiting for wait_for_feed_ready timeout.
-            cleanup_pending();
+            discard_feed();
         } else {
             // Spawn background monitor for feed_handle cleanup.
             // NOTE: We intentionally do NOT delete the job on feed failure because:
@@ -929,22 +921,11 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
                         true
                     }
                 };
-                // Always discard any feeds that the runner never registered to
-                // consume, regardless of whether the forwarder succeeded.
-                //
-                // `publish_feed` now buffers pre-registration feeds rather
-                // than erroring out, so a runner whose method does not
-                // advertise client streaming (or that never calls
-                // `setup_client_stream_channel`) leaves the forwarder
-                // returning Ok(()) while up to `PENDING_BUFFER_MAX` chunks
-                // sit in `ChanFeedSenderStore` forever. `cleanup_pending`
-                // is a no-op when a sender is registered (the runner owns
-                // the buffer in that case), so it is safe to call on every
-                // path — the only effect is reclaiming buffers that would
-                // otherwise leak per orphaned job.
-                if let Some(store) = cleanup_feed_sender_store.as_ref() {
-                    store.cleanup_pending(job_id_value);
-                }
+                // The buffered input is kept for the runner even when the
+                // client finished sending before it registered (e.g. while
+                // the previous job holds the pool slot). The worker ends the
+                // feed when the job ends, and input that is never consumed
+                // expires after the feed retention.
                 if feed_failed {
                     // Force-close the runner's feed channel so it does not hang.
                     // The runner will detect the closed channel and propagate the

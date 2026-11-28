@@ -253,6 +253,20 @@ impl RunnerCancellationManager {
     }
 }
 
+/// Timeout passed to the cancellation subscription (0 means unbounded).
+///
+/// For streaming jobs `JobData.timeout` is the maximum gap between chunks, not
+/// the job duration, so a long-running stream would stop being cancellable
+/// once the subscription expired. Such subscriptions end through the cleanup
+/// signal when the stream is dropped or the runner is reused instead.
+fn subscription_timeout_ms(job_data: &proto::jobworkerp::data::JobData) -> u64 {
+    if job_data.streaming_type == proto::jobworkerp::data::StreamingType::None as i32 {
+        job_data.timeout
+    } else {
+        0
+    }
+}
+
 // RunnerCancellationManagerTrait implementation for compatibility with runner layer
 #[async_trait::async_trait]
 impl RunnerCancellationManagerTrait for RunnerCancellationManager {
@@ -261,7 +275,9 @@ impl RunnerCancellationManagerTrait for RunnerCancellationManager {
         job_id: &JobId,
         job_data: &proto::jobworkerp::data::JobData,
     ) -> Result<jobworkerp_runner::runner::cancellation::CancellationSetupResult> {
-        let result = self.setup_monitoring(job_id, job_data.timeout).await?;
+        let result = self
+            .setup_monitoring(job_id, subscription_timeout_ms(job_data))
+            .await?;
 
         match result {
             CancellationSetupResult::MonitoringStarted => Ok(
@@ -285,5 +301,76 @@ impl RunnerCancellationManagerTrait for RunnerCancellationManager {
         self.cancellation_token
             .as_ref()
             .is_some_and(|t| t.is_cancelled())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::future::BoxFuture;
+    use proto::jobworkerp::data::{JobData, StreamingType};
+    use std::sync::Mutex;
+
+    /// Records the subscription timeout and ends the subscription on cleanup.
+    #[derive(Debug, Default)]
+    struct RecordingRepository {
+        timeouts: Mutex<Vec<u64>>,
+        subscribed: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl JobQueueCancellationRepository for RecordingRepository {
+        async fn broadcast_job_cancellation(&self, _job_id: &JobId) -> Result<()> {
+            Ok(())
+        }
+
+        async fn subscribe_job_cancellation_with_timeout(
+            &self,
+            _callback: Box<dyn Fn(JobId) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static>,
+            job_timeout_ms: u64,
+            cleanup_receiver: oneshot::Receiver<()>,
+        ) -> Result<()> {
+            self.timeouts.lock().unwrap().push(job_timeout_ms);
+            self.subscribed.notify_one();
+            let _ = cleanup_receiver.await;
+            Ok(())
+        }
+    }
+
+    async fn subscribed_timeout(streaming_type: StreamingType, timeout: u64) -> u64 {
+        let repository = Arc::new(RecordingRepository::default());
+        let mut manager = RunnerCancellationManager::new_with_repository(repository.clone());
+        let job_data = JobData {
+            timeout,
+            streaming_type: streaming_type as i32,
+            ..Default::default()
+        };
+        RunnerCancellationManagerTrait::setup_monitoring(
+            &mut manager,
+            &JobId { value: 1 },
+            &job_data,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), repository.subscribed.notified())
+            .await
+            .expect("subscription did not start");
+        manager.cleanup_monitoring().await.unwrap();
+        let timeouts = repository.timeouts.lock().unwrap().clone();
+        assert_eq!(timeouts.len(), 1);
+        timeouts[0]
+    }
+
+    #[tokio::test]
+    async fn non_streaming_job_subscription_follows_job_timeout() {
+        assert_eq!(subscribed_timeout(StreamingType::None, 1500).await, 1500);
+    }
+
+    #[tokio::test]
+    async fn streaming_job_subscription_is_unbounded() {
+        // JobData.timeout is the inter-chunk gap for streams, so it must not
+        // bound how long the stream can still be cancelled.
+        assert_eq!(subscribed_timeout(StreamingType::Response, 1500).await, 0);
+        assert_eq!(subscribed_timeout(StreamingType::Internal, 1500).await, 0);
     }
 }

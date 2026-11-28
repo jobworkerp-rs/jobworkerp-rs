@@ -92,7 +92,7 @@ stdin/stdout で通信するクライアント（Claude Desktop など）向け�
 | `MCP_SET_NAME` | この FunctionSet 内のツールのみ公開。未設定または空白のみの場合は FunctionSet による制限なし | - |
 | `MCP_EXCLUDE_RUNNER` | Runner をツールリストから除外 | `false` |
 | `MCP_EXCLUDE_WORKER` | Worker をツールリストから除外 | `false` |
-| `MCP_STREAMING` | ストリーミングジョブの出力を結果に集約 | `false` |
+| `MCP_STREAMING` | ストリーミングジョブの出力を結果に集約（[ストリーミング](#ストリーミング)を参照） | `false` |
 | `MCP_TIMEOUT_SEC` | ツール実行のタイムアウト（秒） | - |
 | `MCP_GRPC_SCHEMA_TIMEOUT_MS` | 固定 gRPC の descriptor 取得タイムアウト。0 または整数以外では起動に失敗します。 | `5000` |
 | `MCP_PROTO_SCHEMA_MAX_DEPTH` | ツールの JSON Schema におけるネストメッセージのインライン展開最大深さ。0 または整数以外では起動に失敗します。 | `8` |
@@ -151,6 +151,14 @@ Worker は作成時に設定が確定しているため `settings` は不要で�
 ## ストリーミング
 
 `MCP_STREAMING=true` を設定すると、長時間実行ジョブの結果がサーバー側でストリーミングされ、ツール結果に集約されます。大量の出力を伴うコマンドや、LLM テキスト生成のリアルタイム表示に有用です。
+
+ツール結果は設定にかかわらず一つです。ストリーミングされた出力は Runner の `collect_stream` で一つの結果にまとめられ（COMMAND なら stdout/stderr の連結、SANDBOX なら `exit.stdout` / `exit.stderr` を埋めた終了結果）、その JSON テキストが `output` に入ります。ジョブがエラーで終わった場合（キャンセル、タイムアウト、非ゼロ終了をエラーとする設定など）は、ツールのエラーとして返ります。
+
+### ストリーミング専用メソッドの呼び出し
+
+ストリーミング専用（`Streaming`）のメソッド（SANDBOX の `run` など）は、`MCP_STREAMING` の設定にかかわらずツールとして呼び出せます。内部ではストリーミング実行し、出力全体を一つの結果にまとめて返します。このとき `MCP_TIMEOUT_SEC` は、結果全体を待つ時間の上限になります。Worker 側では同じ値が出力の間隔の上限（ストリーミング実行の `JobRequest.timeout` の扱い）として働きます。
+
+クライアントからの入力を必要とするメソッド（SANDBOX、DOCKER、COMMAND の `run_with_client` など、`require_client_stream=true`）は、ツールから入力を送れないため、`list_tools` の一覧に含まれません。名前を指定して呼び出しても、入力パラメータのエラーになります。
 
 ## 認証
 

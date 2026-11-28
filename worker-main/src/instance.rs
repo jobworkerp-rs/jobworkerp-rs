@@ -1,13 +1,8 @@
 use anyhow::Result;
-use app::app::worker_instance::InstanceCleanupTask;
-use app::app::worker_instance::recovery::WorkerInstanceRecoveryCoordinator;
+use app::app::worker_instance::rdb_status_recovery_enabled;
 use app::module::AppModule;
-use infra::infra::job::status::execution::RdbJobStatusExecutionRepository;
 use infra::infra::worker_instance::UseWorkerInstanceRepository;
-use infra::infra::worker_instance::WorkerInstanceRecoveryRepository;
 use infra::infra::worker_instance::WorkerInstanceRepository;
-use infra::infra::worker_instance::redis::RedisWorkerInstanceRepository;
-use infra_utils::infra::rdb::UseRdbPool;
 use jobworkerp_base::{JOB_STATUS_CONFIG, WORKER_INSTANCE_CONFIG};
 use rand::RngExt;
 use std::sync::Arc;
@@ -35,57 +30,18 @@ fn get_hostname() -> Option<String> {
     hostname::get().ok().and_then(|h| h.into_string().ok())
 }
 
-/// Configuration for WorkerInstanceManager initialization
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WorkerInstanceManagerConfig {
-    /// Enable instance registration and heartbeat (for worker processes)
-    pub enable_registration: bool,
-    /// Enable cleanup task for expired instances (for grpc-front processes)
-    pub enable_cleanup: bool,
-}
-
-impl WorkerInstanceManagerConfig {
-    /// Configuration for worker-only mode (distributed worker process)
-    pub fn worker_only() -> Self {
-        Self {
-            enable_registration: true,
-            enable_cleanup: false,
-        }
-    }
-
-    /// Configuration for cleanup-only mode (distributed grpc-front process)
-    pub fn cleanup_only() -> Self {
-        Self {
-            enable_registration: false,
-            enable_cleanup: true,
-        }
-    }
-
-    /// Configuration for all-in-one mode (both worker and grpc-front in same process)
-    pub fn all_in_one() -> Self {
-        Self {
-            enable_registration: true,
-            enable_cleanup: true,
-        }
-    }
-}
-
-/// Manager for worker instance registration lifecycle
+/// Manager for the registration of a worker instance
 ///
-/// Handles:
-/// - Instance registration on startup (worker mode)
-/// - Heartbeat loop execution (worker mode)
-/// - Cleanup task for expired instances (grpc-front mode, Scalable only)
-/// - Instance unregistration on shutdown (worker mode)
+/// Handles, in the processes that run a worker (worker and all-in-one):
+/// - Instance registration on startup
+/// - Heartbeat loop execution
+/// - Instance unregistration on shutdown
 ///
-/// # Distributed Environment
-/// - **worker binary**: Use `WorkerInstanceManagerConfig::worker_only()`
-/// - **grpc-front binary**: Use `WorkerInstanceManagerConfig::cleanup_only()`
-/// - **all-in-one binary**: Use `WorkerInstanceManagerConfig::all_in_one()`
+/// The cleanup of expired instances is one of the periodic tasks of
+/// `app::module::background`.
 pub struct WorkerInstanceManager {
     registrar: Option<Arc<WorkerInstanceRegistrar>>,
     heartbeat_handle: Option<tokio::task::JoinHandle<Result<()>>>,
-    cleanup_handle: Option<tokio::task::JoinHandle<()>>,
     session: Option<WorkerInstanceSessionHandle>,
 }
 
@@ -93,56 +49,39 @@ impl WorkerInstanceManager {
     /// Initialize and register the worker instance
     ///
     /// This should be called early in the boot process, after AppModule is created.
-    /// For all-in-one mode, use `WorkerInstanceManagerConfig::all_in_one()`.
     pub async fn initialize(
         app_module: &Arc<AppModule>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Result<Self> {
-        Self::initialize_with_config(
-            app_module,
-            shutdown_rx,
-            WorkerInstanceManagerConfig::all_in_one(),
-        )
-        .await
-    }
-
-    /// Initialize with specific configuration for distributed environment
-    ///
-    /// # Arguments
-    /// * `app_module` - Application module
-    /// * `shutdown_rx` - Shutdown signal receiver
-    /// * `manager_config` - Configuration specifying which features to enable
-    pub async fn initialize_with_config(
-        app_module: &Arc<AppModule>,
-        shutdown_rx: watch::Receiver<bool>,
-        manager_config: WorkerInstanceManagerConfig,
-    ) -> Result<Self> {
         let config = WORKER_INSTANCE_CONFIG.clone();
 
-        let recovery_config_valid = config.validate_rdb_status_recovery();
-        if let Err(error) = &recovery_config_valid {
-            tracing::error!(
-                %error,
-                "RDB status-index recovery is disabled by invalid worker-instance configuration"
-            );
-        }
+        let recovery_config_valid = match config.validate_rdb_status_recovery() {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "RDB status-index recovery is disabled by invalid worker-instance configuration"
+                );
+                false
+            }
+        };
 
         if !config.enabled {
             tracing::info!("Worker instance registration is disabled");
             return Ok(Self {
                 registrar: None,
                 heartbeat_handle: None,
-                cleanup_handle: None,
                 session: None,
             });
         }
 
         let storage_type = app_module.config_module.storage_type();
-        let rdb_status_recovery_enabled = config.rdb_status_recovery.enabled
-            && recovery_config_valid.is_ok()
-            && storage_type == proto::jobworkerp::data::StorageType::Scalable
-            && JOB_STATUS_CONFIG.rdb_indexing_enabled;
-        if config.rdb_status_recovery.enabled && !rdb_status_recovery_enabled {
+        let rdb_status_recovery_enabled =
+            rdb_status_recovery_enabled(&config, &JOB_STATUS_CONFIG, storage_type);
+        if config.rdb_status_recovery.enabled
+            && recovery_config_valid
+            && !rdb_status_recovery_enabled
+        {
             tracing::error!(
                 "RDB status-index recovery is disabled because scalable storage and RDB status indexing are required"
             );
@@ -150,95 +89,48 @@ impl WorkerInstanceManager {
         let repository: Arc<dyn WorkerInstanceRepository> =
             app_module.repositories.worker_instance_repository();
 
-        let mut registrar = None;
-        let mut heartbeat_handle = None;
-        let mut cleanup_handle = None;
-        let mut session = None;
+        let instance_id = generate_instance_id();
+        let ip_address = get_ip_address();
+        let hostname = get_hostname();
+        let channels = app_module
+            .config_module
+            .worker_config
+            .channel_concurrency_pair();
 
-        // Registration and heartbeat (for worker processes)
-        if manager_config.enable_registration {
-            let instance_id = generate_instance_id();
-            let ip_address = get_ip_address();
-            let hostname = get_hostname();
-            let channels = app_module
-                .config_module
-                .worker_config
-                .channel_concurrency_pair();
-
-            let session_handle = rdb_status_recovery_enabled.then(|| {
-                WorkerInstanceSessionHandle::new(
-                    instance_id,
-                    std::time::Duration::from_secs(config.timeout_sec),
-                    std::time::Duration::from_secs(
-                        config.rdb_status_recovery.start_permit_timeout_sec,
-                    ),
-                )
-            });
-
-            let mut reg = WorkerInstanceRegistrar::new(
+        let session = rdb_status_recovery_enabled.then(|| {
+            WorkerInstanceSessionHandle::new(
                 instance_id,
-                ip_address,
-                hostname,
-                channels,
-                repository.clone(),
-                config,
-                storage_type,
-            );
-            if let Some(handle) = session_handle.clone() {
-                reg = reg.with_session(handle).with_rdb_status_recovery_protocol();
-            }
-            let reg = Arc::new(reg);
+                std::time::Duration::from_secs(config.timeout_sec),
+                std::time::Duration::from_secs(config.rdb_status_recovery.start_permit_timeout_sec),
+            )
+        });
 
-            // Register on startup
-            reg.register().await?;
-
-            // Start heartbeat loop
-            let registrar_clone = reg.clone();
-            let heartbeat_shutdown_rx = shutdown_rx.clone();
-            heartbeat_handle = Some(tokio::spawn(async move {
-                registrar_clone
-                    .start_heartbeat_loop(heartbeat_shutdown_rx)
-                    .await
-            }));
-
-            registrar = Some(reg);
-            session = session_handle;
+        let mut reg = WorkerInstanceRegistrar::new(
+            instance_id,
+            ip_address,
+            hostname,
+            channels,
+            repository,
+            config,
+            storage_type,
+        );
+        if let Some(handle) = session.clone() {
+            reg = reg.with_session(handle).with_rdb_status_recovery_protocol();
         }
+        let reg = Arc::new(reg);
 
-        // Cleanup task (for grpc-front processes, only runs in Scalable mode)
-        if manager_config.enable_cleanup {
-            let recovery_coordinator = if rdb_status_recovery_enabled {
-                match (
-                    &app_module.repositories.redis_module,
-                    &app_module.repositories.rdb_module,
-                ) {
-                    (Some(redis), Some(rdb)) => {
-                        let registry: Arc<dyn WorkerInstanceRecoveryRepository> =
-                            Arc::new(RedisWorkerInstanceRepository::new(redis.redis_pool));
-                        Some(Arc::new(WorkerInstanceRecoveryCoordinator::new(
-                            registry,
-                            RdbJobStatusExecutionRepository::new(Arc::new(
-                                rdb.job_repository.db_pool().clone(),
-                            )),
-                            app_module.clone(),
-                        )))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let cleanup_task =
-                InstanceCleanupTask::new(repository, recovery_coordinator, storage_type);
-            cleanup_handle = Some(tokio::spawn(async move {
-                cleanup_task.start_cleanup_loop(shutdown_rx).await
-            }));
-        }
+        // Register on startup
+        reg.register().await?;
+
+        // Start heartbeat loop
+        let registrar = reg.clone();
+        let heartbeat_handle = Some(tokio::spawn(async move {
+            registrar.start_heartbeat_loop(shutdown_rx).await
+        }));
 
         Ok(Self {
-            registrar,
+            registrar: Some(reg),
             heartbeat_handle,
-            cleanup_handle,
             session,
         })
     }
@@ -249,11 +141,6 @@ impl WorkerInstanceManager {
     pub async fn shutdown(self) -> Result<()> {
         // Wait for heartbeat loop to finish
         if let Some(handle) = self.heartbeat_handle {
-            let _ = handle.await;
-        }
-
-        // Wait for cleanup task to finish
-        if let Some(handle) = self.cleanup_handle {
             let _ = handle.await;
         }
 

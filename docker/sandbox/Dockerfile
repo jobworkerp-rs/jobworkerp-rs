@@ -10,7 +10,7 @@
 # runtime are released together; worker-main/tests/docker_microsandbox_runtime.rs
 # fails when they drift.
 ARG BASE_IMAGE=ghcr.io/jobworkerp-rs/jobworkerp:latest
-ARG MICROSANDBOX_VERSION=0.7.6
+ARG MICROSANDBOX_VERSION=0.7.16
 ARG LIBKRUNFW_VERSION=5.6.1
 
 FROM ghcr.io/superradcompany/microsandbox:${MICROSANDBOX_VERSION} AS microsandbox

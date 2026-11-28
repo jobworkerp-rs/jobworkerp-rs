@@ -32,11 +32,12 @@ jobworkerp-rsは、`run_stream()`メソッドを実装したRunnerに対して�
 - `ResponseType::Direct`のWorkerの場合、`EnqueueForStream`および`EnqueueWithClientStream`はenqueue成功後に`x-job-id-bin`レスポンスヘッダーを返し、実行完了をサーバーストリームで待機します
 - 最終`JobResult`が存在する実行失敗・キャンセルはストリームエラーで終了し、gRPC trailerの`x-job-result-bin`からその結果を取得できます。Redisタイムアウトなどの結果待機失敗では最終結果が存在しないため、`x-job-result-bin` trailerは送信されません
 - `queue_type=DbOnly`と`response_type=Direct`の組み合わせは`INVALID_ARGUMENT`で拒否されます
+- ストリーミング実行中のジョブは、ストリームが終わるまでキャンセルできます。ストリーミング実行での`JobData.timeout`はチャンクの間隔の上限であり、キャンセルを受け付ける期限にはなりません
 - `request_streaming=true`（レガシーのbooleanフィールド）と互換性があります
 
 ### STREAMING_TYPE_INTERNAL (2)
 
-ワークフローオーケストレーション用の内部ストリーミングモード。
+ワークフローオーケストレーション、およびLLMのツール呼び出し・MCPサーバーのツールのように、結果を一つだけ必要とする呼び出し用の内部ストリーミングモード。
 
 - Runnerの`run_stream()`メソッドが内部的に呼ばれます
 - 結果は`RunnerSpec::collect_stream()`を使用して収集されます
@@ -129,7 +130,7 @@ message ProblemDetails {  // RFC 9457 の形。ワークフローのエラーと
 
 | 生成元 | origin |
 |---|---|
-| Runner（idle timeout など Runner 固有の処理を含む） | Runner 名（`COMMAND`、`HTTP_REQUEST`、`GRPC`、`LLM`、`WORKFLOW`、`SANDBOX`、plugin 名、MCP サーバ名） |
+| Runner（idle timeout など Runner 固有の処理を含む） | Runner 名（`COMMAND`、`HTTP_REQUEST`、`GRPC`、`LLM`、`WORKFLOW`、`SANDBOX`、`DOCKER`、plugin 名、MCP サーバ名） |
 | worker / app 層（ストリーム開始前に失敗したジョブの End、worker 自身の job timeout、実行前やリトライ中に取り消されたジョブなど） | `WORKER` |
 
 ストリーム開始前に失敗したジョブの End には、worker が記録した失敗の分類（`JobResultData.error`）があればそれがそのまま入ります。この場合の origin は、失敗を検出した Runner 名です。
@@ -342,12 +343,22 @@ Listener Client                            Server
 クライアントストリーミング入力を必要とするRunnerは、`MethodSchema`で`require_client_stream=true`を設定する必要があります。このフラグは`check_worker_streaming`で検証されます：
 
 - **EnqueueWithClientStream**: Runnerメソッドに`require_client_stream=true`が必要。falseの場合は拒否。
-- **Enqueue / EnqueueForStream**: `require_client_stream=true`のRunnerを拒否（逆方向ガード）。これらのRunnerは`EnqueueWithClientStream`経由で呼び出す必要があります。
+- **それ以外のすべての経路**（`Enqueue` / `EnqueueForStream`、ワークフロー、function（LLM のツール呼び出し、MCP サーバーのツール）など）: `require_client_stream=true` のメソッドを `INVALID_ARGUMENT` で拒否します（逆方向ガード）。入力を送る主体がなく、ジョブが入力を待ち続けるためです。
+
+periodic の Worker（`periodic_interval > 0`）では、`EnqueueWithClientStream` でも `require_client_stream=true` のメソッドを `INVALID_ARGUMENT` で拒否します。周期ごとの実行に入力が届かないためです。
+
+`require_client_stream=true` のメソッドのジョブは、Worker に retry policy を設定していても retry されません（Worker のインスタンスが失われたときの再実行もしません）。入力は一度しか送られず、再実行しても入力が届かないためです。
+
+Runner の開始前のエラーなど通常は retry の対象になる失敗も、retry 回数を使い切ったときと同じ扱い（`MAX_RETRY`）になります。
 
 ### データ転送メカニズム
 
 - **Standaloneモード**: feedデータはプロセス内`mpsc`チャネル（`ChanFeedSenderStore`）で直接配信。gRPCハンドラは Dispatcher による feed チャネル登録を**待ちません**。クライアントストリームを即座に読み始めて `publish_feed` を呼び、Runner 未登録時はジョブごとの `JobFeedState.buffer` にチャンクをバッファします。登録時にホストは `drain_loop` で到着順に buffer を流すため、Runner プールが空くより前に送られた feed もロスしません。
 - **Scalableモード**: feedデータはRedis List（`job_feed_buf:{job_id}`）にRPUSHで送信。Worker側のfeedブリッジがBLPOPで読み取ります。Listがバッファとして機能するため、メッセージロスは発生しません。
+
+Runner の開始前に届いた feed は、最後の送信から `JOB_QUEUE_FEED_RETENTION_SECONDS`（既定 3600 秒）の間保持されます。final まで送り終えてから Runner が開始しても、全 feed が届きます。Scalable モードでは、Redis List の TTL がこの値で、送信のたびに延長されます。
+
+ジョブが終わると（Runner が登録しないまま終わった場合も含む）、Worker はそのジョブの feed を終了します。Standalone モードでは、feed が 1 件以上届いた後にジョブが終わった場合、終了した feed への送信を保持期間の間拒否します。それ以外の場合と Scalable モード（Redis のキーを削除します）では、その後に届いた feed は使われず、保持期間の後に消えます。
 
 いずれのモードでも gRPC フロントエンドは、V2 ホストが `BoxStream` を返した時点(現在は plugin が最初の chunk を出す前)でレスポンスストリームを返します。feed forwarder は並行で動作するため、`use_static=true, concurrency=1` の Worker pool が前のジョブで占有されていても、レスポンス受信後に feed を送り始めるクライアントとデッドロックすることはありません。
 
@@ -369,8 +380,10 @@ minor 1 経路でも最後のチャンク送信後にホストは sink を drop 
 | Runnerがクライアントストリーミング非対応 | `INVALID_ARGUMENT` | ストリーム開始時 |
 | Runnerがストリーミング出力非対応 | `INVALID_ARGUMENT` | ストリーム開始時 |
 | 最初のメッセージ後に`job_request`送信 | `INVALID_ARGUMENT` | feed中 |
+| ジョブの終了後に feed を送信 | Standalone では拒否され、feed の転送を終える（feed が 1 件も届く前にジョブが終わった場合を除く）。それ以外は使われず、保持期間の後に消える | feed中 |
+| Runner が開始しないまま保持期間が過ぎた | 保持していた feed を破棄 | Runner の開始前 |
 | Runner 登録前に保留 feed が `PENDING_BUFFER_MAX` (1024) を超過 | 最古の非 final チャンクを破棄し warn ログ | feed中 |
-| Runner ストリームの drain 中、`JobData.timeout` ms 間チャンクが流れない | Runner のキャンセルトークンが発火し、`error`（`TIMEOUT`）付きの End でストリーム終了 | 実行中 |
+| Runner ストリームの drain 中、`JobData.timeout` ms 間チャンクが流れない | Runner のキャンセルトークンが発火し、`error`（`TIMEOUT`）付きの End でストリーム終了。入力を待つ `run_with_client`（SANDBOX、DOCKER、COMMAND）には適用しない | 実行中 |
 | ストリーム開始後の Runner の失敗 | gRPC status は OK のまま、`error` 付きの End で終了（[ストリームエラー契約](#ストリームエラー契約)） | 実行中 |
 | Runner実行エラー | `ResultStatus`に応じたコード | 実行中 |
 | クライアント切断（half-closeなし） | Runnerにキャンセル通知 | 任意 |
@@ -379,7 +392,7 @@ minor 1 経路でも最後のチャンク送信後にホストは sink を drop 
 
 | 環境変数 | デフォルト | 説明 |
 |---------|----------|------|
-| `JOB_QUEUE_FEED_DISPATCH_TIMEOUT` | `5000` | **Scalable** モードでは Redis List の TTL ベース (`ttl_secs = feed_dispatch_timeout * 2`)。**Standalone** モードでは feed 配信に使用しません — 事前登録バッファ (`PENDING_BUFFER_MAX = 1024`) でメモリを抑え、ストリーム drain の停止検出はジョブごとの `JobData.timeout` を idle window として扱います。 |
+| `JOB_QUEUE_FEED_RETENTION_SECONDS` | `3600` | Runner の開始前に届いた feed を、最後の送信から保持する秒数。終了した feed への送信を拒否する期間も兼ねる（Standalone）。Scalable モードでは Redis List の TTL。0 を指定すると既定値を、31536000（1 年）を超える値を指定すると 31536000 を使う。以前の `JOB_QUEUE_FEED_DISPATCH_TIMEOUT` は廃止した（指定しても無視される）。 |
 
 ## 実装上の注意
 
@@ -398,4 +411,6 @@ minor 1 経路でも最後のチャンク送信後にホストは sink を drop 
 3. End が失敗を示していれば（[ストリームエラー契約](#ストリームエラー契約)）エラーを返却
 4. 最終的な収集バイト列を返却
 
-例えば、LLM Runnerはすべてのトークンチャンクを連結し、コマンドRunnerはstdout/stderrを適切にマージします。
+例えば、LLM Runnerはすべてのトークンチャンクを連結し、コマンドRunnerはstdout/stderrを適切にマージします。SANDBOX Runner、DOCKER Runnerの`run_stream`、COMMAND Runnerの`run_with_client`は出力のchunkをstreamごとに連結し、`exit.stdout` / `exit.stderr`を埋めた終了結果を返します（通常のストリーミング実行で届くexitのchunkでは、これらは空のままです）。
+
+ワークフローの`useStreaming: true`、LLMのツール呼び出し、MCPサーバーのツールは、`FinalCollected`がなければこの`collect_stream()`の結果を使います。集約に失敗した場合は、空の結果にせずエラーにします。

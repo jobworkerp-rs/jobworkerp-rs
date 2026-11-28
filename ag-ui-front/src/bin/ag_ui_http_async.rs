@@ -40,6 +40,7 @@ use ag_ui_front::{
     InMemoryEventStore, InMemorySessionManager, RedisEventStore, RedisSessionManager, ServerConfig,
 };
 use anyhow::Result;
+use app::module::background::{BackgroundTasks, ProcessRole};
 use app::module::{AppConfigModule, AppModule};
 use command_utils::util::shutdown;
 use command_utils::util::tracing::LoggingConfig;
@@ -97,6 +98,8 @@ async fn main() -> Result<()> {
 
     // Start app services (load runners, but don't restore jobs - workers do that)
     app_module.on_start_front().await?;
+    // The periodic tasks of this process (see app::module::background).
+    let background_tasks = BackgroundTasks::spawn_owned(app_module.clone(), ProcessRole::Front);
 
     // Load AG-UI server configuration
     let server_config = ServerConfig::from_env();
@@ -195,6 +198,7 @@ async fn main() -> Result<()> {
     if server_result.is_ok() {
         wait.wait().await;
     }
+    background_tasks.stop().await;
 
     // Always shutdown tracer provider
     tracing::info!("AG-UI HTTP Async Server shutdown complete");

@@ -32,11 +32,12 @@ Full streaming mode for client consumption.
 - For `ResponseType::Direct` workers, `EnqueueForStream` and `EnqueueWithClientStream` return the `x-job-id-bin` response header once enqueue succeeds, then wait for completion through the server stream
 - Execution failures and cancellations with a final `JobResult` terminate the stream with an error whose gRPC trailer contains that result in `x-job-result-bin`. Result-wait failures (for example, Redis timeouts) have no final result, so no `x-job-result-bin` trailer is sent.
 - `queue_type=DbOnly` with `response_type=Direct` is rejected with `INVALID_ARGUMENT`
+- A streaming job can be cancelled until its stream ends. For streaming execution `JobData.timeout` limits the gap between chunks; it is not a deadline for accepting cancellation
 - Compatible with `request_streaming=true` (legacy boolean field)
 
 ### STREAMING_TYPE_INTERNAL (2)
 
-Internal streaming mode for workflow orchestration.
+Internal streaming mode for workflow orchestration and for calls that need one result, such as LLM tool calls and MCP server tools.
 
 - Runner's `run_stream()` method is called internally
 - Results are collected using `RunnerSpec::collect_stream()`
@@ -129,7 +130,7 @@ message ProblemDetails {  // RFC 9457 shape, as used by workflow errors
 
 | Producer | origin |
 |---|---|
-| Runner (including runner-specific handling such as idle timeout) | Runner name (`COMMAND`, `HTTP_REQUEST`, `GRPC`, `LLM`, `WORKFLOW`, `SANDBOX`, plugin name, MCP server name) |
+| Runner (including runner-specific handling such as idle timeout) | Runner name (`COMMAND`, `HTTP_REQUEST`, `GRPC`, `LLM`, `WORKFLOW`, `SANDBOX`, `DOCKER`, plugin name, MCP server name) |
 | Worker / app layer (e.g. the End of a job that failed before its stream started, the worker's own job timeout, a job cancelled before or while retrying) | `WORKER` |
 
 The End of a job that failed before its stream started carries the failure classification the worker recorded (`JobResultData.error`) when there is one, so its origin is then the runner that detected the failure.
@@ -342,12 +343,22 @@ Listener Client                            Server
 Runners that need client streaming input must set `require_client_stream=true` in their `MethodSchema`. This flag is validated by `check_worker_streaming`:
 
 - **EnqueueWithClientStream**: Requires `require_client_stream=true` on the runner method. Rejects if false.
-- **Enqueue / EnqueueForStream**: Rejects runners with `require_client_stream=true` (reverse guard). These runners must be invoked via `EnqueueWithClientStream`.
+- **Every other path** (`Enqueue` / `EnqueueForStream`, workflows, functions such as LLM tool calls and MCP server tools): Rejects methods with `require_client_stream=true` with `INVALID_ARGUMENT` (reverse guard), because nothing would send them input and the job would wait for input forever.
+
+Periodic workers (`periodic_interval > 0`) reject methods with `require_client_stream=true` with `INVALID_ARGUMENT` even through `EnqueueWithClientStream`, because the runs of later periods would receive no input.
+
+Jobs of methods with `require_client_stream=true` are not retried, even when the worker has a retry policy (nor rerun when their worker instance is lost): the input is sent only once, so a rerun would receive none.
+
+Failures that are normally retried, such as errors before the runner starts, end as if the retries were used up (`MAX_RETRY`).
 
 ### Data Transport
 
 - **Standalone mode**: Feed data is delivered via in-process `mpsc` channel (`ChanFeedSenderStore`). The gRPC handler does **not** wait for the Dispatcher to register the feed channel — it starts reading the client stream immediately and calls `publish_feed`, which buffers chunks in the per-job `JobFeedState.buffer` when the runner has not yet registered. On registration the host drains the buffer in arrival order via `drain_loop`, so feeds sent before the runner pool slot was free are never lost.
 - **Scalable mode**: Feed data is pushed to a Redis List (`job_feed_buf:{job_id}`) via RPUSH. The worker's feed bridge reads via BLPOP. No message loss since the List buffers data.
+
+Feeds sent before the runner starts are kept for `JOB_QUEUE_FEED_RETENTION_SECONDS` (default 3600 seconds) after the last send, so a runner that starts after the client has sent everything up to the final still receives all of them. In Scalable mode this is the TTL of the Redis List, extended on every send.
+
+When a job ends (including when it ends before its runner registered), the worker ends the job's feed. In Standalone mode, if any feed arrived before the job ended, sends to the ended feed are rejected for the retention period. Otherwise, and always in Scalable mode (where the Redis key is deleted), feeds arriving afterwards are not used and expire after the retention period.
 
 In both modes the gRPC frontend returns its response stream as soon as the V2 host has handed back its `BoxStream` (which now happens before the plugin emits its first chunk); the feed forwarder runs concurrently. This means a client that only starts sending feed data after observing the response cannot deadlock against a busy `use_static=true, concurrency=1` worker pool.
 
@@ -369,8 +380,10 @@ The host also drops the sink after the final chunk in the minor-1 path, so plugi
 | Runner does not support client streaming | `INVALID_ARGUMENT` | Stream start |
 | Runner does not support streaming output | `INVALID_ARGUMENT` | Stream start |
 | `job_request` sent after first message | `INVALID_ARGUMENT` | During feed |
+| Feed sent after the job ended | Standalone: rejected, and feed forwarding stops (unless the job ended before any feed arrived). Otherwise not used, expires after the retention period | During feed |
+| The retention period passed before the runner started | Kept feeds are discarded | Before the runner starts |
 | Pending feed buffer exceeds `PENDING_BUFFER_MAX` (1024) before runner registers | Oldest non-final chunk dropped, warning logged | During feed |
-| No chunk emitted for `JobData.timeout` ms while the runner stream is being drained | Runner cancellation token fired, stream terminated with an End carrying `error` (`TIMEOUT`) | During execution |
+| No chunk emitted for `JobData.timeout` ms while the runner stream is being drained | Runner cancellation token fired, stream terminated with an End carrying `error` (`TIMEOUT`). Does not apply to `run_with_client` (SANDBOX, DOCKER, COMMAND), which waits for input | During execution |
 | Runner failure after the stream started | gRPC status stays OK; the stream ends with an End carrying `error` (see [Stream Error Contract](#stream-error-contract)) | During execution |
 | Runner execution error | Status code per `ResultStatus` | During execution |
 | Client disconnect (no half-close) | Cancel notification to runner | Any time |
@@ -379,7 +392,7 @@ The host also drops the sink after the final chunk in the minor-1 path, so plugi
 
 | Environment Variable | Default | Description |
 |---------------------|---------|-------------|
-| `JOB_QUEUE_FEED_DISPATCH_TIMEOUT` | `5000` | In **Scalable** mode this seeds the Redis List TTL (`ttl_secs = feed_dispatch_timeout * 2`). In **Standalone** mode it is no longer used for feed delivery — the pre-registration buffer (`PENDING_BUFFER_MAX = 1024`) bounds memory instead, and stream-drain stalls are handled by the per-job `JobData.timeout` idle window. |
+| `JOB_QUEUE_FEED_RETENTION_SECONDS` | `3600` | Seconds to keep feeds sent before the runner starts, counted from the last send. In Standalone mode it is also how long sends to an ended feed are rejected; in Scalable mode it is the Redis List TTL. 0 falls back to the default, and values above 31536000 (one year) are capped at 31536000. The former `JOB_QUEUE_FEED_DISPATCH_TIMEOUT` was removed and is ignored if set. |
 
 ## Implementation Notes
 
@@ -398,4 +411,6 @@ Each runner implementing streaming should provide a `collect_stream()` method in
 3. Returns an error when the End reports a failure (see [Stream Error Contract](#stream-error-contract))
 4. Returns the final collected bytes
 
-For example, an LLM runner might concatenate all token chunks, while a command runner might merge stdout/stderr appropriately.
+For example, an LLM runner might concatenate all token chunks, while a command runner might merge stdout/stderr appropriately. The SANDBOX runner, the DOCKER `run_stream` method and the COMMAND `run_with_client` method concatenate the output chunks per stream and return the exit result with `exit.stdout` / `exit.stderr` filled in (the exit chunk of a live stream leaves them unset).
+
+Workflow `useStreaming: true`, LLM tool calls and MCP server tools use this `collect_stream()` result when no `FinalCollected` arrives. A failed collection is an error rather than an empty result.
