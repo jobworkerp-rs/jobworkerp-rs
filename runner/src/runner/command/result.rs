@@ -3,11 +3,9 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Result, anyhow};
-use futures::StreamExt;
 use futures::stream::BoxStream;
 use prost::Message;
-use proto::jobworkerp::data::{ResultOutputItem, StreamErrorCode, result_output_item::Item};
+use proto::jobworkerp::data::ResultOutputItem;
 
 use super::RUNNER_NAME;
 use super::session::SessionEvent;
@@ -15,9 +13,7 @@ use crate::jobworkerp::runner::{
     CommandStreamExit, CommandStreamOutput, CommandStreamResult, command_stream_result,
 };
 use crate::runner::exit_is_failure;
-use crate::runner::stream_collect::{
-    CollectedOutput, ExecStreamEvent, STDOUT, collect_exec_stream,
-};
+use crate::runner::stream_collect::{collect_exec_stream, exec_events_to_items, exec_stream_codec};
 
 /// How a session is reported: its start and the rules to judge its exit.
 pub(super) struct SessionReport {
@@ -30,104 +26,55 @@ pub(super) struct SessionReport {
 
 /// Converts session events into streamed result items ending with an End.
 pub(super) fn into_result_items(
-    mut events: BoxStream<'static, SessionEvent>,
+    events: BoxStream<'static, SessionEvent>,
     report: SessionReport,
     metadata: HashMap<String, String>,
 ) -> BoxStream<'static, ResultOutputItem> {
-    async_stream::stream! {
-        let subject = report.subject;
-        while let Some(event) = events.next().await {
-            match event {
-                SessionEvent::Output(data) => {
-                    yield data_item(command_stream_result::Result::Output(CommandStreamOutput {
-                        stream: STDOUT.to_string(),
-                        data,
-                    }));
-                }
-                SessionEvent::Exited { exit_code, max_memory_usage_kb } => {
-                    yield data_item(command_stream_result::Result::Exit(CommandStreamExit {
-                        exit_code,
-                        execution_time_ms: report.start.elapsed().as_millis() as u64,
-                        started_at: report.started_at,
-                        max_memory_usage_kb,
-                        stdout: None,
-                        stderr: None,
-                    }));
-                    yield if exit_is_failure(
-                        report.treat_nonzero_as_error,
-                        &report.success_exit_codes,
-                        exit_code,
-                    ) {
-                        error_end(
-                            metadata,
-                            StreamErrorCode::ExecutionFailed,
-                            &format!("{subject} exited with code {exit_code:?}"),
-                        )
-                    } else {
-                        proto::stream_error::normal_end_item(metadata)
-                    };
-                    return;
-                }
-                SessionEvent::Cancelled => {
-                    let message = format!("{subject} session was cancelled");
-                    yield error_end(metadata, StreamErrorCode::Cancelled, &message);
-                    return;
-                }
-                SessionEvent::TimedOut => {
-                    let message = format!("{subject} exceeded its stream time limit");
-                    yield error_end(metadata, StreamErrorCode::Timeout, &message);
-                    return;
-                }
-                SessionEvent::Failed(e) => {
-                    yield error_end(metadata, StreamErrorCode::ExecutionFailed, &format!("{e:#}"));
-                    return;
-                }
-            }
-        }
-        let message = format!("{subject} output ended without an exit");
-        yield error_end(metadata, StreamErrorCode::ExecutionFailed, &message);
-    }
-    .boxed()
-}
-
-fn data_item(result: command_stream_result::Result) -> ResultOutputItem {
-    ResultOutputItem {
-        item: Some(Item::Data(
+    let SessionReport {
+        subject,
+        started_at,
+        start,
+        treat_nonzero_as_error,
+        success_exit_codes,
+    } = report;
+    exec_events_to_items(
+        RUNNER_NAME,
+        subject,
+        events,
+        metadata,
+        move |exit_code| exit_is_failure(treat_nonzero_as_error, &success_exit_codes, exit_code),
+        |stream, data| {
             CommandStreamResult {
-                result: Some(result),
+                result: Some(command_stream_result::Result::Output(CommandStreamOutput {
+                    stream: stream.to_string(),
+                    data,
+                })),
             }
-            .encode_to_vec(),
-        )),
-    }
+            .encode_to_vec()
+        },
+        move |exit_code, max_memory_usage_kb| {
+            CommandStreamResult {
+                result: Some(command_stream_result::Result::Exit(CommandStreamExit {
+                    exit_code,
+                    execution_time_ms: start.elapsed().as_millis() as u64,
+                    started_at,
+                    max_memory_usage_kb,
+                    stdout: None,
+                    stderr: None,
+                })),
+            }
+            .encode_to_vec()
+        },
+    )
 }
 
-fn error_end(
-    metadata: HashMap<String, String>,
-    code: StreamErrorCode,
-    message: &str,
-) -> ResultOutputItem {
-    proto::stream_error::error_end_item(metadata, code, message, RUNNER_NAME)
-}
-
-fn decode_stream_event(bytes: &[u8]) -> Result<ExecStreamEvent<CommandStreamExit>> {
-    match CommandStreamResult::decode(bytes)?.result {
-        Some(command_stream_result::Result::Output(output)) => Ok(ExecStreamEvent::Output {
-            stream: output.stream,
-            data: output.data,
-        }),
-        Some(command_stream_result::Result::Exit(exit)) => Ok(ExecStreamEvent::Exit(exit)),
-        None => Err(anyhow!("COMMAND stream item has no result")),
-    }
-}
-
-fn encode_collected_result(mut exit: CommandStreamExit, output: CollectedOutput) -> Vec<u8> {
-    exit.stdout = Some(output.stdout);
-    exit.stderr = Some(output.stderr);
-    CommandStreamResult {
-        result: Some(command_stream_result::Result::Exit(exit)),
-    }
-    .encode_to_vec()
-}
+exec_stream_codec!(
+    pub(super),
+    CommandStreamResult,
+    command_stream_result,
+    CommandStreamExit,
+    "COMMAND"
+);
 
 /// Collects a `run_with_client` stream into one `CommandStreamResult`.
 pub(super) fn collect_session_stream(
@@ -144,6 +91,10 @@ pub(super) fn collect_session_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::stream_collect::STDOUT;
+    use anyhow::anyhow;
+    use futures::StreamExt;
+    use proto::jobworkerp::data::{StreamErrorCode, result_output_item::Item};
 
     fn report() -> SessionReport {
         SessionReport {
@@ -175,10 +126,13 @@ mod tests {
     #[tokio::test]
     async fn output_and_exit_become_data_then_end() {
         let items = convert(vec![
-            SessionEvent::Output(b"a\r\n".to_vec()),
+            SessionEvent::Output {
+                stream: STDOUT,
+                data: b"a\r\n".to_vec(),
+            },
             SessionEvent::Exited {
                 exit_code: Some(0),
-                max_memory_usage_kb: None,
+                extra: Some(7),
             },
         ])
         .await;
@@ -207,7 +161,7 @@ mod tests {
             (
                 SessionEvent::Exited {
                     exit_code: Some(2),
-                    max_memory_usage_kb: None,
+                    extra: None,
                 },
                 StreamErrorCode::ExecutionFailed,
             ),

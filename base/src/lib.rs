@@ -9,6 +9,8 @@ pub mod error;
 pub mod job_status_config;
 pub mod limits;
 pub mod temp_worker_reap_config;
+#[cfg(feature = "test-utils")]
+pub mod test_process;
 pub mod version_flag;
 pub mod worker_instance_config;
 

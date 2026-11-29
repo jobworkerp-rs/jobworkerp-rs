@@ -276,7 +276,7 @@ async fn test_high_concurrency_stress() {
             // Multiple heartbeat updates
             for _ in 0..5 {
                 let _ = repo_clone
-                    .update_heartbeat(&WorkerInstanceId { value: id })
+                    .update_heartbeat(&WorkerInstanceId { value: id }, None)
                     .await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }

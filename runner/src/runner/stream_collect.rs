@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use anyhow::{Result, anyhow, bail};
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use proto::jobworkerp::data::{ResultOutputItem, result_output_item::Item};
+use proto::jobworkerp::data::{ResultOutputItem, StreamErrorCode, result_output_item::Item};
 
 use super::CollectStreamFuture;
 
@@ -23,6 +23,128 @@ pub enum ExecStreamEvent<X> {
     Output { stream: String, data: Vec<u8> },
     Exit(X),
 }
+
+/// Events of a started exec-style process. `X` carries the runner-specific
+/// values reported with the exit (`()` when there are none).
+#[derive(Debug)]
+pub enum ExecEvent<X> {
+    Output {
+        stream: &'static str,
+        data: Vec<u8>,
+    },
+    /// The process exited; `exit_code` is `None` when it was killed by a signal.
+    Exited {
+        exit_code: Option<i32>,
+        extra: X,
+    },
+    /// The cancellation token fired; the process is being stopped.
+    Cancelled,
+    /// The overall time limit passed; the process is being stopped.
+    TimedOut,
+    /// Reading the output or cleaning up failed.
+    Failed(anyhow::Error),
+}
+
+/// Converts exec events into streamed result items ending with an End.
+///
+/// The End message and code of each outcome are defined here only, so that
+/// every exec-style runner reports them alike. `is_failure` judges an exit
+/// code; a failing exit still reports its exit item before the error End.
+pub fn exec_events_to_items<X, F, O, E>(
+    runner_name: &'static str,
+    subject: String,
+    mut events: BoxStream<'static, ExecEvent<X>>,
+    metadata: HashMap<String, String>,
+    is_failure: F,
+    encode_output: O,
+    encode_exit: E,
+) -> BoxStream<'static, ResultOutputItem>
+where
+    X: Send + 'static,
+    F: Fn(Option<i32>) -> bool + Send + 'static,
+    O: Fn(&'static str, Vec<u8>) -> Vec<u8> + Send + 'static,
+    E: Fn(Option<i32>, X) -> Vec<u8> + Send + 'static,
+{
+    let error_end = move |metadata, code, message: &str| {
+        proto::stream_error::error_end_item(metadata, code, message, runner_name)
+    };
+    async_stream::stream! {
+        while let Some(event) = events.next().await {
+            match event {
+                ExecEvent::Output { stream, data } => {
+                    yield ResultOutputItem { item: Some(Item::Data(encode_output(stream, data))) };
+                }
+                ExecEvent::Exited { exit_code, extra } => {
+                    yield ResultOutputItem { item: Some(Item::Data(encode_exit(exit_code, extra))) };
+                    yield if is_failure(exit_code) {
+                        let message = format!("{subject} exited with code {exit_code:?}");
+                        error_end(metadata, StreamErrorCode::ExecutionFailed, &message)
+                    } else {
+                        proto::stream_error::normal_end_item(metadata)
+                    };
+                    return;
+                }
+                ExecEvent::Cancelled => {
+                    let message = format!("{subject} execution was cancelled");
+                    yield error_end(metadata, StreamErrorCode::Cancelled, &message);
+                    return;
+                }
+                ExecEvent::TimedOut => {
+                    let message = format!("{subject} exceeded its stream time limit");
+                    yield error_end(metadata, StreamErrorCode::Timeout, &message);
+                    return;
+                }
+                ExecEvent::Failed(e) => {
+                    yield error_end(metadata, StreamErrorCode::ExecutionFailed, &format!("{e:#}"));
+                    return;
+                }
+            }
+        }
+        let message = format!("{subject} output ended without an exit");
+        yield error_end(metadata, StreamErrorCode::ExecutionFailed, &message);
+    }
+    .boxed()
+}
+
+/// Generates `decode_stream_event` and `encode_collected_result` for the
+/// prost result type of an exec-style runner (a oneof of `Output` and `Exit`,
+/// the exit having optional `stdout` / `stderr`).
+#[macro_export]
+#[doc(hidden)]
+macro_rules! exec_stream_codec {
+    ($vis:vis, $result:ident, $oneof:ident, $exit:ty, $runner:literal) => {
+        $vis fn decode_stream_event(
+            bytes: &[u8],
+        ) -> anyhow::Result<$crate::runner::stream_collect::ExecStreamEvent<$exit>> {
+            use $crate::runner::stream_collect::ExecStreamEvent;
+            match anyhow::Context::context(
+                <$result as prost::Message>::decode(bytes),
+                concat!("failed to decode a ", $runner, " stream item"),
+            )?
+            .result
+            {
+                Some($oneof::Result::Output(output)) => Ok(ExecStreamEvent::Output {
+                    stream: output.stream,
+                    data: output.data,
+                }),
+                Some($oneof::Result::Exit(exit)) => Ok(ExecStreamEvent::Exit(exit)),
+                None => Err(anyhow::anyhow!(concat!($runner, " stream item has no result"))),
+            }
+        }
+
+        $vis fn encode_collected_result(
+            mut exit: $exit,
+            output: $crate::runner::stream_collect::CollectedOutput,
+        ) -> Vec<u8> {
+            exit.stdout = Some(output.stdout);
+            exit.stderr = Some(output.stderr);
+            prost::Message::encode_to_vec(&$result {
+                result: Some($oneof::Result::Exit(exit)),
+            })
+        }
+    };
+}
+pub use exec_stream_codec;
 
 /// Whole output of a stream, decoded once after concatenation so that a
 /// multi-byte character split across chunks is not corrupted.
@@ -263,5 +385,128 @@ mod tests {
             item: Some(Item::Data(vec![0xff, 0xff, 0xff])),
         };
         assert!(collect(vec![garbage, exit(0), end()]).await.is_err());
+    }
+
+    type Event = ExecEvent<u8>;
+
+    async fn convert(events: Vec<Event>, failing: bool) -> Vec<ResultOutputItem> {
+        exec_events_to_items(
+            "TEST",
+            "TEST job".to_string(),
+            futures::stream::iter(events).boxed(),
+            HashMap::new(),
+            move |_| failing,
+            |stream, data| [stream.as_bytes(), b":", &data].concat(),
+            |code, extra| format!("exit:{code:?}:{extra}").into_bytes(),
+        )
+        .collect()
+        .await
+    }
+
+    fn data_of(item: &ResultOutputItem) -> String {
+        match &item.item {
+            Some(Item::Data(bytes)) => String::from_utf8(bytes.clone()).unwrap(),
+            other => panic!("expected data, got {other:?}"),
+        }
+    }
+
+    fn end_of(item: &ResultOutputItem) -> Option<(i32, String)> {
+        match &item.item {
+            Some(Item::End(trailer)) => trailer.error.as_ref().map(|e| (e.code, e.message.clone())),
+            other => panic!("expected End, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn output_and_exit_become_data_items_then_a_normal_end() {
+        let items = convert(
+            vec![
+                Event::Output {
+                    stream: STDOUT,
+                    data: b"a".to_vec(),
+                },
+                Event::Exited {
+                    exit_code: Some(0),
+                    extra: 9,
+                },
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(items.len(), 3);
+        assert_eq!(data_of(&items[0]), "stdout:a");
+        assert_eq!(data_of(&items[1]), "exit:Some(0):9");
+        assert_eq!(end_of(&items[2]), None);
+    }
+
+    #[tokio::test]
+    async fn failing_exit_reports_the_exit_before_an_error_end() {
+        let items = convert(
+            vec![Event::Exited {
+                exit_code: Some(2),
+                extra: 1,
+            }],
+            true,
+        )
+        .await;
+        assert_eq!(items.len(), 2);
+        assert_eq!(data_of(&items[0]), "exit:Some(2):1");
+        let (code, message) = end_of(&items[1]).unwrap();
+        assert_eq!(code, StreamErrorCode::ExecutionFailed as i32);
+        assert_eq!(message, "TEST job exited with code Some(2)");
+    }
+
+    #[tokio::test]
+    async fn abnormal_endings_map_to_their_error_code_and_message() {
+        let cases = [
+            (
+                vec![Event::Cancelled],
+                StreamErrorCode::Cancelled,
+                "TEST job execution was cancelled",
+            ),
+            (
+                vec![Event::TimedOut],
+                StreamErrorCode::Timeout,
+                "TEST job exceeded its stream time limit",
+            ),
+            (
+                vec![Event::Failed(anyhow!("broken"))],
+                StreamErrorCode::ExecutionFailed,
+                "broken",
+            ),
+            (
+                vec![],
+                StreamErrorCode::ExecutionFailed,
+                "TEST job output ended without an exit",
+            ),
+        ];
+        for (events, expected_code, expected_message) in cases {
+            let items = convert(events, false).await;
+            let (code, message) = end_of(items.last().unwrap()).unwrap();
+            assert_eq!(code, expected_code as i32);
+            assert_eq!(message, expected_message);
+        }
+    }
+
+    #[tokio::test]
+    async fn collected_codec_round_trips_output_into_the_exit() -> Result<()> {
+        let (bytes, _) = collect(vec![
+            output(STDOUT, b"o1"),
+            output(STDERR, b"e1"),
+            output(STDOUT, b"o2"),
+            exit(0),
+            end(),
+        ])
+        .await?;
+        assert_eq!(bytes.stdout.as_deref(), Some("o1o2"));
+        assert_eq!(bytes.stderr.as_deref(), Some("e1"));
+        Ok(())
+    }
+
+    #[test]
+    fn decoding_an_item_without_a_result_names_the_runner() {
+        let empty = SandboxExecResult { result: None }.encode_to_vec();
+        let err = decode(&empty).unwrap_err();
+        assert_eq!(err.to_string(), "SANDBOX stream item has no result");
     }
 }

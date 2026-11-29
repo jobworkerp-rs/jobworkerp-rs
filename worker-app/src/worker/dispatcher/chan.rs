@@ -3,6 +3,7 @@ use crate::worker::result_processor::{ResultProcessorImpl, UseResultProcessor};
 use crate::worker::runner::JobRunner;
 use crate::worker::runner::map::{RunnerFactoryWithPoolMap, UseRunnerPoolMap};
 use crate::worker::runner::result::RunnerResultHandler;
+use crate::worker::running_jobs::RUNNING_JOBS;
 use anyhow::Result;
 use app::app::runner::{RunnerApp, UseRunnerApp};
 use app::app::worker::{UseWorkerApp, WorkerApp};
@@ -210,6 +211,7 @@ pub trait ChanJobDispatcher:
         match val {
             Ok((job, load_only)) => {
                 let job_id = job.id;
+                let _running = RUNNING_JOBS.enter();
                 match self.process_job(job, load_only).await {
                     Ok(result) => Ok(result),
                     Err(e) => {

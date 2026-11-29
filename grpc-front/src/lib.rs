@@ -3,7 +3,9 @@ extern crate debug_stub_derive;
 
 pub mod front;
 pub mod proto;
+pub mod registration;
 pub mod service;
+pub mod shutdown;
 
 use anyhow::Result;
 use app::module::AppModule;
@@ -11,7 +13,11 @@ use command_utils::util::shutdown::ShutdownLock;
 use jobworkerp_base::{GRPC_ADDR, MAX_FRAME_SIZE, USE_WEB};
 use std::sync::Arc;
 
-pub async fn start_front_server(app_module: Arc<AppModule>, lock: ShutdownLock) -> Result<()> {
+pub async fn start_front_server(
+    app_module: Arc<AppModule>,
+    lock: ShutdownLock,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     let res = async {
         let grpc_web_origins = front::server::grpc_web_origins_from_env()?;
         front::server::start_server(
@@ -21,6 +27,7 @@ pub async fn start_front_server(app_module: Arc<AppModule>, lock: ShutdownLock) 
             *USE_WEB,
             grpc_web_origins,
             *MAX_FRAME_SIZE,
+            shutdown,
         )
         .await
     }

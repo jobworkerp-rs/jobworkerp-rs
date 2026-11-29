@@ -232,6 +232,8 @@ mod tests {
                     registered_at: now,
                     last_heartbeat: now,
                     rdb_status_index_recovery_version: 0,
+                    host_info: None,
+                    host_status: None,
                 },
             )
             .await

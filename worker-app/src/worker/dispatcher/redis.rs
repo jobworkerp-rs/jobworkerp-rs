@@ -4,6 +4,7 @@ use crate::worker::result_processor::{ResultProcessorImpl, UseResultProcessor};
 use crate::worker::runner::JobRunner;
 use crate::worker::runner::map::{RunnerFactoryWithPoolMap, UseRunnerPoolMap};
 use crate::worker::runner::result::RunnerResultHandler;
+use crate::worker::running_jobs::RUNNING_JOBS;
 use crate::worker::subscribe::UseSubscribeWorker;
 use anyhow::Result;
 use app::app::runner::{RunnerApp, UseRunnerApp};
@@ -185,6 +186,7 @@ pub trait RedisJobDispatcher:
             Ok(value) => match Self::deserialize_job_internal(&value[1]) {
                 Ok((job, load_only)) => {
                     let job_id = job.id;
+                    let _running = RUNNING_JOBS.enter();
                     match self.process_job(job, load_only).await {
                         Ok(result) => Ok(result),
                         Err(e) => {

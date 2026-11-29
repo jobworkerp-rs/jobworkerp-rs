@@ -7,6 +7,7 @@ use jobworkerp_base::{JOB_STATUS_CONFIG, WORKER_INSTANCE_CONFIG};
 use rand::RngExt;
 use std::sync::Arc;
 use tokio::sync::watch;
+use worker_app::worker::host::collect_host_info;
 use worker_app::worker::instance_registrar::WorkerInstanceRegistrar;
 use worker_app::worker::instance_session::WorkerInstanceSessionHandle;
 
@@ -105,6 +106,7 @@ impl WorkerInstanceManager {
             )
         });
 
+        let host_info = collect_host_info(&config.labels).await;
         let mut reg = WorkerInstanceRegistrar::new(
             instance_id,
             ip_address,
@@ -113,7 +115,8 @@ impl WorkerInstanceManager {
             repository,
             config,
             storage_type,
-        );
+        )
+        .with_host_info(host_info);
         if let Some(handle) = session.clone() {
             reg = reg.with_session(handle).with_rdb_status_recovery_protocol();
         }

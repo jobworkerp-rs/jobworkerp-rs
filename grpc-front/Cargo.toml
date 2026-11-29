@@ -25,7 +25,9 @@ async-stream = { workspace = true }
 debug_stub_derive = { workspace = true }
 dotenvy = { workspace = true }
 futures = { workspace = true }
+hostname = { workspace = true }
 prost = { workspace = true }
+rand = { workspace = true }
 regex = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
@@ -44,6 +46,7 @@ tracing = { workspace = true }
 test-utils = []
 
 [dev-dependencies]
+tempfile = { workspace = true }
 jobworkerp-base = { path = "../base", features = ["test-utils"] }
 tokio = { workspace = true }
 infra = { path = "../infra", features = ["test-utils"] }

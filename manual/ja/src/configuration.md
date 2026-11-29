@@ -64,6 +64,12 @@ MySQL は手動適用です。復旧用スキーマ追加前の既存 MySQL に�
 | | WORKER_INSTANCE_HEARTBEAT_INTERVAL_SEC | ハートビート間隔 | 30 |
 | | WORKER_INSTANCE_TIMEOUT_SEC | 非アクティブタイムアウト (Scalableモードのみ) | 90 |
 | | WORKER_INSTANCE_CLEANUP_INTERVAL_SEC | クリーンアップ間隔（秒） | 300 |
+| | WORKER_INSTANCE_LABELS | ホスト情報に付けるラベル（`key=value` をカンマで区切る）。ホスト情報（OS、CPU、メモリ、`nvidia-smi` で取る GPU、ディスク、実行ユーザー）は登録時に、ホスト状況（空きメモリ、負荷、ディスクの空き容量、実行中のジョブ数）は生存通知のたびに集め、`WorkerInstanceService` が両方を返す | （なし） |
+| **conductor への登録** | CONDUCTOR_URL | このノードを登録する jobworkerp-conductor の gRPC URL（grpc-front と all-in-one）。未設定なら登録しない。起動時に登録し、生存通知を送り、終了時に登録を解除する。conductor が止まっている間は再試行を続け、参加用トークンが拒否されたら止める。平文なので信頼できるネットワークの中で使う | （なし） |
+| | CONDUCTOR_JOIN_TOKEN / CONDUCTOR_JOIN_TOKEN_FILE | conductor と共有する参加用トークン（値か、値を書いたファイル）。CONDUCTOR_URL を設定したら必須。両方の設定はエラー | （なし） |
+| | CONDUCTOR_NODE_NAME | conductor でのノード名。scalable では必須 | hostname |
+| | CONDUCTOR_NODE_URL | conductor からこのノードに届く gRPC URL。scalable では必須 | `http://` + GRPC_ADDR（0.0.0.0 で待ち受けるときは検出した LAN の IPv4） |
+| | CONDUCTOR_NODE_DESCRIPTION | 登録で送る説明 | （なし） |
 | **一時ワーカー設定** | TEMP_WORKER_REAP_INTERVAL_SEC | 正常に終わらなかったジョブ（enqueue の失敗、ワーカープロセスの異常終了など）が残した一時ワーカーを削除する間隔（秒）。0 で無効。grpc-front、all-in-one、MCP サーバー、AG-UI サーバーで動く。ジョブがもう存在しないときは max(間隔, 300) 秒後に、ジョブの実行が timeout を過ぎたときは max(間隔, 300, WORKER_INSTANCE_TIMEOUT_SEC + 2 × WORKER_INSTANCE_CLEANUP_INTERVAL_SEC + 5) 秒後に削除する。後者は timeout 0 のジョブとストリーミングのジョブには適用しない | 600 |
 | **ワークフロー設定** | WORKFLOW_TASK_DEFAULT_TIMEOUT_SEC | `timeout` 未指定の run/call タスクに適用するデフォルトタイムアウト（秒）。タスクの期限と子ジョブの job timeout の両方に使われる。他の種類のタスクには適用されない | None（制限なし）。0 も制限なし |
 | | WORKFLOW_CHECKPOINT_EXPIRE_SEC | チェックポイント有効期限（秒） | None（制限なし）。dot.envでは86400を設定例として記載 |

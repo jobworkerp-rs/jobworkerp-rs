@@ -38,7 +38,7 @@ use super::{
     cancellation::CancelMonitoring,
     cancellation_helper::{CancelMonitoringHelper, UseCancelMonitoringHelper},
     exit_is_failure,
-    stream_collect::{CollectedOutput, ExecStreamEvent, STDERR, STDOUT, collect_exec_stream},
+    stream_collect::{STDERR, STDOUT, collect_exec_stream, exec_stream_codec},
 };
 use runtime::SandboxRuntime;
 
@@ -762,31 +762,13 @@ impl RunnerSpec for SandboxRunner {
     }
 }
 
-pub(crate) fn decode_stream_event(bytes: &[u8]) -> Result<ExecStreamEvent<SandboxExecExit>> {
-    match SandboxExecResult::decode(bytes)
-        .context("failed to decode a SANDBOX stream item")?
-        .result
-    {
-        Some(sandbox_exec_result::Result::Output(output)) => Ok(ExecStreamEvent::Output {
-            stream: output.stream,
-            data: output.data,
-        }),
-        Some(sandbox_exec_result::Result::Exit(exit)) => Ok(ExecStreamEvent::Exit(exit)),
-        None => Err(anyhow!("SANDBOX stream item has no result")),
-    }
-}
-
-pub(crate) fn encode_collected_result(
-    mut exit: SandboxExecExit,
-    output: CollectedOutput,
-) -> Vec<u8> {
-    exit.stdout = Some(output.stdout);
-    exit.stderr = Some(output.stderr);
-    SandboxExecResult {
-        result: Some(sandbox_exec_result::Result::Exit(exit)),
-    }
-    .encode_to_vec()
-}
+exec_stream_codec!(
+    pub(crate),
+    SandboxExecResult,
+    sandbox_exec_result,
+    SandboxExecExit,
+    "SANDBOX"
+);
 
 #[async_trait]
 impl RunnerTrait for SandboxRunner {

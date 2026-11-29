@@ -357,6 +357,8 @@ mod worker_instance_sharing_tests {
             registered_at: last_heartbeat,
             last_heartbeat,
             rdb_status_index_recovery_version: 0,
+            host_info: None,
+            host_status: None,
         }
     }
 
@@ -408,7 +410,7 @@ mod worker_instance_sharing_tests {
                 .upsert(&id, &instance_data(stale_heartbeat))
                 .await
                 .unwrap();
-            assert!(registrar.update_heartbeat(&id).await.unwrap());
+            assert!(registrar.update_heartbeat(&id, None).await.unwrap());
 
             let reader = module.worker_instance_repository();
             let heartbeat = reader

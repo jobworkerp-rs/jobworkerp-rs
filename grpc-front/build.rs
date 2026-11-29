@@ -24,5 +24,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .unwrap_or_else(|e| panic!("Failed to compile protos {e:?}"));
 
+    // Interfaces jobworkerp calls but does not serve stay out of the
+    // descriptor set the node's reflection publishes; listing them would
+    // advertise services the node does not implement.
+    tonic_prost_build::configure()
+        .compile_protos(
+            &["../proto/protobuf/jobworkerp_outbound/registry/v1/node_registration.proto"],
+            &["../proto/protobuf/"],
+        )
+        .unwrap_or_else(|e| panic!("Failed to compile the registration proto {e:?}"));
+
     Ok(())
 }

@@ -239,6 +239,24 @@ pub mod test {
     use once_cell::sync::Lazy;
     use std::sync::Arc;
 
+    /// Database settings for a jobworkerp binary that a test starts as a child
+    /// process. The child is built with the features of the test, so a
+    /// `mysql` build has to use the test MySQL, whose schema is prepared here
+    /// first. With SQLite the child creates its own file and needs nothing.
+    pub async fn rdb_env_for_child_process() -> Vec<(&'static str, String)> {
+        #[cfg(feature = "mysql")]
+        {
+            use infra_utils::infra::rdb::RdbConfigTrait;
+            use infra_utils::infra::test::{MYSQL_CONFIG, setup_test_rdb_from};
+            setup_test_rdb_from(concat!(env!("CARGO_MANIFEST_DIR"), "/sql/migrations/mysql")).await;
+            vec![("MYSQL_URL", MYSQL_CONFIG.rdb_url())]
+        }
+        #[cfg(not(feature = "mysql"))]
+        {
+            Vec::new()
+        }
+    }
+
     pub static JOB_QUEUE_CONFIG: Lazy<JobQueueConfig> = Lazy::new(|| JobQueueConfig {
         expire_job_result_seconds: 60,
         fetch_interval: 1000,

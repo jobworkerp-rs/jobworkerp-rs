@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 /// Configuration for Worker Instance Registry feature
 ///
 /// This feature enables worker instances to register themselves in a centralized
@@ -15,6 +17,7 @@
 /// - `WORKER_INSTANCE_HEARTBEAT_INTERVAL_SEC`: Heartbeat interval in seconds (default: 30)
 /// - `WORKER_INSTANCE_TIMEOUT_SEC`: Inactive timeout in seconds (default: 90, Scalable only)
 /// - `WORKER_INSTANCE_CLEANUP_INTERVAL_SEC`: Expired cleanup interval in seconds (default: 300, Scalable only)
+/// - `WORKER_INSTANCE_LABELS`: Labels reported with the host info, as `key=value,key2=value2`
 #[derive(Clone, Debug)]
 pub struct WorkerInstanceConfig {
     /// Enable instance registration feature
@@ -31,6 +34,9 @@ pub struct WorkerInstanceConfig {
 
     /// Settings for the optional RDB status-index based recovery path.
     pub rdb_status_recovery: RdbStatusRecoveryConfig,
+
+    /// Labels the operator attaches to this instance's host info
+    pub labels: BTreeMap<String, String>,
 }
 
 /// Settings that only affect recovery of jobs owned by a lost worker instance.
@@ -76,6 +82,7 @@ impl Default for WorkerInstanceConfig {
             timeout_sec: 90,
             cleanup_interval_sec: 300,
             rdb_status_recovery: RdbStatusRecoveryConfig::default(),
+            labels: BTreeMap::new(),
         }
     }
 }
@@ -133,6 +140,10 @@ impl WorkerInstanceConfig {
                     5,
                 ),
             },
+
+            labels: std::env::var("WORKER_INSTANCE_LABELS")
+                .map(|value| parse_labels(&value))
+                .unwrap_or_default(),
         }
     }
 
@@ -177,6 +188,26 @@ impl WorkerInstanceConfig {
     }
 }
 
+/// Parses `key=value,key2=value2`. A malformed entry is skipped with a
+/// warning instead of failing start-up: labels only help clients choose a
+/// host, so a typo must not keep the worker from running.
+pub fn parse_labels(value: &str) -> BTreeMap<String, String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| match entry.split_once('=') {
+            Some((key, value)) if !key.trim().is_empty() => {
+                Some((key.trim().to_string(), value.trim().to_string()))
+            }
+            _ => {
+                tracing::warn!("ignoring malformed WORKER_INSTANCE_LABELS entry: {entry:?}");
+                None
+            }
+        })
+        .collect()
+}
+
 fn env_bool(name: &str, default: bool) -> bool {
     std::env::var(name)
         .ok()
@@ -194,6 +225,24 @@ fn env_u64(name: &str, default: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_are_parsed_from_key_value_pairs() {
+        let labels = parse_labels(" role = gpu , zone=home,url=http://a?b=c ");
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels["role"], "gpu");
+        assert_eq!(labels["zone"], "home");
+        assert_eq!(labels["url"], "http://a?b=c", "only the first '=' splits");
+    }
+
+    #[test]
+    fn malformed_label_entries_are_skipped() {
+        let labels = parse_labels("role=gpu,,novalue,=orphan,empty=");
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels["role"], "gpu");
+        assert_eq!(labels["empty"], "");
+        assert!(parse_labels("").is_empty());
+    }
 
     #[test]
     fn test_default_config() {

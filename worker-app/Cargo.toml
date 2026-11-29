@@ -32,6 +32,7 @@ itertools = { workspace = true }
 #k8s-openapi = { version = "0.20", features = ["v1_26"] }
 #kube = { version = "0.86", features = ["runtime", "derive", "ws"] }
 lazy_static = { workspace = true }
+nix = { workspace = true }
 libloading = { workspace = true }
 num-derive = { workspace = true }
 num-traits = { workspace = true }
@@ -46,6 +47,7 @@ serde_json = { workspace = true }
 signal-hook = { workspace = true }
 signal-hook-tokio = { workspace = true }
 strum = { workspace = true }
+sysinfo = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }

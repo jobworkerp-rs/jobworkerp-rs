@@ -62,5 +62,14 @@ pub mod jobworkerp {
     }
 }
 
+/// Interfaces jobworkerp calls and other servers implement.
+pub mod jobworkerp_outbound {
+    pub mod registry {
+        pub mod v1 {
+            tonic::include_proto!("jobworkerp_outbound.registry.v1");
+        }
+    }
+}
+
 // for reflection
 pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("jobworkerp_descriptor");

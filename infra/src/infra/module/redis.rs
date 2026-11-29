@@ -272,7 +272,13 @@ pub mod test {
                     redis_pool.clone()
                 ))
                 .unwrap();
-            redis::cmd("FLUSHALL")
+            // FLUSHALL also writes the RDB file before answering when save
+            // points are configured (the default), which on a busy disk
+            // outlasts the response timeout. FLUSHDB does not save, the tests
+            // use only the connection's database, and ASYNC answers without
+            // waiting for a large keyspace to be freed.
+            redis::cmd("FLUSHDB")
+                .arg("ASYNC")
                 .query_async::<()>(&mut *rcon)
                 .await
                 .unwrap();
@@ -345,6 +351,51 @@ mod proxied_pool_tests {
                 .await?;
             assert_eq!(name, Some(proxied_blocking_client_name(&prefix)));
             Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::test::setup_test_redis_module;
+    use infra_utils::infra::test::{TEST_RUNTIME, setup_test_redis_pool};
+    use redis::AsyncCommands;
+
+    async fn changes_since_last_save(pool: &infra_utils::infra::redis::RedisPool) -> i64 {
+        let mut connection = pool.get().await.unwrap();
+        let info: String = redis::cmd("INFO")
+            .arg("persistence")
+            .query_async(&mut *connection)
+            .await
+            .unwrap();
+        info.lines()
+            .find_map(|line| line.strip_prefix("rdb_changes_since_last_save:"))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("INFO persistence reports rdb_changes_since_last_save")
+    }
+
+    /// The test Redis keeps the default save points, under which FLUSHALL also
+    /// writes the RDB file before it answers; on a busy CI disk that outlasts
+    /// the response timeout. Clearing the test data must not save.
+    #[test]
+    fn clearing_the_test_redis_does_not_write_a_snapshot() {
+        TEST_RUNTIME.block_on(async {
+            let pool = setup_test_redis_pool().await;
+            let mut connection = pool.get().await.unwrap();
+            let _: () = connection.set("flush-test:key", 1).await.unwrap();
+            drop(connection);
+            assert!(changes_since_last_save(pool).await > 0);
+
+            setup_test_redis_module().await;
+
+            let mut connection = pool.get().await.unwrap();
+            let left: Option<i64> = connection.get("flush-test:key").await.unwrap();
+            assert_eq!(left, None, "the test data is cleared");
+            drop(connection);
+            assert!(
+                changes_since_last_save(pool).await > 0,
+                "clearing the test data wrote a snapshot"
+            );
         })
     }
 }

@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::runner::client_feed::{TerminalInput, spawn_client_feed};
+use crate::runner::stream_collect::{ExecEvent, STDOUT};
 use crate::runner::terminal_session::TerminalSize;
 use crate::runner::{FeedData, sleep_until};
 
@@ -40,19 +41,8 @@ const KILL_ROUNDS: usize = 3;
 const KILL_ROUND_INTERVAL: Duration = Duration::from_millis(20);
 const READ_BUFFER_SIZE: usize = 8192;
 
-/// What happened in a session.
-#[derive(Debug)]
-pub(super) enum SessionEvent {
-    /// Raw terminal output.
-    Output(Vec<u8>),
-    Exited {
-        exit_code: Option<i32>,
-        max_memory_usage_kb: Option<u64>,
-    },
-    Cancelled,
-    TimedOut,
-    Failed(anyhow::Error),
-}
+/// What happened in a session; the exit also reports the peak memory use.
+pub(super) type SessionEvent = ExecEvent<Option<u64>>;
 
 /// The process to start.
 #[derive(Debug)]
@@ -123,7 +113,10 @@ pub(super) fn start(
                 read = reader.read(&mut buf), if output_open => read_wake(read),
             };
             match wake {
-                Wake::Output(n) => yield SessionEvent::Output(buf[..n].to_vec()),
+                Wake::Output(n) => yield SessionEvent::Output {
+                    stream: STDOUT,
+                    data: buf[..n].to_vec(),
+                },
                 Wake::Closed => output_open = false,
                 Wake::Exited(code) => break code,
                 Wake::Stop(event) => {
@@ -146,7 +139,10 @@ pub(super) fn start(
                 }
             };
             match wake {
-                Wake::Output(n) => yield SessionEvent::Output(buf[..n].to_vec()),
+                Wake::Output(n) => yield SessionEvent::Output {
+                    stream: STDOUT,
+                    data: buf[..n].to_vec(),
+                },
                 Wake::Closed | Wake::Exited(_) => output_open = false,
                 Wake::Stop(event) => {
                     session.stop().await;
@@ -161,7 +157,10 @@ pub(super) fn start(
             Some(memory) => Some(memory.finish().await),
             None => None,
         };
-        yield SessionEvent::Exited { exit_code, max_memory_usage_kb };
+        yield SessionEvent::Exited {
+            exit_code,
+            extra: max_memory_usage_kb,
+        };
     };
     Ok(events.boxed())
 }

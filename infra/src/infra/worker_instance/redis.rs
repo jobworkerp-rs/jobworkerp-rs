@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use infra_utils::infra::redis::RedisPool;
 use jobworkerp_base::error::JobWorkerError;
 use prost::Message;
-use proto::jobworkerp::data::{WorkerInstance, WorkerInstanceData, WorkerInstanceId};
+use proto::jobworkerp::data::{HostStatus, WorkerInstance, WorkerInstanceData, WorkerInstanceId};
 use redis::{AsyncCommands, cmd};
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -27,6 +27,9 @@ impl RedisWorkerInstanceRepository {
     // WORKER_INSTANCE hash because worker instances are deployed atomically.
     const REGISTRY_KEY: &'static str = "WORKER_INSTANCE_REGISTRY:{worker-instance}";
     const HEARTBEAT_KEY: &'static str = "WORKER_INSTANCE_HEARTBEAT:{worker-instance}";
+    // Host status changes with every heartbeat, while recovery compares the
+    // registry record byte for byte, so the status cannot live in the record.
+    const STATUS_KEY: &'static str = "WORKER_INSTANCE_STATUS:{worker-instance}";
 
     fn recovery_lock_key(id: i64) -> String {
         format!("WORKER_INSTANCE_RECOVERY_LOCK:{{worker-instance}}:{id}")
@@ -74,6 +77,28 @@ impl RedisWorkerInstanceRepository {
         }
         instance
     }
+
+    async fn status_value(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .redis_pool
+            .get()
+            .await?
+            .hget(Self::STATUS_KEY, id)
+            .await
+            .map_err(JobWorkerError::RedisError)?)
+    }
+
+    /// A status that cannot be decoded is dropped rather than failing the
+    /// read: it only describes load and is replaced by the next heartbeat.
+    fn with_status(mut instance: WorkerInstance, status: Option<&[u8]>) -> WorkerInstance {
+        if let (Some(data), Some(buf)) = (instance.data.as_mut(), status) {
+            match HostStatus::decode(buf) {
+                Ok(status) => data.host_status = Some(status),
+                Err(e) => tracing::warn!("ignoring an undecodable worker host status: {e}"),
+            }
+        }
+        instance
+    }
 }
 
 #[async_trait]
@@ -91,15 +116,19 @@ impl WorkerInstanceRepository for RedisWorkerInstanceRepository {
             local now = time[1] * 1000 + math.floor(time[2] / 1000)
             redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
             redis.call('HSET', KEYS[2], ARGV[1], now)
+            -- A new record starts without a status: one left by an earlier
+            -- registration under the same ID describes a different process.
+            redis.call('HDEL', KEYS[4], ARGV[1])
             return 1
         "#;
         let mut connection = self.redis_pool.get().await?;
         let result: i64 = cmd("EVAL")
             .arg(script)
-            .arg(3)
+            .arg(4)
             .arg(Self::REGISTRY_KEY)
             .arg(Self::HEARTBEAT_KEY)
             .arg(Self::recovery_lock_key(id.value))
+            .arg(Self::STATUS_KEY)
             .arg(id.value)
             .arg(Self::serialize(&instance)?)
             .query_async(&mut *connection)
@@ -120,23 +149,35 @@ impl WorkerInstanceRepository for RedisWorkerInstanceRepository {
         Ok(result == 0)
     }
 
-    async fn update_heartbeat(&self, id: &WorkerInstanceId) -> Result<bool> {
+    async fn update_heartbeat(
+        &self,
+        id: &WorkerInstanceId,
+        host_status: Option<&HostStatus>,
+    ) -> Result<bool> {
         let script = r#"
             if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return 0 end
             if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 0 then return 0 end
             if redis.call('EXISTS', KEYS[3]) == 1 then return -1 end
             local time = redis.call('TIME')
             redis.call('HSET', KEYS[2], ARGV[1], time[1] * 1000 + math.floor(time[2] / 1000))
+            if ARGV[2] == '1' then redis.call('HSET', KEYS[4], ARGV[1], ARGV[3]) end
             return 1
         "#;
+        let (has_status, status) = match host_status {
+            Some(status) => ("1", status.encode_to_vec()),
+            None => ("0", Vec::new()),
+        };
         let mut connection = self.redis_pool.get().await?;
         let result: i64 = cmd("EVAL")
             .arg(script)
-            .arg(3)
+            .arg(4)
             .arg(Self::REGISTRY_KEY)
             .arg(Self::HEARTBEAT_KEY)
             .arg(Self::recovery_lock_key(id.value))
+            .arg(Self::STATUS_KEY)
             .arg(id.value)
+            .arg(has_status)
+            .arg(status)
             .query_async(&mut *connection)
             .await
             .map_err(JobWorkerError::RedisError)?;
@@ -144,28 +185,25 @@ impl WorkerInstanceRepository for RedisWorkerInstanceRepository {
     }
 
     async fn delete(&self, id: &WorkerInstanceId) -> Result<bool> {
-        let deleted: i32 = self
-            .redis_pool
-            .get()
-            .await?
+        // The heartbeat and status go even without a record: an older
+        // worker's recovery removes the record but not the status it does not
+        // know about.
+        let mut connection = self.redis_pool.get().await?;
+        let (deleted,): (i32,) = redis::pipe()
+            .atomic()
             .hdel(Self::REGISTRY_KEY, id.value)
+            .hdel(Self::HEARTBEAT_KEY, id.value)
+            .ignore()
+            .hdel(Self::STATUS_KEY, id.value)
+            .ignore()
+            .query_async(&mut *connection)
             .await
             .map_err(JobWorkerError::RedisError)?;
-
         tracing::debug!(
             "delete worker instance from redis: id={}, deleted={}",
             id.value,
             deleted > 0
         );
-        if deleted > 0 {
-            let _: i32 = self
-                .redis_pool
-                .get()
-                .await?
-                .hdel(Self::HEARTBEAT_KEY, id.value)
-                .await
-                .map_err(JobWorkerError::RedisError)?;
-        }
         Ok(deleted > 0)
     }
 
@@ -179,10 +217,14 @@ impl WorkerInstanceRepository for RedisWorkerInstanceRepository {
             .map_err(JobWorkerError::RedisError)?;
 
         match data {
-            Some(buf) => Ok(Some(Self::with_heartbeat(
-                Self::deserialize(&buf)?,
-                self.heartbeat_value(id.value).await?,
-            ))),
+            Some(buf) => {
+                let instance = Self::with_heartbeat(
+                    Self::deserialize(&buf)?,
+                    self.heartbeat_value(id.value).await?,
+                );
+                let status = self.status_value(id.value).await?;
+                Ok(Some(Self::with_status(instance, status.as_deref())))
+            }
             None => Ok(None),
         }
     }
@@ -196,11 +238,21 @@ impl WorkerInstanceRepository for RedisWorkerInstanceRepository {
             .await
             .map_err(JobWorkerError::RedisError)?;
 
+        let statuses: BTreeMap<i64, Vec<u8>> = self
+            .redis_pool
+            .get()
+            .await?
+            .hgetall(Self::STATUS_KEY)
+            .await
+            .map_err(JobWorkerError::RedisError)?;
+
         let mut instances = Vec::with_capacity(all.len());
         for (id, buf) in all {
-            instances.push(Self::with_heartbeat(
-                Self::deserialize(&buf)?,
-                self.heartbeat_value(id).await?,
+            let instance =
+                Self::with_heartbeat(Self::deserialize(&buf)?, self.heartbeat_value(id).await?);
+            instances.push(Self::with_status(
+                instance,
+                statuses.get(&id).map(Vec::as_slice),
             ));
         }
         Ok(instances)
@@ -243,19 +295,9 @@ impl WorkerInstanceRepository for RedisWorkerInstanceRepository {
             return Ok(0);
         }
 
-        let mut conn = self.redis_pool.get().await?;
         let mut deleted = 0u32;
-
         for id in expired_ids {
-            let result: i32 = conn
-                .hdel(Self::REGISTRY_KEY, id)
-                .await
-                .map_err(JobWorkerError::RedisError)?;
-            if result > 0 {
-                let _: i32 = conn
-                    .hdel(Self::HEARTBEAT_KEY, id)
-                    .await
-                    .map_err(JobWorkerError::RedisError)?;
+            if self.delete(&WorkerInstanceId { value: id }).await? {
                 deleted += 1;
                 tracing::info!("deleted expired worker instance: id={}", id);
             }
@@ -322,14 +364,16 @@ impl WorkerInstanceRecoveryRepository for RedisWorkerInstanceRepository {
             if now - tonumber(heartbeat) < tonumber(ARGV[4]) then return 0 end
             redis.call('HDEL', KEYS[1], ARGV[1])
             redis.call('HDEL', KEYS[2], ARGV[1])
+            redis.call('HDEL', KEYS[3], ARGV[1])
             return 1
         "#;
         let mut connection = self.redis_pool.get().await?;
         let deleted: i64 = cmd("EVAL")
             .arg(script)
-            .arg(2)
+            .arg(3)
             .arg(Self::REGISTRY_KEY)
             .arg(Self::HEARTBEAT_KEY)
+            .arg(Self::STATUS_KEY)
             .arg(instance_id)
             .arg(&expired.registry_value)
             .arg(expired.observed_heartbeat_millis)
@@ -445,15 +489,17 @@ impl WorkerInstanceRecoveryRepository for RedisWorkerInstanceRepository {
             redis.call('HDEL', KEYS[1], ARGV[2])
             redis.call('HDEL', KEYS[2], ARGV[2])
             redis.call('DEL', KEYS[3])
+            redis.call('HDEL', KEYS[4], ARGV[2])
             return 1
         "#;
         let mut connection = self.redis_pool.get().await?;
         let deleted: i64 = cmd("EVAL")
             .arg(script)
-            .arg(3)
+            .arg(4)
             .arg(Self::REGISTRY_KEY)
             .arg(Self::HEARTBEAT_KEY)
             .arg(Self::recovery_lock_key(instance_id))
+            .arg(Self::STATUS_KEY)
             .arg(recovery_id)
             .arg(instance_id)
             .arg(&expired.registry_value)
@@ -471,6 +517,8 @@ mod tests {
     use super::*;
     use command_utils::util::datetime;
     use proto::jobworkerp::data::ChannelConfig;
+    #[cfg(feature = "test-utils")]
+    use proto::jobworkerp::data::{HostInfo, HostStatus};
 
     fn create_test_data(
         ip: &str,
@@ -492,6 +540,8 @@ mod tests {
             registered_at,
             last_heartbeat,
             rdb_status_index_recovery_version: 0,
+            host_info: None,
+            host_status: None,
         }
     }
 
@@ -581,7 +631,7 @@ mod tests {
             repo.upsert(&id, &data).await.unwrap();
 
             // Update heartbeat
-            let updated = repo.update_heartbeat(&id).await.unwrap();
+            let updated = repo.update_heartbeat(&id, None).await.unwrap();
             assert!(updated);
 
             // Verify heartbeat was updated
@@ -618,7 +668,7 @@ mod tests {
                     .await
                     .unwrap()
             );
-            assert!(!repo.update_heartbeat(&id).await.unwrap());
+            assert!(!repo.update_heartbeat(&id, None).await.unwrap());
             assert!(
                 !repo
                     .release_recovery_lock(id.value, "different-recovery")
@@ -661,12 +711,173 @@ mod tests {
             assert!(repo.find(&id).await.unwrap().is_none());
         }
 
+        async fn registry_value(repo: &RedisWorkerInstanceRepository, id: i64) -> Option<Vec<u8>> {
+            let mut connection = repo.redis_pool.get().await.unwrap();
+            connection
+                .hget(RedisWorkerInstanceRepository::REGISTRY_KEY, id)
+                .await
+                .unwrap()
+        }
+
+        async fn stored_status(repo: &RedisWorkerInstanceRepository, id: i64) -> Option<Vec<u8>> {
+            let mut connection = repo.redis_pool.get().await.unwrap();
+            connection
+                .hget(RedisWorkerInstanceRepository::STATUS_KEY, id)
+                .await
+                .unwrap()
+        }
+
+        async fn store_status(repo: &RedisWorkerInstanceRepository, id: i64, status: &HostStatus) {
+            let mut connection = repo.redis_pool.get().await.unwrap();
+            let _: usize = connection
+                .hset(
+                    RedisWorkerInstanceRepository::STATUS_KEY,
+                    id,
+                    status.encode_to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+
+        fn status(running_jobs: u32) -> HostStatus {
+            HostStatus {
+                memory_available_bytes: 2048,
+                running_jobs,
+                updated_at: datetime::now_millis(),
+                ..Default::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn host_status_is_kept_apart_from_the_registry_record() {
+            let repo = setup_repo().await;
+            cleanup_repo(&repo).await;
+            let id = WorkerInstanceId { value: 100050 };
+            let now = datetime::now_millis();
+            let mut data = create_test_data("192.168.1.50", None, vec![("default", 1)], now, now);
+            data.host_info = Some(HostInfo {
+                os_name: "Linux".to_string(),
+                cpu_cores: 8,
+                ..Default::default()
+            });
+            repo.upsert(&id, &data).await.unwrap();
+            let record = registry_value(&repo, id.value).await;
+
+            assert!(repo.update_heartbeat(&id, Some(&status(2))).await.unwrap());
+            assert!(repo.update_heartbeat(&id, Some(&status(5))).await.unwrap());
+            // A heartbeat without a status leaves the last one in place.
+            assert!(repo.update_heartbeat(&id, None).await.unwrap());
+
+            assert_eq!(registry_value(&repo, id.value).await, record);
+            let found = repo.find(&id).await.unwrap().unwrap().data.unwrap();
+            assert_eq!(found.host_info.unwrap().cpu_cores, 8);
+            assert_eq!(found.host_status.unwrap().running_jobs, 5);
+            let listed = repo.find_all().await.unwrap();
+            assert_eq!(
+                listed[0]
+                    .data
+                    .as_ref()
+                    .unwrap()
+                    .host_status
+                    .as_ref()
+                    .unwrap()
+                    .running_jobs,
+                5
+            );
+
+            assert!(repo.delete(&id).await.unwrap());
+            assert_eq!(stored_status(&repo, id.value).await, None);
+        }
+
+        #[tokio::test]
+        async fn a_new_registration_starts_without_a_status_left_from_before() {
+            let repo = setup_repo().await;
+            cleanup_repo(&repo).await;
+            let id = WorkerInstanceId { value: 100055 };
+            store_status(&repo, id.value, &status(9)).await;
+
+            let now = datetime::now_millis();
+            repo.upsert(
+                &id,
+                &create_test_data("192.168.1.55", None, vec![("default", 1)], now, now),
+            )
+            .await
+            .unwrap();
+            let found = repo.find(&id).await.unwrap().unwrap().data.unwrap();
+            assert_eq!(found.host_status, None);
+            cleanup_repo(&repo).await;
+        }
+
+        #[tokio::test]
+        async fn deleting_clears_a_status_left_without_its_record() {
+            let repo = setup_repo().await;
+            cleanup_repo(&repo).await;
+            let id = WorkerInstanceId { value: 100054 };
+            store_status(&repo, id.value, &status(1)).await;
+
+            assert!(!repo.delete(&id).await.unwrap(), "there was no record");
+            assert_eq!(stored_status(&repo, id.value).await, None);
+        }
+
+        #[tokio::test]
+        async fn host_status_does_not_block_recovery_and_goes_with_the_instance() {
+            let repo = setup_repo().await;
+            cleanup_repo(&repo).await;
+            let timeout_millis = 5_000;
+            let now = datetime::now_millis();
+            let ids = [100051, 100052, 100053].map(|value| WorkerInstanceId { value });
+            for id in &ids {
+                repo.upsert(
+                    id,
+                    &create_test_data("192.168.1.51", None, vec![("default", 1)], now, now),
+                )
+                .await
+                .unwrap();
+                assert!(repo.update_heartbeat(id, Some(&status(1))).await.unwrap());
+                set_heartbeat(&repo, id, now - 10_000).await;
+            }
+            let expired = repo
+                .find_expired_for_recovery(timeout_millis)
+                .await
+                .unwrap();
+            let observed = |id: &WorkerInstanceId| {
+                expired
+                    .iter()
+                    .find(|e| e.instance.id.as_ref() == Some(id))
+                    .unwrap()
+                    .clone()
+            };
+
+            assert!(
+                repo.delete_expired_observed(&observed(&ids[0]), timeout_millis)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(stored_status(&repo, ids[0].value).await, None);
+
+            let owned = observed(&ids[1]);
+            assert!(
+                repo.try_lock_expired(&owned, timeout_millis, "recovery-b", 30_000)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                repo.delete_expired_owned(&owned, timeout_millis, "recovery-b")
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(stored_status(&repo, ids[1].value).await, None);
+
+            assert_eq!(repo.delete_expired(timeout_millis).await.unwrap(), 1);
+            assert_eq!(stored_status(&repo, ids[2].value).await, None);
+        }
+
         #[tokio::test]
         async fn test_update_heartbeat_not_found() {
             let repo = setup_repo().await;
 
             let id = WorkerInstanceId { value: 999999 };
-            let updated = repo.update_heartbeat(&id).await.unwrap();
+            let updated = repo.update_heartbeat(&id, None).await.unwrap();
             assert!(!updated);
         }
 

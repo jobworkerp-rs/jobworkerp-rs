@@ -45,3 +45,8 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 grpc-utils = { path = "../modules/grpc-utils" }
 jobworkerp-base = { path = "../base", features = ["test-utils"] }
+grpc-front = { path = "../grpc-front", features = ["test-utils"] }
+infra = { path = "../infra", features = ["test-utils"] }
+infra-utils = { path = "../modules/infra-utils" }
+tokio = { workspace = true }
+tonic = { workspace = true }

@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use command_utils::util::datetime;
 use dashmap::DashMap;
-use proto::jobworkerp::data::{WorkerInstance, WorkerInstanceData, WorkerInstanceId};
+use proto::jobworkerp::data::{HostStatus, WorkerInstance, WorkerInstanceData, WorkerInstanceId};
 use std::sync::Arc;
 
 use super::WorkerInstanceRepository;
@@ -50,10 +50,17 @@ impl WorkerInstanceRepository for MemoryWorkerInstanceRepository {
         Ok(existed)
     }
 
-    async fn update_heartbeat(&self, id: &WorkerInstanceId) -> Result<bool> {
+    async fn update_heartbeat(
+        &self,
+        id: &WorkerInstanceId,
+        host_status: Option<&HostStatus>,
+    ) -> Result<bool> {
         if let Some(mut entry) = self.instances.get_mut(&id.value) {
             if let Some(ref mut data) = entry.value_mut().data {
                 data.last_heartbeat = datetime::now_millis();
+                if let Some(status) = host_status {
+                    data.host_status = Some(status.clone());
+                }
             }
             Ok(true)
         } else {
@@ -99,7 +106,7 @@ impl WorkerInstanceRepository for MemoryWorkerInstanceRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proto::jobworkerp::data::ChannelConfig;
+    use proto::jobworkerp::data::{ChannelConfig, HostStatus};
 
     fn create_test_data() -> WorkerInstanceData {
         WorkerInstanceData {
@@ -118,6 +125,8 @@ mod tests {
             registered_at: datetime::now_millis(),
             last_heartbeat: datetime::now_millis(),
             rdb_status_index_recovery_version: 0,
+            host_info: None,
+            host_status: None,
         }
     }
 
@@ -154,7 +163,7 @@ mod tests {
         repo.upsert(&id, &data).await.unwrap();
 
         // Update heartbeat
-        let updated = repo.update_heartbeat(&id).await.unwrap();
+        let updated = repo.update_heartbeat(&id, None).await.unwrap();
         assert!(updated);
 
         // Verify heartbeat was updated
@@ -163,11 +172,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_heartbeat_with_status_is_read_back_and_kept_by_one_without() {
+        let repo = MemoryWorkerInstanceRepository::new();
+        let id = WorkerInstanceId { value: 12345 };
+        repo.upsert(&id, &create_test_data()).await.unwrap();
+        let status = HostStatus {
+            memory_available_bytes: 1024,
+            running_jobs: 3,
+            updated_at: 42,
+            ..Default::default()
+        };
+
+        assert!(repo.update_heartbeat(&id, Some(&status)).await.unwrap());
+        let found = repo.find(&id).await.unwrap().unwrap();
+        assert_eq!(found.data.unwrap().host_status, Some(status.clone()));
+
+        assert!(repo.update_heartbeat(&id, None).await.unwrap());
+        let found = repo.find(&id).await.unwrap().unwrap();
+        assert_eq!(found.data.unwrap().host_status, Some(status));
+
+        repo.delete(&id).await.unwrap();
+        assert!(!repo.update_heartbeat(&id, None).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_update_heartbeat_not_found() {
         let repo = MemoryWorkerInstanceRepository::new();
         let id = WorkerInstanceId { value: 99999 };
 
-        let updated = repo.update_heartbeat(&id).await.unwrap();
+        let updated = repo.update_heartbeat(&id, None).await.unwrap();
         assert!(!updated);
     }
 
@@ -262,6 +295,8 @@ mod tests {
             registered_at: datetime::now_millis(),
             last_heartbeat: datetime::now_millis(),
             rdb_status_index_recovery_version: 0,
+            host_info: None,
+            host_status: None,
         };
         repo.upsert(&id2, &data2).await.unwrap();
 

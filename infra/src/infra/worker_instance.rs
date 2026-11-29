@@ -3,7 +3,7 @@ pub mod redis;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use proto::jobworkerp::data::{WorkerInstance, WorkerInstanceData, WorkerInstanceId};
+use proto::jobworkerp::data::{HostStatus, WorkerInstance, WorkerInstanceData, WorkerInstanceId};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,12 +29,19 @@ pub trait WorkerInstanceRepository: Send + Sync + std::fmt::Debug + 'static {
     /// - `Ok(false)` if created (new)
     async fn upsert(&self, id: &WorkerInstanceId, data: &WorkerInstanceData) -> Result<bool>;
 
-    /// Update heartbeat timestamp
+    /// Update heartbeat timestamp, and the host status when one is given
+    ///
+    /// The host status is kept apart from the registration record and merged
+    /// into `WorkerInstanceData` when read; `None` keeps the last one stored.
     ///
     /// # Returns
     /// - `Ok(true)` if updated successfully
     /// - `Ok(false)` if instance not found
-    async fn update_heartbeat(&self, id: &WorkerInstanceId) -> Result<bool>;
+    async fn update_heartbeat(
+        &self,
+        id: &WorkerInstanceId,
+        host_status: Option<&HostStatus>,
+    ) -> Result<bool>;
 
     /// Delete instance information
     ///

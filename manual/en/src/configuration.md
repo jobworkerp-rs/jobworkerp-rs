@@ -63,6 +63,12 @@ before upgrading an existing database.
 | | WORKER_INSTANCE_HEARTBEAT_INTERVAL_SEC | Heartbeat interval | 30 |
 | | WORKER_INSTANCE_TIMEOUT_SEC | Inactive timeout (Scalable only) | 90 |
 | | WORKER_INSTANCE_CLEANUP_INTERVAL_SEC | Cleanup interval (seconds) | 300 |
+| | WORKER_INSTANCE_LABELS | Labels reported with the host info, as `key=value` pairs separated by commas. The host info (OS, CPU, memory, GPU via `nvidia-smi`, disks, run user) is collected at registration and the host status (free memory, load, free disk space, running jobs) with each heartbeat; `WorkerInstanceService` returns both | (none) |
+| **Conductor Registration** | CONDUCTOR_URL | gRPC URL of a jobworkerp-conductor to register this node with (grpc-front and all-in-one). Unset: no registration. The node registers on start, sends heartbeats, unregisters on shutdown, and keeps retrying while the conductor is down; a rejected join token stops it. Plain text: use it on a trusted network | (none) |
+| | CONDUCTOR_JOIN_TOKEN / CONDUCTOR_JOIN_TOKEN_FILE | Join token shared with the conductor, as a value or a file holding it. Required with CONDUCTOR_URL; setting both is an error | (none) |
+| | CONDUCTOR_NODE_NAME | Node name in the conductor. Required for scalable storage | hostname |
+| | CONDUCTOR_NODE_URL | gRPC URL the conductor uses to reach this node. Required for scalable storage | `http://` + GRPC_ADDR (the detected LAN IPv4 when it listens on 0.0.0.0) |
+| | CONDUCTOR_NODE_DESCRIPTION | Description sent with the registration | (none) |
 | **Temporary Worker Settings** | TEMP_WORKER_REAP_INTERVAL_SEC | Interval (seconds) to remove temporary workers left behind by jobs that did not finish normally (e.g. a failed enqueue or a crashed worker process). 0 disables it. Runs in grpc-front, all-in-one, the MCP servers and the AG-UI servers. A temporary worker is removed when its job no longer exists, after max(interval, 300) seconds, or when its job has run past its timeout by max(interval, 300, WORKER_INSTANCE_TIMEOUT_SEC + 2 × WORKER_INSTANCE_CLEANUP_INTERVAL_SEC + 5) seconds; the latter does not apply to jobs with timeout 0 or streaming jobs | 600 |
 | **Workflow Settings** | WORKFLOW_TASK_DEFAULT_TIMEOUT_SEC | Default timeout (seconds) for run/call tasks without their own `timeout`; used for both the task deadline and the child job timeout. Never applied to other task kinds | None (no limit). 0 also means no limit |
 | | WORKFLOW_CHECKPOINT_EXPIRE_SEC | Checkpoint expiration (seconds) | None (no limit). dot.env uses 86400 as example |

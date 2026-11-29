@@ -1,0 +1,113 @@
+syntax = "proto3";
+
+package jobworkerp_outbound.registry.v1;
+
+// # Node Registration Service
+// jobworkerp calls this and other servers implement it (see the README of
+// jobworkerp_outbound). Served by a registry of jobworkerp nodes such as
+// jobworkerp-conductor, and
+// called by a jobworkerp node (the process serving the gRPC API) so that the
+// registry learns about the node without manual setup.
+//
+// A node is identified by its name. Several processes may register the same
+// node (replicas of the gRPC front of a scalable node); each one sends its own
+// registrar_id, so the registry can tell when the last of them is gone.
+//
+// Every request carries the join token shared by the registry and its nodes.
+// A wrong token is answered with UNAUTHENTICATED, on which a node stops
+// retrying.
+//
+// A registration the registry refuses for any other reason is answered with
+// FAILED_PRECONDITION (for example, the name belongs to a node the registry
+// did not get by self-registration, or a live registrar holds the name with
+// another URL). Such a refusal may clear later, so a node keeps retrying with
+// backoff.
+service NodeRegistrationService {
+  // Registers the node, or adds this registrar to an already registered node.
+  // Registering again with the same name and URL has no further effect.
+  rpc Register(RegisterNodeRequest) returns (RegisterNodeResponse);
+
+  // Tells the registry that this registrar is alive.
+  rpc Heartbeat(NodeHeartbeatRequest) returns (NodeHeartbeatResponse);
+
+  // Removes this registrar from the node when it shuts down.
+  rpc Unregister(UnregisterNodeRequest) returns (UnregisterNodeResponse);
+}
+
+// # Node Kind
+enum NodeKind {
+  NODE_KIND_UNSPECIFIED = 0;
+  // One process runs the gRPC API and the worker (all-in-one)
+  NODE_KIND_STANDALONE = 1;
+  // GRPC fronts and workers share Redis and an RDB
+  NODE_KIND_SCALABLE = 2;
+}
+
+message RegisterNodeRequest {
+  // # Name
+  // Unique name of the node in the registry
+  string name = 1;
+
+  // # URL
+  // gRPC URL the registry uses to reach the node (e.g., "http://192.168.1.10:9000").
+  // The scheme tells whether TLS is used.
+  string url = 2;
+
+  // # Kind
+  NodeKind kind = 3;
+
+  // # Version
+  // jobworkerp version of the node
+  string version = 4;
+
+  // # Description
+  optional string description = 5;
+
+  // # Registrar ID
+  // Identifies the registering process; new for each process start
+  string registrar_id = 6;
+
+  // # Join Token
+  // Shared secret the registry accepts nodes with
+  string join_token = 7;
+}
+
+message RegisterNodeResponse {
+  // # Heartbeat Interval
+  // Seconds between heartbeats the registry expects; nodes use at most 3600.
+  // The first heartbeat follows one interval after registering, so the
+  // registry should take a registrar as gone only after it has missed
+  // several heartbeats (at least three intervals).
+  uint32 heartbeat_interval_sec = 1;
+}
+
+message NodeHeartbeatRequest {
+  // # Name
+  // Name the node registered with
+  string name = 1;
+  // # Registrar ID
+  // ID the registrar registered with
+  string registrar_id = 2;
+  // # Join Token
+  string join_token = 3;
+}
+
+message NodeHeartbeatResponse {
+  // # Registered
+  // False when the registry no longer knows this registrar; the node then
+  // registers again
+  bool registered = 1;
+}
+
+message UnregisterNodeRequest {
+  // # Name
+  // Name the node registered with
+  string name = 1;
+  // # Registrar ID
+  // ID the registrar registered with
+  string registrar_id = 2;
+  // # Join Token
+  string join_token = 3;
+}
+
+message UnregisterNodeResponse {}

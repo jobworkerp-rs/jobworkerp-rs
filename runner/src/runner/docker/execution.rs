@@ -16,14 +16,13 @@ use command_utils::util::datetime;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use jobworkerp_base::error::JobWorkerError;
-use prost::bytes::Bytes;
 use proto::jobworkerp::data::ResultOutputItem;
 use tokio::io::AsyncWrite;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::exec_slot::ExecSlot;
-use super::result;
+use super::result::{self, DockerEvent};
 use crate::jobworkerp::runner::{DockerArgs, DockerResult};
 use crate::runner::FeedData;
 use crate::runner::client_feed::{TerminalInput, spawn_client_feed};
@@ -32,26 +31,6 @@ use crate::runner::stream_collect::{STDERR, STDOUT};
 
 pub(super) type OutputStream =
     Pin<Box<dyn Stream<Item = std::result::Result<LogOutput, bollard::errors::Error>> + Send>>;
-
-/// Output and termination of a started process.
-#[derive(Debug)]
-pub(super) enum DockerEvent {
-    Output {
-        stream: &'static str,
-        data: Bytes,
-    },
-    /// The process exited; a run-mode container has already been removed.
-    Exited {
-        exit_code: Option<i32>,
-    },
-    /// The cancellation token fired; the process is being stopped.
-    Cancelled,
-    /// The overall time limit passed; the process is being stopped.
-    TimedOut,
-    /// The output stream broke (the process is being stopped) or cleaning up
-    /// after the exit failed.
-    Failed(anyhow::Error),
-}
 
 /// Values reported with the result of an execution.
 #[derive(Debug, Clone)]
@@ -370,7 +349,7 @@ impl StartedExecution {
                 }
                 None => {
                     yield match target.finish().await {
-                        Ok(exit_code) => DockerEvent::Exited { exit_code },
+                        Ok(exit_code) => DockerEvent::Exited { exit_code, extra: () },
                         Err(e) => DockerEvent::Failed(e),
                     };
                 }
@@ -392,7 +371,10 @@ fn output_event(log: LogOutput) -> Option<DockerEvent> {
         LogOutput::StdErr { message } => (STDERR, message),
         LogOutput::StdIn { .. } => return None,
     };
-    Some(DockerEvent::Output { stream, data })
+    Some(DockerEvent::Output {
+        stream,
+        data: data.into(),
+    })
 }
 
 #[cfg(test)]
@@ -455,7 +437,13 @@ mod tests {
         let events: Vec<_> = events.collect().await;
 
         assert!(
-            matches!(events[..], [DockerEvent::Exited { exit_code: None }]),
+            matches!(
+                events[..],
+                [DockerEvent::Exited {
+                    exit_code: None,
+                    ..
+                }]
+            ),
             "{events:?}"
         );
         assert!(!slot.restarts_before_next_exec().await);

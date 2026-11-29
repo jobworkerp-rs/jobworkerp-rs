@@ -6,6 +6,7 @@ use crate::worker::runner::JobRunner;
 use crate::worker::runner::map::RunnerFactoryWithPoolMap;
 use crate::worker::runner::map::UseRunnerPoolMap;
 use crate::worker::runner::result::RunnerResultHandler;
+use crate::worker::running_jobs::RUNNING_JOBS;
 use anyhow::Result;
 use app::app::UseWorkerConfig;
 use app::app::WorkerConfig;
@@ -412,6 +413,7 @@ pub trait RdbJobDispatcher:
                         )
                         .into());
                     }
+                    let _running = RUNNING_JOBS.enter();
                     let mut res = self.run_job(&runner_data, &wid, &w, job).await;
                     super::ensure_job_result_id(self.id_generator(), &mut res.0)?;
                     tracing::debug!(

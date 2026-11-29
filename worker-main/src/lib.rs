@@ -163,6 +163,11 @@ pub async fn boot_all_in_one() -> Result<()> {
         ProcessRole::AllInOne,
         shutdown_recv.clone(),
     );
+    // Registers this node with a conductor when CONDUCTOR_URL is set.
+    let registrar = grpc_front::registration::NodeRegistrar::spawn_from_env(
+        app_module.config_module.storage_type(),
+        shutdown_recv.clone(),
+    );
 
     let runner_factory = Arc::new(RunnerFactory::new(
         app_module.clone(),
@@ -265,6 +270,10 @@ pub async fn boot_all_in_one() -> Result<()> {
     if let Err(e) = instance_manager.shutdown().await {
         tracing::warn!("Failed to shutdown instance manager: {}", e);
     }
+    // Sends the unregister, so the conductor sees the node leave at once.
+    if let Some(registrar) = registrar {
+        registrar.join().await;
+    }
 
     // Wait for all locks to be released with timeout
     tracing::info!("waiting shutdown signal (with timeout)");
@@ -333,6 +342,11 @@ pub async fn boot_all_in_one_mcp() -> Result<()> {
     let background_tasks = BackgroundTasks::spawn(
         app_module.clone(),
         ProcessRole::AllInOne,
+        shutdown_recv.clone(),
+    );
+    // Registers this node with a conductor when CONDUCTOR_URL is set.
+    let registrar = grpc_front::registration::NodeRegistrar::spawn_from_env(
+        app_module.config_module.storage_type(),
         shutdown_recv.clone(),
     );
 
@@ -467,6 +481,10 @@ pub async fn boot_all_in_one_mcp() -> Result<()> {
     // Unregister worker instance
     if let Err(e) = instance_manager.shutdown().await {
         tracing::warn!("Failed to shutdown instance manager: {}", e);
+    }
+    // Sends the unregister, so the conductor sees the node leave at once.
+    if let Some(registrar) = registrar {
+        registrar.join().await;
     }
 
     // Wait for all locks to be released with timeout

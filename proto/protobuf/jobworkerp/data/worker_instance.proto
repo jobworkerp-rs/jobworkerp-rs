@@ -49,6 +49,123 @@ message WorkerInstanceData {
   // # RDB Status Index Recovery Protocol Version
   // Zero means this instance does not participate in RDB status-index recovery.
   uint32 rdb_status_index_recovery_version = 6;
+
+  // # Host Info
+  // Static description of the host, collected once when the instance registers
+  optional HostInfo host_info = 7;
+
+  // # Host Status
+  // Changing state of the host, refreshed with each heartbeat.
+  // Unset until the first heartbeat after registration. A heartbeat that
+  // could not collect it keeps the previous one, so judge its freshness by
+  // its updated_at, not by last_heartbeat.
+  optional HostStatus host_status = 8;
+}
+
+// # GPU Info
+message GpuInfo {
+  // # Name
+  // Model name reported by the driver (e.g., "NVIDIA GeForce RTX 4090")
+  string name = 1;
+
+  // # Memory Total Bytes
+  // Video memory, if the driver reports it
+  optional uint64 memory_total_bytes = 2;
+}
+
+// # Disk Info
+message DiskInfo {
+  // # Mount Point
+  string mount_point = 1;
+
+  // # File System
+  // File system type (e.g., "ext4", "btrfs", "apfs")
+  string file_system = 2;
+
+  // # Kind
+  // "ssd", "hdd", or "unknown"
+  string kind = 3;
+
+  // # Total Bytes
+  uint64 total_bytes = 4;
+}
+
+// # Host Info
+// What the host is, so that a client can choose where to run a job
+message HostInfo {
+  // # OS Name
+  // Distribution or product name (e.g., "Ubuntu", "Darwin")
+  string os_name = 1;
+
+  // # OS Version
+  string os_version = 2;
+
+  // # Kernel Version
+  string kernel_version = 3;
+
+  // # Architecture
+  // CPU architecture (e.g., "x86_64", "aarch64")
+  string arch = 4;
+
+  // # CPU Model
+  string cpu_model = 5;
+
+  // # CPU Cores
+  // Number of logical CPUs
+  uint32 cpu_cores = 6;
+
+  // # Memory Total Bytes
+  uint64 memory_total_bytes = 7;
+
+  // # GPUs
+  // Empty when no supported GPU is found
+  repeated GpuInfo gpus = 8;
+
+  // # Disks
+  // Physical file systems only; pseudo and duplicate mounts are left out
+  repeated DiskInfo disks = 9;
+
+  // # Run User
+  // User the worker process runs as
+  string run_user = 10;
+
+  // # Run As Root
+  bool run_as_root = 11;
+
+  // # Labels
+  // Labels the operator attached (WORKER_INSTANCE_LABELS)
+  map<string, string> labels = 12;
+}
+
+// # Disk Usage
+message DiskUsage {
+  // # Mount Point
+  string mount_point = 1;
+
+  // # Available Bytes
+  uint64 available_bytes = 2;
+}
+
+// # Host Status
+// How busy the host is now
+message HostStatus {
+  // # Memory Available Bytes
+  uint64 memory_available_bytes = 1;
+
+  // # Load Average 1m
+  // One-minute load average; zero where the platform has none
+  double load_average_1m = 2;
+
+  // # Disks
+  repeated DiskUsage disks = 3;
+
+  // # Running Jobs
+  // Jobs this instance is executing now
+  uint32 running_jobs = 4;
+
+  // # Updated At
+  // When this status was collected (Unix timestamp in milliseconds)
+  int64 updated_at = 5;
 }
 
 // # Worker Instance

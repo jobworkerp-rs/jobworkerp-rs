@@ -50,6 +50,8 @@ pub fn grpc_web_origins_from_env() -> Result<GrpcWebCorsOrigins> {
     Ok(origins)
 }
 
+/// Serves until `shutdown` turns true. The caller owns the signal handling,
+/// so SIGTERM stops the server just like SIGINT.
 pub async fn start_server(
     app_module: Arc<AppModule>,
     lock: ShutdownLock,
@@ -57,18 +59,13 @@ pub async fn start_server(
     use_web: bool,
     grpc_web_origins: GrpcWebCorsOrigins,
     max_frame_size: Option<u32>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => {
-                tracing::info!("received ctrl_c");
-                let _ = tx.send(()).inspect_err(|e| {
-                    tracing::error!("failed to send shutdown signal: {:?}", e);
-                });
-            }
-            Err(e) => tracing::error!("failed to listen for ctrl_c: {:?}", e),
-        }
+        crate::shutdown::wait_for_shutdown(&mut shutdown).await;
+        tracing::info!("shutting down the gRPC server");
+        let _ = tx.send(());
     });
 
     let result = start_server_with_shutdown(

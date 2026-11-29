@@ -9,16 +9,22 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use jobworkerp_base::error::JobWorkerError;
 use prost::Message;
-use proto::jobworkerp::data::{ResultOutputItem, StreamErrorCode, result_output_item::Item};
+use proto::jobworkerp::data::ResultOutputItem;
+#[cfg(test)]
+use proto::jobworkerp::data::{StreamErrorCode, result_output_item::Item};
 
 use super::RUNNER_NAME;
-use super::execution::{DockerEvent, ExecutionContext};
+use super::execution::ExecutionContext;
 use crate::jobworkerp::runner::{
     DockerArgs, DockerResult, DockerStreamExit, DockerStreamOutput, DockerStreamResult,
     docker_stream_result,
 };
 use crate::runner::exit_is_failure;
-use crate::runner::stream_collect::{CollectedOutput, ExecStreamEvent, STDERR, into_utf8_lossy};
+use crate::runner::stream_collect::{
+    ExecEvent, STDERR, exec_events_to_items, exec_stream_codec, into_utf8_lossy,
+};
+
+pub(super) type DockerEvent = ExecEvent<()>;
 
 fn exit_is_error(args: &DockerArgs, exit_code: Option<i32>) -> bool {
     exit_is_failure(
@@ -45,7 +51,7 @@ pub(super) async fn collect_run_result(
                     stdout.extend_from_slice(&data);
                 }
             }
-            DockerEvent::Exited { exit_code } => {
+            DockerEvent::Exited { exit_code, .. } => {
                 if exit_is_error(args, exit_code) {
                     return Err(JobWorkerError::RuntimeError(format!(
                         "{subject} exited with code {exit_code:?}. stderr: {}",
@@ -82,104 +88,49 @@ pub(super) async fn collect_run_result(
 
 /// Converts the events of `run_stream` into streamed result items ending with an End.
 pub(super) fn into_result_items(
-    mut events: BoxStream<'static, DockerEvent>,
+    events: BoxStream<'static, DockerEvent>,
     args: DockerArgs,
     context: ExecutionContext,
     metadata: HashMap<String, String>,
 ) -> BoxStream<'static, ResultOutputItem> {
-    async_stream::stream! {
-        let subject = context.subject;
-        while let Some(event) = events.next().await {
-            match event {
-                DockerEvent::Output { stream, data } => {
-                    yield data_item(docker_stream_result::Result::Output(DockerStreamOutput {
-                        stream: stream.to_string(),
-                        data: data.into(),
-                    }));
-                }
-                DockerEvent::Exited { exit_code } => {
-                    yield data_item(docker_stream_result::Result::Exit(DockerStreamExit {
-                        exit_code,
-                        execution_time_ms: context.clock.elapsed_ms(),
-                        container_id: context.container_id.clone(),
-                        started_at: context.clock.started_at,
-                        stdout: None,
-                        stderr: None,
-                    }));
-                    yield if exit_is_error(&args, exit_code) {
-                        error_end(
-                            metadata,
-                            StreamErrorCode::ExecutionFailed,
-                            &format!("{subject} exited with code {exit_code:?}"),
-                        )
-                    } else {
-                        proto::stream_error::normal_end_item(metadata)
-                    };
-                    return;
-                }
-                DockerEvent::Cancelled => {
-                    let message = format!("{subject} execution was cancelled");
-                    yield error_end(metadata, StreamErrorCode::Cancelled, &message);
-                    return;
-                }
-                DockerEvent::TimedOut => {
-                    let message = format!("{subject} exceeded its stream time limit");
-                    yield error_end(metadata, StreamErrorCode::Timeout, &message);
-                    return;
-                }
-                DockerEvent::Failed(e) => {
-                    yield error_end(metadata, StreamErrorCode::ExecutionFailed, &format!("{e:#}"));
-                    return;
-                }
-            }
-        }
-        let message = format!("{subject} output ended without an exit");
-        yield error_end(metadata, StreamErrorCode::ExecutionFailed, &message);
-    }
-    .boxed()
-}
-
-fn data_item(result: docker_stream_result::Result) -> ResultOutputItem {
-    ResultOutputItem {
-        item: Some(Item::Data(
+    exec_events_to_items(
+        RUNNER_NAME,
+        context.subject.to_string(),
+        events,
+        metadata,
+        move |exit_code| exit_is_error(&args, exit_code),
+        |stream, data| {
             DockerStreamResult {
-                result: Some(result),
+                result: Some(docker_stream_result::Result::Output(DockerStreamOutput {
+                    stream: stream.to_string(),
+                    data,
+                })),
             }
-            .encode_to_vec(),
-        )),
-    }
+            .encode_to_vec()
+        },
+        move |exit_code, ()| {
+            DockerStreamResult {
+                result: Some(docker_stream_result::Result::Exit(DockerStreamExit {
+                    exit_code,
+                    execution_time_ms: context.clock.elapsed_ms(),
+                    container_id: context.container_id.clone(),
+                    started_at: context.clock.started_at,
+                    stdout: None,
+                    stderr: None,
+                })),
+            }
+            .encode_to_vec()
+        },
+    )
 }
 
-fn error_end(
-    metadata: HashMap<String, String>,
-    code: StreamErrorCode,
-    message: &str,
-) -> ResultOutputItem {
-    proto::stream_error::error_end_item(metadata, code, message, RUNNER_NAME)
-}
-
-pub(super) fn decode_stream_event(bytes: &[u8]) -> Result<ExecStreamEvent<DockerStreamExit>> {
-    match DockerStreamResult::decode(bytes)?.result {
-        Some(docker_stream_result::Result::Output(output)) => Ok(ExecStreamEvent::Output {
-            stream: output.stream,
-            data: output.data,
-        }),
-        Some(docker_stream_result::Result::Exit(exit)) => Ok(ExecStreamEvent::Exit(exit)),
-        None => Err(anyhow!("DOCKER stream item has no result")),
-    }
-}
-
-pub(super) fn encode_collected_result(
-    mut exit: DockerStreamExit,
-    output: CollectedOutput,
-) -> Vec<u8> {
-    exit.stdout = Some(output.stdout);
-    exit.stderr = Some(output.stderr);
-    DockerStreamResult {
-        result: Some(docker_stream_result::Result::Exit(exit)),
-    }
-    .encode_to_vec()
-}
+exec_stream_codec!(
+    pub(super),
+    DockerStreamResult,
+    docker_stream_result,
+    DockerStreamExit,
+    "DOCKER"
+);
 
 #[cfg(test)]
 mod tests {
@@ -204,7 +155,7 @@ mod tests {
     fn output(stream: &'static str, data: &str) -> DockerEvent {
         DockerEvent::Output {
             stream,
-            data: data.as_bytes().to_vec().into(),
+            data: data.as_bytes().to_vec(),
         }
     }
 
@@ -255,7 +206,10 @@ mod tests {
                 output(STDOUT, "a"),
                 output(STDERR, "e"),
                 output(STDOUT, "b"),
-                DockerEvent::Exited { exit_code: Some(3) },
+                DockerEvent::Exited {
+                    exit_code: Some(3),
+                    extra: (),
+                },
             ]),
             &DockerArgs::default(),
             &context("Docker container"),
@@ -274,7 +228,10 @@ mod tests {
         let error = collect_run_result(
             events(vec![
                 output(STDERR, "boom"),
-                DockerEvent::Exited { exit_code: Some(2) },
+                DockerEvent::Exited {
+                    exit_code: Some(2),
+                    extra: (),
+                },
             ]),
             &treat_nonzero(vec![]),
             &context("Docker exec"),
@@ -320,7 +277,10 @@ mod tests {
             events(vec![
                 output(STDOUT, "a"),
                 output(STDERR, "e"),
-                DockerEvent::Exited { exit_code: Some(0) },
+                DockerEvent::Exited {
+                    exit_code: Some(0),
+                    extra: (),
+                },
             ]),
             DockerArgs::default(),
             context("Docker container"),
@@ -369,7 +329,10 @@ mod tests {
 
         // A non-zero exit treated as an error still reports the exit first.
         let items: Vec<_> = into_result_items(
-            events(vec![DockerEvent::Exited { exit_code: Some(2) }]),
+            events(vec![DockerEvent::Exited {
+                exit_code: Some(2),
+                extra: (),
+            }]),
             treat_nonzero(vec![]),
             context("Docker container"),
             HashMap::new(),
@@ -394,7 +357,10 @@ mod tests {
                 output(STDOUT, "line1\n"),
                 output(STDERR, "warn\n"),
                 output(STDOUT, "line2\n"),
-                DockerEvent::Exited { exit_code: Some(0) },
+                DockerEvent::Exited {
+                    exit_code: Some(0),
+                    extra: (),
+                },
             ]),
             DockerArgs::default(),
             context("Docker container"),

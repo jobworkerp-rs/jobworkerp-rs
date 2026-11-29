@@ -44,8 +44,15 @@ async fn main() -> Result<()> {
     app_module.on_start_front().await?;
 
     // The periodic tasks of this process (see app::module::background).
-    let background_tasks =
-        BackgroundTasks::spawn(app_module.clone(), ProcessRole::Front, shutdown_recv);
+    let background_tasks = BackgroundTasks::spawn(
+        app_module.clone(),
+        ProcessRole::Front,
+        shutdown_recv.clone(),
+    );
+    let registrar = grpc_front::registration::NodeRegistrar::spawn_from_env(
+        app_module.config_module.storage_type(),
+        shutdown_recv.clone(),
+    );
 
     let (lock, mut wait) = shutdown::create_lock_and_wait();
 
@@ -53,7 +60,7 @@ async fn main() -> Result<()> {
     shutdown::spawn_shutdown_handler(shutdown_send.clone());
 
     // trace::tracing_init_jaeger(&jeager_addr);
-    let ret = grpc_front::start_front_server(app_module, lock).await;
+    let ret = grpc_front::start_front_server(app_module, lock, shutdown_recv).await;
 
     tracing::info!("waiting shutdown");
     wait.wait().await;
@@ -62,6 +69,9 @@ async fn main() -> Result<()> {
     let _ = shutdown_send.send(true);
 
     background_tasks.join().await;
+    if let Some(registrar) = registrar {
+        registrar.join().await;
+    }
 
     command_utils::util::tracing::shutdown_tracer_provider();
     tracing::info!("shutdown");

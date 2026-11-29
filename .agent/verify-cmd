@@ -1,0 +1,11 @@
+# Verification run by the issue-auto-resolve workflow in the agent image after
+# each implementation; a failure is fed back to the agent to fix. Only the
+# lint checks run here: they are quick and deterministic. The tests are left to
+# the agent, which follows CLAUDE.md, and to CI on the pull request, as a full
+# run takes most of an hour and its flaky failures would send the agent off
+# fixing unrelated tests.
+set -eu
+
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::all
+cargo clippy --workspace --all-targets -- -D warnings -W clippy::all

@@ -2,12 +2,29 @@ use anyhow::Result;
 use command_utils::util::datetime;
 use infra::infra::worker_instance::WorkerInstanceRepository;
 use jobworkerp_base::worker_instance_config::WorkerInstanceConfig;
-use proto::jobworkerp::data::{ChannelConfig, StorageType, WorkerInstanceData, WorkerInstanceId};
+use proto::jobworkerp::data::{
+    ChannelConfig, HostInfo, HostStatus, StorageType, WorkerInstanceData, WorkerInstanceId,
+};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 use tokio::time::{Duration, interval};
 
+use super::host::collect_host_status;
 use super::instance_session::WorkerInstanceSessionHandle;
+use super::running_jobs::{RUNNING_JOBS, RunningJobs};
+
+/// Collecting the status takes milliseconds; anything slower is a stuck
+/// mount, and waiting longer would delay the heartbeat that recovery relies on.
+const HOST_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Worker instance registrar for managing instance lifecycle
 ///
@@ -21,6 +38,11 @@ pub struct WorkerInstanceRegistrar {
     config: WorkerInstanceConfig,
     storage_type: StorageType,
     session: Option<WorkerInstanceSessionHandle>,
+    running_jobs: RunningJobs,
+    /// Set while a status collection runs. A collection stuck on a hung
+    /// mount keeps its blocking thread after the timeout, so later
+    /// heartbeats skip collecting instead of stranding one thread each.
+    collecting_status: Arc<AtomicBool>,
 }
 
 impl WorkerInstanceRegistrar {
@@ -51,11 +73,56 @@ impl WorkerInstanceRegistrar {
                 // This version is raised only by the recovery-aware registrar
                 // after its atomic Registry protocol has been installed.
                 rdb_status_index_recovery_version: 0,
+                host_info: None,
+                host_status: None,
             },
             repository,
             config,
             storage_type,
             session: None,
+            running_jobs: RUNNING_JOBS.clone(),
+            collecting_status: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_host_info(mut self, host_info: HostInfo) -> Self {
+        self.instance_data.host_info = Some(host_info);
+        self
+    }
+
+    /// Replaces the process-wide counter, so tests can count jobs of their own.
+    #[cfg(test)]
+    pub fn with_running_jobs(mut self, running_jobs: RunningJobs) -> Self {
+        self.running_jobs = running_jobs;
+        self
+    }
+
+    /// A status that cannot be collected in time is left out of the
+    /// heartbeat instead of delaying it: a stuck mount must not make a live
+    /// instance look dead.
+    async fn host_status(&self) -> Option<HostStatus> {
+        if self.collecting_status.swap(true, Ordering::AcqRel) {
+            tracing::warn!("the previous host status collection has not finished; skipping");
+            return None;
+        }
+        let running_jobs = self.running_jobs.count();
+        let collecting = self.collecting_status.clone();
+        let collect = tokio::task::spawn_blocking(move || {
+            // Cleared on drop so that a panicking collection cannot stop
+            // every later one.
+            let _done = ClearOnDrop(collecting);
+            collect_host_status(running_jobs)
+        });
+        match tokio::time::timeout(HOST_STATUS_TIMEOUT, collect).await {
+            Ok(Ok(status)) => Some(status),
+            Ok(Err(e)) => {
+                tracing::warn!("failed to collect the host status: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("the host status was not collected within {HOST_STATUS_TIMEOUT:?}");
+                None
+            }
         }
     }
 
@@ -122,6 +189,10 @@ impl WorkerInstanceRegistrar {
         loop {
             tokio::select! {
                 _ = interval.tick() => {
+                    let host_status = self.host_status().await;
+                    let heartbeat = self
+                        .repository
+                        .update_heartbeat(&self.instance_id, host_status.as_ref());
                     let heartbeat_result = if should_timeout_heartbeat_request(self.session.is_some()) {
                         tokio::time::timeout(
                             Duration::from_secs(
@@ -129,10 +200,10 @@ impl WorkerInstanceRegistrar {
                                     .rdb_status_recovery
                                     .heartbeat_request_timeout_sec,
                             ),
-                            self.repository.update_heartbeat(&self.instance_id),
+                            heartbeat,
                         ).await
                     } else {
-                        Ok(self.repository.update_heartbeat(&self.instance_id).await)
+                        Ok(heartbeat.await)
                     };
                     match heartbeat_result {
                         Ok(Ok(true)) => {
@@ -274,6 +345,7 @@ fn should_timeout_heartbeat_request(has_recovery_session: bool) -> bool {
 mod tests {
     use super::*;
     use infra::infra::worker_instance::memory::MemoryWorkerInstanceRepository;
+    use proto::jobworkerp::data::HostInfo;
 
     fn create_test_registrar() -> WorkerInstanceRegistrar {
         let repo = Arc::new(MemoryWorkerInstanceRepository::new());
@@ -326,6 +398,58 @@ mod tests {
             .await
             .unwrap();
         assert!(found.is_none());
+    }
+
+    #[tokio::test]
+    async fn host_info_is_registered_and_each_heartbeat_reports_the_host_status() {
+        let repo = Arc::new(MemoryWorkerInstanceRepository::new());
+        let running_jobs = RunningJobs::default();
+        let _first = running_jobs.enter();
+        let _second = running_jobs.enter();
+        let registrar = Arc::new(
+            WorkerInstanceRegistrar::new(
+                24680,
+                "192.168.1.100".to_string(),
+                None,
+                vec![],
+                repo.clone(),
+                WorkerInstanceConfig {
+                    heartbeat_interval_sec: 1,
+                    ..Default::default()
+                },
+                StorageType::Standalone,
+            )
+            .with_host_info(HostInfo {
+                cpu_cores: 16,
+                ..Default::default()
+            })
+            .with_running_jobs(running_jobs),
+        );
+        registrar.register().await.unwrap();
+        let id = WorkerInstanceId { value: 24680 };
+        let registered = repo.find(&id).await.unwrap().unwrap().data.unwrap();
+        assert_eq!(registered.host_info.unwrap().cpu_cores, 16);
+        assert_eq!(registered.host_status, None);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let heartbeat = tokio::spawn(registrar.clone().start_heartbeat_loop(shutdown_rx));
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let data = repo.find(&id).await.unwrap().unwrap().data.unwrap();
+                if let Some(status) = data.host_status {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a heartbeat reports the host status");
+        shutdown_tx.send(true).unwrap();
+        heartbeat.await.unwrap().unwrap();
+
+        assert_eq!(status.running_jobs, 2);
+        assert!(status.updated_at > 0);
+        assert!(status.memory_available_bytes > 0);
     }
 
     #[tokio::test]
