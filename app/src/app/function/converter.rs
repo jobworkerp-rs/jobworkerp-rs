@@ -4,18 +4,10 @@ use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};
 use jobworkerp_base::error::JobWorkerError;
 use jobworkerp_runner::jobworkerp::runner::WorkflowRunnerSettings;
 use proto::DEFAULT_METHOD_NAME;
-use proto::jobworkerp::data::{RunnerData, RunnerType, StreamingOutputType, WorkerData, WorkerId};
+use proto::jobworkerp::data::{RunnerData, RunnerType, WorkerData, WorkerId};
 use proto::jobworkerp::function::data::FunctionSpecs;
 
 pub trait FunctionSpecConverter {
-    fn get_method_output_type(runner_data: Option<&RunnerData>, method_name: &str) -> i32 {
-        runner_data
-            .and_then(|d| d.method_proto_map.as_ref())
-            .and_then(|map| map.schemas.get(method_name))
-            .map(|schema| schema.output_type)
-            .unwrap_or(StreamingOutputType::NonStreaming as i32)
-    }
-
     /// Runner specs, or None when no method of the runner can run as a function.
     fn callable_runner_specs(runner: RunnerWithSchema) -> Option<FunctionSpecs> {
         let declared = declares_methods(&runner);
@@ -73,47 +65,18 @@ pub trait FunctionSpecConverter {
         });
 
         let method_schemas = if let Some(wf_schema) = workflow_schema {
-            // Workflow worker: extract summary and input schema from workflow definition
-            let (name, summary) = wf_schema
-                .get("document")
-                .and_then(|d| {
-                    d.as_object().map(|d| {
-                        (
-                            Some(DEFAULT_METHOD_NAME.to_string()),
-                            d.get("summary")
-                                .and_then(|s| s.as_str().map(|s| s.to_string())),
-                        )
-                    })
-                })
-                .unwrap_or_default();
-            let input_schema = wf_schema.get("input").cloned();
-            let input_schema =
-                input_schema.map(|s| Self::parse_as_json_with_key_or_noop("schema", s));
-            let input_schema =
-                input_schema.map(|s| Self::parse_as_json_with_key_or_noop("document", s));
-
-            let default_method = runner
-                .method_json_schema_map
-                .as_ref()
-                .and_then(|map| map.schemas.get(proto::DEFAULT_METHOD_NAME));
-
-            let result_schema = default_method.and_then(|schema| schema.result_schema.clone());
-            let output_type = Self::get_method_output_type(runner_data, proto::DEFAULT_METHOD_NAME);
-
-            let mut schemas = std::collections::HashMap::new();
-            schemas.insert(
-                name.unwrap_or(proto::DEFAULT_METHOD_NAME.to_string()),
-                proto::jobworkerp::function::data::MethodSchema {
-                    description: summary,
-                    arguments_schema: input_schema
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "{}".to_string()),
-                    result_schema,
-                    output_type,
-                    annotations: None,
-                },
-            );
-            schemas
+            // A workflow worker is always offered as its default method, even
+            // when the runner declares no proto schema for it; the default
+            // proto schema keeps that method non-streaming (output type 0).
+            let no_proto_schema = proto::jobworkerp::data::MethodSchema::default();
+            let proto_schema = runner_data
+                .and_then(|d| d.method_proto_map.as_ref())
+                .and_then(|map| map.schemas.get(DEFAULT_METHOD_NAME))
+                .unwrap_or(&no_proto_schema);
+            let mut method_schema =
+                function_method_schema(&runner, DEFAULT_METHOD_NAME, proto_schema);
+            Self::apply_workflow_schema(&mut method_schema, &wf_schema);
+            std::collections::HashMap::from([(DEFAULT_METHOD_NAME.to_string(), method_schema)])
         } else {
             function_method_schemas(&runner)
         };
@@ -150,23 +113,10 @@ pub trait FunctionSpecConverter {
             return Ok(None);
         };
 
-        let json_schema = runner
-            .method_json_schema_map
-            .as_ref()
-            .and_then(|map| map.schemas.get(using));
-
         let mut method_schemas = std::collections::HashMap::new();
         method_schemas.insert(
             using.to_string(),
-            proto::jobworkerp::function::data::MethodSchema {
-                description: proto_schema.description.clone(),
-                arguments_schema: json_schema
-                    .map(|s| s.args_schema.clone())
-                    .unwrap_or_else(|| "{}".to_string()),
-                result_schema: json_schema.and_then(|s| s.result_schema.clone()),
-                output_type: Self::get_method_output_type(Some(runner_data), using),
-                annotations: None,
-            },
+            function_method_schema(&runner, using, proto_schema),
         );
 
         Ok(Some(FunctionSpecs {
@@ -215,47 +165,14 @@ pub trait FunctionSpecConverter {
             None
         };
 
-        let json_schema = runner
-            .method_json_schema_map
-            .as_ref()
-            .and_then(|map| map.schemas.get(using));
-        let (description, arguments_schema) = if let Some(wf_schema) = workflow_override {
-            let summary = wf_schema
-                .get("document")
-                .and_then(|d| d.get("summary"))
-                .and_then(|s| s.as_str())
-                .map(|s| s.to_string());
-            let input_schema = wf_schema.get("input").cloned();
-            let input_schema =
-                input_schema.map(|s| Self::parse_as_json_with_key_or_noop("schema", s));
-            let input_schema =
-                input_schema.map(|s| Self::parse_as_json_with_key_or_noop("document", s));
-            let args_str = input_schema
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "{}".to_string());
-            (summary, args_str)
-        } else {
-            (
-                proto_schema.description.clone(),
-                json_schema
-                    .map(|s| s.args_schema.clone())
-                    .unwrap_or_else(|| "{}".to_string()),
-            )
-        };
-
-        let result_schema = json_schema.and_then(|s| s.result_schema.clone());
+        let mut method_schema = function_method_schema(&runner, using, proto_schema);
+        if let Some(wf_schema) = workflow_override {
+            Self::apply_workflow_schema(&mut method_schema, &wf_schema);
+        }
+        let description = method_schema.description.clone();
 
         let mut method_schemas = std::collections::HashMap::new();
-        method_schemas.insert(
-            using.to_string(),
-            proto::jobworkerp::function::data::MethodSchema {
-                description: description.clone(),
-                arguments_schema,
-                result_schema,
-                output_type: Self::get_method_output_type(Some(runner_data), using),
-                annotations: None,
-            },
-        );
+        method_schemas.insert(using.to_string(), method_schema);
 
         Ok(Some(FunctionSpecs {
             runner_type: runner_data.runner_type,
@@ -269,6 +186,27 @@ pub trait FunctionSpecConverter {
                 schemas: method_schemas,
             }),
         }))
+    }
+
+    /// Describe a workflow worker's method by its workflow definition: the
+    /// summary and input schema replace the generic workflow runner ones, while
+    /// the result schema and output type stay those of the runner method.
+    fn apply_workflow_schema(
+        method_schema: &mut proto::jobworkerp::function::data::MethodSchema,
+        wf_schema: &serde_json::Map<String, serde_json::Value>,
+    ) {
+        method_schema.description = wf_schema
+            .get("document")
+            .and_then(|d| d.get("summary"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
+        method_schema.arguments_schema = wf_schema
+            .get("input")
+            .cloned()
+            .map(|s| Self::parse_as_json_with_key_or_noop("schema", s))
+            .map(|s| Self::parse_as_json_with_key_or_noop("document", s))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "{}".to_string());
     }
 
     /// Extract workflow schema from runner_settings bytes.
@@ -371,6 +309,28 @@ fn offered_specs(declared: bool, specs: FunctionSpecs) -> Option<FunctionSpecs> 
     (has_methods || !declared).then_some(specs)
 }
 
+/// The function schema of one method. Every conversion builds method schemas
+/// here, so a new schema field (e.g. annotations) only needs to be added once.
+fn function_method_schema(
+    runner: &RunnerWithSchema,
+    name: &str,
+    proto_schema: &proto::jobworkerp::data::MethodSchema,
+) -> proto::jobworkerp::function::data::MethodSchema {
+    let json_schema = runner
+        .method_json_schema_map
+        .as_ref()
+        .and_then(|m| m.schemas.get(name));
+    proto::jobworkerp::function::data::MethodSchema {
+        description: proto_schema.description.clone(),
+        arguments_schema: json_schema
+            .map(|s| s.args_schema.clone())
+            .unwrap_or_else(|| "{}".to_string()),
+        result_schema: json_schema.and_then(|s| s.result_schema.clone()),
+        output_type: proto_schema.output_type,
+        annotations: None,
+    }
+}
+
 /// Methods offered as functions.
 fn function_method_schemas(
     runner: &RunnerWithSchema,
@@ -385,21 +345,9 @@ fn function_method_schemas(
                 .iter()
                 .filter(|(_, proto_schema)| !proto_schema.require_client_stream)
                 .map(|(name, proto_schema)| {
-                    let json_schema = runner
-                        .method_json_schema_map
-                        .as_ref()
-                        .and_then(|m| m.schemas.get(name));
                     (
                         name.clone(),
-                        proto::jobworkerp::function::data::MethodSchema {
-                            description: proto_schema.description.clone(),
-                            arguments_schema: json_schema
-                                .map(|s| s.args_schema.clone())
-                                .unwrap_or_else(|| "{}".to_string()),
-                            result_schema: json_schema.and_then(|s| s.result_schema.clone()),
-                            output_type: proto_schema.output_type,
-                            annotations: None, // MCP annotations can be added here if needed
-                        },
+                        function_method_schema(runner, name, proto_schema),
                     )
                 })
                 .collect()
@@ -413,6 +361,7 @@ mod tests {
     use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};
     use proto::jobworkerp::data::{
         MethodJsonSchema, MethodJsonSchemaMap, MethodProtoMap, MethodSchema, RunnerId,
+        StreamingOutputType,
     };
 
     struct TestConverter;
@@ -437,6 +386,24 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    fn workflow_worker(name: &str, workflow_json: String) -> WorkerData {
+        let settings = jobworkerp_runner::jobworkerp::runner::WorkflowRunnerSettings {
+            workflow_source: Some(
+                jobworkerp_runner::jobworkerp::runner::workflow_runner_settings::WorkflowSource::WorkflowData(
+                    workflow_json,
+                ),
+            ),
+            workflow_context: None,
+        };
+        WorkerData {
+            name: name.to_string(),
+            description: "Worker description".to_string(),
+            runner_id: Some(RunnerId { value: 1 }),
+            runner_settings: ProstMessageCodec::serialize_message(&settings).unwrap(),
+            ..Default::default()
+        }
     }
 
     fn make_runner_with_schema(runner_type: RunnerType) -> RunnerWithSchema {
@@ -482,25 +449,8 @@ mod tests {
     #[test]
     fn test_unified_workflow_worker_uses_summary_as_description() {
         let summary = "Review a Gitea PR using AI code review agent";
-        let workflow_json = make_workflow_json(summary);
-
-        let settings = jobworkerp_runner::jobworkerp::runner::WorkflowRunnerSettings {
-            workflow_source: Some(
-                jobworkerp_runner::jobworkerp::runner::workflow_runner_settings::WorkflowSource::WorkflowData(
-                    workflow_json,
-                ),
-            ),
-            workflow_context: None,
-        };
-        let runner_settings = ProstMessageCodec::serialize_message(&settings).unwrap();
-
-        let worker_data = WorkerData {
-            name: "gitea-code-review-workflow".to_string(),
-            description: "Worker description".to_string(),
-            runner_id: Some(RunnerId { value: 1 }),
-            runner_settings,
-            ..Default::default()
-        };
+        let worker_data =
+            workflow_worker("gitea-code-review-workflow", make_workflow_json(summary));
 
         let runner = make_runner_with_schema(RunnerType::Workflow);
         let worker_id = WorkerId { value: 100 };
@@ -546,25 +496,7 @@ mod tests {
 
     #[test]
     fn test_workflow_worker_extracts_input_schema() {
-        let workflow_json = make_workflow_json("Test workflow");
-
-        let settings = jobworkerp_runner::jobworkerp::runner::WorkflowRunnerSettings {
-            workflow_source: Some(
-                jobworkerp_runner::jobworkerp::runner::workflow_runner_settings::WorkflowSource::WorkflowData(
-                    workflow_json,
-                ),
-            ),
-            workflow_context: None,
-        };
-        let runner_settings = ProstMessageCodec::serialize_message(&settings).unwrap();
-
-        let worker_data = WorkerData {
-            name: "test-wf".to_string(),
-            description: "desc".to_string(),
-            runner_id: Some(RunnerId { value: 1 }),
-            runner_settings,
-            ..Default::default()
-        };
+        let worker_data = workflow_worker("test-wf", make_workflow_json("Test workflow"));
 
         let runner = make_runner_with_schema(RunnerType::Workflow);
         let worker_id = WorkerId { value: 400 };
@@ -590,25 +522,8 @@ mod tests {
     #[test]
     fn test_convert_worker_using_workflow_run_uses_summary() {
         let summary = "Review a Gitea PR using AI code review agent";
-        let workflow_json = make_workflow_json(summary);
-
-        let settings = jobworkerp_runner::jobworkerp::runner::WorkflowRunnerSettings {
-            workflow_source: Some(
-                jobworkerp_runner::jobworkerp::runner::workflow_runner_settings::WorkflowSource::WorkflowData(
-                    workflow_json,
-                ),
-            ),
-            workflow_context: None,
-        };
-        let runner_settings = ProstMessageCodec::serialize_message(&settings).unwrap();
-
-        let worker_data = WorkerData {
-            name: "gitea-code-review-workflow".to_string(),
-            description: "Worker description".to_string(),
-            runner_id: Some(RunnerId { value: 1 }),
-            runner_settings,
-            ..Default::default()
-        };
+        let worker_data =
+            workflow_worker("gitea-code-review-workflow", make_workflow_json(summary));
 
         let runner = make_runner_with_schema(RunnerType::Workflow);
         let worker_id = WorkerId { value: 500 };
@@ -851,5 +766,138 @@ mod tests {
         assert!(
             TestConverter::convert_runner_using_to_function_specs(runner(), "unknown").is_err()
         );
+    }
+
+    #[test]
+    fn function_method_schema_takes_args_result_and_output_type() {
+        let mut runner = make_runner_with_schema(RunnerType::Command);
+        let json = runner
+            .method_json_schema_map
+            .as_mut()
+            .unwrap()
+            .schemas
+            .get_mut(DEFAULT_METHOD_NAME)
+            .unwrap();
+        json.args_schema = r#"{"type":"string"}"#.to_string();
+        let mut proto_schema = runner
+            .data
+            .as_ref()
+            .unwrap()
+            .method_proto_map
+            .as_ref()
+            .unwrap()
+            .schemas[DEFAULT_METHOD_NAME]
+            .clone();
+        proto_schema.output_type = StreamingOutputType::Streaming as i32;
+
+        let schema = function_method_schema(&runner, DEFAULT_METHOD_NAME, &proto_schema);
+
+        assert_eq!(schema.arguments_schema, r#"{"type":"string"}"#);
+        assert_eq!(
+            schema.result_schema.as_deref(),
+            Some(r#"{"type":"object"}"#)
+        );
+        assert_eq!(schema.output_type, StreamingOutputType::Streaming as i32);
+        assert_eq!(schema.description, proto_schema.description);
+        assert!(schema.annotations.is_none());
+    }
+
+    #[test]
+    fn function_method_schema_defaults_without_json_schema() {
+        let runner = make_runner_with_schema(RunnerType::Command);
+        let proto_schema = proto::jobworkerp::data::MethodSchema {
+            output_type: StreamingOutputType::Both as i32,
+            ..Default::default()
+        };
+
+        let schema = function_method_schema(&runner, "unknown", &proto_schema);
+
+        assert_eq!(schema.arguments_schema, "{}");
+        assert!(schema.result_schema.is_none());
+        assert_eq!(schema.output_type, StreamingOutputType::Both as i32);
+        assert!(schema.description.is_none());
+    }
+
+    #[test]
+    fn runner_using_and_all_methods_build_the_same_method_schema() {
+        let runner = make_runner_with_schema(RunnerType::Command);
+
+        let all = TestConverter::convert_runner_to_function_specs(runner.clone());
+        let using =
+            TestConverter::convert_runner_using_to_function_specs(runner, DEFAULT_METHOD_NAME)
+                .unwrap()
+                .unwrap();
+
+        assert_eq!(
+            all.methods.unwrap().schemas.get(DEFAULT_METHOD_NAME),
+            using.methods.unwrap().schemas.get(DEFAULT_METHOD_NAME)
+        );
+    }
+
+    #[test]
+    fn workflow_worker_with_and_without_using_build_the_same_method_schema() {
+        let mut runner = make_runner_with_schema(RunnerType::Workflow);
+        runner
+            .data
+            .as_mut()
+            .unwrap()
+            .method_proto_map
+            .as_mut()
+            .unwrap()
+            .schemas
+            .get_mut(DEFAULT_METHOD_NAME)
+            .unwrap()
+            .output_type = StreamingOutputType::Streaming as i32;
+        let without_summary_or_input = serde_json::json!({ "document": { "name": "wf" } });
+
+        for workflow_json in [
+            make_workflow_json("Workflow summary"),
+            without_summary_or_input.to_string(),
+        ] {
+            let id = WorkerId { value: 900 };
+            let worker = workflow_worker("workflow-worker", workflow_json.clone());
+            let all =
+                TestConverter::convert_worker_to_function_specs(id, worker.clone(), runner.clone())
+                    .unwrap();
+            let using = TestConverter::convert_worker_using_to_function_specs(
+                id,
+                worker,
+                runner.clone(),
+                DEFAULT_METHOD_NAME,
+            )
+            .unwrap()
+            .unwrap();
+
+            assert_eq!(method_names(&all), vec![DEFAULT_METHOD_NAME.to_string()]);
+            assert_eq!(
+                all.methods.unwrap().schemas.get(DEFAULT_METHOD_NAME),
+                using.methods.unwrap().schemas.get(DEFAULT_METHOD_NAME),
+                "workflow: {workflow_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_worker_without_run_proto_schema_keeps_a_non_streaming_run_method() {
+        let mut runner = make_runner_with_schema(RunnerType::Workflow);
+        runner.data.as_mut().unwrap().method_proto_map = None;
+
+        let specs = TestConverter::convert_worker_to_function_specs(
+            WorkerId { value: 901 },
+            workflow_worker("workflow-worker", make_workflow_json("Workflow summary")),
+            runner,
+        )
+        .unwrap();
+
+        let methods = specs.methods.unwrap();
+        let method = methods.schemas.get(DEFAULT_METHOD_NAME).unwrap();
+        assert_eq!(method.description.as_deref(), Some("Workflow summary"));
+        assert_eq!(method.output_type, StreamingOutputType::NonStreaming as i32);
+        assert_eq!(
+            method.result_schema.as_deref(),
+            Some(r#"{"type":"object"}"#)
+        );
+        let args: serde_json::Value = serde_json::from_str(&method.arguments_schema).unwrap();
+        assert!(args["properties"].get("owner").is_some());
     }
 }

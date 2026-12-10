@@ -8,6 +8,7 @@ use crate::proto::jobworkerp::service::job_service_server::JobServiceServer;
 use crate::proto::jobworkerp::service::runner_service_server::RunnerServiceServer;
 use crate::proto::jobworkerp::service::worker_instance_service_server::WorkerInstanceServiceServer;
 use crate::proto::jobworkerp::service::worker_service_server::WorkerServiceServer;
+use crate::service::auth_interceptor;
 use crate::service::function::FunctionGrpcImpl;
 use crate::service::function_set::FunctionSetGrpcImpl;
 use crate::service::job::JobGrpcImpl;
@@ -24,6 +25,7 @@ use command_utils::util::shutdown::ShutdownLock;
 use grpc_utils::{GrpcWebCorsOrigins, enable_grpc_web};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Server;
 // use tonic_tracing_opentelemetry::middleware::filters;
 // use tonic_tracing_opentelemetry::middleware::server;
@@ -48,6 +50,15 @@ pub fn grpc_web_origins_from_env() -> Result<GrpcWebCorsOrigins> {
         GrpcWebCorsOrigins::List(_) => {}
     }
     Ok(origins)
+}
+
+/// Interceptor type shared by every business service.
+type AuthInterceptor = fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>;
+
+/// Protects a whole service with `AUTH_TOKEN`. Applied per service (not per RPC) so a new RPC
+/// cannot be left unauthenticated by forgetting a check. Health and reflection are not wrapped.
+fn protected<S>(service: S) -> InterceptedService<S, AuthInterceptor> {
+    InterceptedService::new(service, auth_interceptor)
 }
 
 /// Serves until `shutdown` turns true. The caller owns the signal handling,
@@ -103,41 +114,55 @@ pub async fn start_server_with_shutdown(
             .accept_http1(true) // for gRPC-web
             .max_frame_size(max_frame_size)
             .add_service(enable_grpc_web(
-                RunnerServiceServer::new(RunnerGrpcImpl::new(app_module.clone())),
-                &grpc_web_origins,
-            ))
-            .add_service(enable_grpc_web(
-                WorkerServiceServer::new(WorkerGrpcImpl::new(app_module.clone())),
-                &grpc_web_origins,
-            ))
-            .add_service(enable_grpc_web(
-                JobServiceServer::new(JobGrpcImpl::new(app_module.clone())),
-                &grpc_web_origins,
-            ))
-            .add_service(enable_grpc_web(
-                JobProcessingStatusServiceServer::new(JobProcessingStatusGrpcImpl::new(
+                protected(RunnerServiceServer::new(RunnerGrpcImpl::new(
                     app_module.clone(),
+                ))),
+                &grpc_web_origins,
+            ))
+            .add_service(enable_grpc_web(
+                protected(WorkerServiceServer::new(WorkerGrpcImpl::new(
+                    app_module.clone(),
+                ))),
+                &grpc_web_origins,
+            ))
+            .add_service(enable_grpc_web(
+                protected(JobServiceServer::new(JobGrpcImpl::new(app_module.clone()))),
+                &grpc_web_origins,
+            ))
+            .add_service(enable_grpc_web(
+                protected(JobProcessingStatusServiceServer::new(
+                    JobProcessingStatusGrpcImpl::new(app_module.clone()),
                 )),
                 &grpc_web_origins,
             ))
             .add_service(enable_grpc_web(
-                JobRestoreServiceServer::new(JobRestoreGrpcImpl::new(app_module.clone())),
+                protected(JobRestoreServiceServer::new(JobRestoreGrpcImpl::new(
+                    app_module.clone(),
+                ))),
                 &grpc_web_origins,
             ))
             .add_service(enable_grpc_web(
-                JobResultServiceServer::new(JobResultGrpcImpl::new(app_module.clone())),
+                protected(JobResultServiceServer::new(JobResultGrpcImpl::new(
+                    app_module.clone(),
+                ))),
                 &grpc_web_origins,
             ))
             .add_service(enable_grpc_web(
-                FunctionSetServiceServer::new(FunctionSetGrpcImpl::new(app_module.clone())),
+                protected(FunctionSetServiceServer::new(FunctionSetGrpcImpl::new(
+                    app_module.clone(),
+                ))),
                 &grpc_web_origins,
             ))
             .add_service(enable_grpc_web(
-                FunctionServiceServer::new(FunctionGrpcImpl::new(app_module.clone())),
+                protected(FunctionServiceServer::new(FunctionGrpcImpl::new(
+                    app_module.clone(),
+                ))),
                 &grpc_web_origins,
             ))
             .add_service(enable_grpc_web(
-                WorkerInstanceServiceServer::new(WorkerInstanceGrpcImpl::new(app_module)),
+                protected(WorkerInstanceServiceServer::new(
+                    WorkerInstanceGrpcImpl::new(app_module),
+                )),
                 &grpc_web_origins,
             ))
             .add_service(reflection)
@@ -150,31 +175,33 @@ pub async fn start_server_with_shutdown(
     } else {
         Server::builder()
             .max_frame_size(max_frame_size)
-            .add_service(RunnerServiceServer::new(RunnerGrpcImpl::new(
+            .add_service(protected(RunnerServiceServer::new(RunnerGrpcImpl::new(
                 app_module.clone(),
-            )))
-            .add_service(WorkerServiceServer::new(WorkerGrpcImpl::new(
+            ))))
+            .add_service(protected(WorkerServiceServer::new(WorkerGrpcImpl::new(
                 app_module.clone(),
-            )))
-            .add_service(JobServiceServer::new(JobGrpcImpl::new(app_module.clone())))
-            .add_service(JobProcessingStatusServiceServer::new(
+            ))))
+            .add_service(protected(JobServiceServer::new(JobGrpcImpl::new(
+                app_module.clone(),
+            ))))
+            .add_service(protected(JobProcessingStatusServiceServer::new(
                 JobProcessingStatusGrpcImpl::new(app_module.clone()),
-            ))
-            .add_service(JobRestoreServiceServer::new(JobRestoreGrpcImpl::new(
-                app_module.clone(),
             )))
-            .add_service(JobResultServiceServer::new(JobResultGrpcImpl::new(
-                app_module.clone(),
+            .add_service(protected(JobRestoreServiceServer::new(
+                JobRestoreGrpcImpl::new(app_module.clone()),
             )))
-            .add_service(FunctionSetServiceServer::new(FunctionSetGrpcImpl::new(
-                app_module.clone(),
+            .add_service(protected(JobResultServiceServer::new(
+                JobResultGrpcImpl::new(app_module.clone()),
             )))
-            .add_service(FunctionServiceServer::new(FunctionGrpcImpl::new(
-                app_module.clone(),
+            .add_service(protected(FunctionSetServiceServer::new(
+                FunctionSetGrpcImpl::new(app_module.clone()),
             )))
-            .add_service(WorkerInstanceServiceServer::new(
+            .add_service(protected(FunctionServiceServer::new(
+                FunctionGrpcImpl::new(app_module.clone()),
+            )))
+            .add_service(protected(WorkerInstanceServiceServer::new(
                 WorkerInstanceGrpcImpl::new(app_module),
-            ))
+            )))
             .add_service(reflection)
             .add_service(health_service)
             .serve_with_shutdown(addr, async {

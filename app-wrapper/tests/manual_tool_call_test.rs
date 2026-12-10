@@ -33,6 +33,22 @@ const TEST_MODEL: &str = "qwen3:30b";
 const OTLP_ADDR: &str = "http://otel-collector.default.svc.cluster.local:4317";
 const TEST_TIMEOUT: Duration = Duration::from_secs(300);
 
+// OLLAMA_TEST_HOST / OLLAMA_TEST_MODEL point these tests at another Ollama
+// server and model without editing the defaults above.
+fn ollama_host() -> String {
+    std::env::var("OLLAMA_TEST_HOST").unwrap_or_else(|_| OLLAMA_HOST.to_string())
+}
+
+fn test_model() -> String {
+    std::env::var("OLLAMA_TEST_MODEL").unwrap_or_else(|_| TEST_MODEL.to_string())
+}
+
+/// Only pull the default model: an overridden one is expected to be present
+/// already, and pulling a large model would stall the test.
+fn pull_test_model() -> bool {
+    std::env::var_os("OLLAMA_TEST_MODEL").is_none()
+}
+
 /// Create Ollama chat service for testing
 async fn create_test_service() -> Result<OllamaChatService> {
     // SAFETY: called in test setup before spawning threads
@@ -40,13 +56,13 @@ async fn create_test_service() -> Result<OllamaChatService> {
     let app_module = create_hybrid_test_app().await?;
 
     let settings = OllamaRunnerSettings {
-        model: TEST_MODEL.to_string(),
-        base_url: Some(OLLAMA_HOST.to_string()),
+        model: test_model(),
+        base_url: Some(ollama_host()),
         system_prompt: Some(
             "You are a helpful assistant. When asked to run commands, you MUST use the available tools to execute them. Always call the runTask function when users ask for command execution."
                 .to_string(),
         ),
-        pull_model: Some(true),
+        pull_model: Some(pull_test_model()),
     };
 
     // Create function set for tool calls
@@ -92,7 +108,7 @@ fn create_manual_mode_args(message: &str) -> LlmChatArgs {
             extract_reasoning_content: Some(false),
             ..Default::default()
         }),
-        model: Some(TEST_MODEL.to_string()),
+        model: Some(test_model()),
         function_options: Some(FunctionOptions {
             use_function_calling: true,
             use_runners_as_function: Some(false),
@@ -166,6 +182,90 @@ fn test_manual_mode_returns_pending_tool_calls() -> Result<()> {
         assert!(
             !first_call.fn_name.is_empty(),
             "fn_name should not be empty"
+        );
+
+        Ok(())
+    })
+}
+
+/// Client-executed tool results sent back as ToolResults are linked to the
+/// calls Ollama issued (tool_call_id / tool_name) and accepted by Ollama.
+#[test]
+#[ignore = "Integration test requiring Ollama server and jobworkerp backend"]
+fn test_manual_mode_round_trip_with_tool_results() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        command_utils::util::tracing::tracing_init_test(tracing::Level::DEBUG);
+        let service = create_test_service().await?;
+        let args = create_manual_mode_args(
+            "Please run the 'date' command to get the current date and time.",
+        );
+        let context = opentelemetry::Context::current();
+        let metadata = HashMap::new();
+
+        let first = timeout(
+            TEST_TIMEOUT,
+            service.request_chat(args.clone(), context.clone(), metadata.clone()),
+        )
+        .await??;
+        let pending = first
+            .pending_tool_calls
+            .expect("Should have pending tool calls");
+        for call in &pending.calls {
+            println!(
+                "Pending call: call_id={}, fn_name={}",
+                call.call_id, call.fn_name
+            );
+        }
+
+        let mut messages = args.messages.clone();
+        messages.push(ChatMessage {
+            role: ChatRole::Assistant as i32,
+            body: Some(ChatMessageBody::Content(MessageContent {
+                content: Some(ArgsContent::ToolCalls(message_content::ToolCalls {
+                    calls: pending
+                        .calls
+                        .iter()
+                        .map(|call| message_content::ToolCall {
+                            call_id: call.call_id.clone(),
+                            fn_name: call.fn_name.clone(),
+                            fn_arguments: call.fn_arguments.clone(),
+                        })
+                        .collect(),
+                })),
+            })),
+        });
+        messages.push(ChatMessage {
+            role: ChatRole::Tool as i32,
+            body: Some(ChatMessageBody::Content(MessageContent {
+                content: Some(ArgsContent::ToolResults(message_content::ToolResults {
+                    results: pending
+                        .calls
+                        .iter()
+                        .map(|call| message_content::ToolResult {
+                            call_id: call.call_id.clone(),
+                            // Left empty so the runner resolves it from the ToolCalls.
+                            fn_name: String::new(),
+                            content: r#"{"output":"Sun Nov 30 12:34:56 JST 2026"}"#.to_string(),
+                            is_error: false,
+                        })
+                        .collect(),
+                })),
+            })),
+        });
+        let result = timeout(
+            TEST_TIMEOUT,
+            service.request_chat(LlmChatArgs { messages, ..args }, context, metadata),
+        )
+        .await??;
+
+        assert!(result.done, "Should be done after the tool results");
+        let Some(ResultContent::Text(text)) = result.content.and_then(|c| c.content) else {
+            panic!("Final response should be text");
+        };
+        println!("Final response: {}", text);
+        assert!(
+            !text.trim().is_empty(),
+            "Final response should not be empty"
         );
 
         Ok(())
@@ -409,7 +509,7 @@ fn test_auto_vs_manual_mode_comparison() -> Result<()> {
                 extract_reasoning_content: Some(false),
                 ..Default::default()
             }),
-            model: Some(TEST_MODEL.to_string()),
+            model: Some(test_model()),
             function_options: Some(FunctionOptions {
                 use_function_calling: true,
                 use_runners_as_function: Some(false),
@@ -533,7 +633,7 @@ fn test_manual_mode_invalid_function_name() -> Result<()> {
             extract_reasoning_content: Some(false),
             ..Default::default()
         }),
-        model: Some(TEST_MODEL.to_string()),
+        model: Some(test_model()),
         function_options: Some(FunctionOptions {
             use_function_calling: true,
             use_runners_as_function: Some(false),

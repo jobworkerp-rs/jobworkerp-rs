@@ -1,5 +1,5 @@
 use super::super::tracing::ollama_helper::OllamaTracingHelper;
-use super::conversion::{ToolCallName, ToolConverter};
+use super::conversion::{ResolvedToolResult, ToolCallName, ToolConverter};
 use crate::llm::ThinkTagHelper;
 use crate::llm::generic_tracing_helper::{self, GenericLLMTracingHelper, StreamingTraceUpdate};
 use crate::llm::reasoning::ollama_think_for;
@@ -15,7 +15,7 @@ use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_args::message_content::
 use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_result::message_content;
 use jobworkerp_runner::jobworkerp::runner::llm::llm_runner_settings::OllamaRunnerSettings;
 use jobworkerp_runner::jobworkerp::runner::llm::{
-    self, LlmChatArgs, LlmChatResult, PendingToolCalls, ToolCallRequest,
+    self, LlmChatArgs, LlmChatResult, ToolCallRequest,
 };
 use ollama_rs::generation::chat::{ChatMessageFinalResponseData, ChatMessageResponse};
 use ollama_rs::generation::parameters::{FormatType, JsonStructure, ThinkType};
@@ -109,6 +109,8 @@ impl super::super::generic_tracing_helper::GenericLLMTracingHelper for OllamaCha
                 tool_calls: vec![],
                 images: Some(vec![]),
                 thinking: None,
+                tool_name: None,
+                tool_call_id: None,
             })
             .collect();
         Self::convert_messages_to_input_ollama(&ollama_messages)
@@ -135,12 +137,50 @@ enum ChatInternalResult {
 }
 
 impl OllamaChatService {
+    /// The proto `call_id` is normally the id Ollama issued (see
+    /// `call_id_for`); sending it back lets Ollama pair the call with its
+    /// tool result.
     fn to_ollama_tool_call(call: &llm::llm_chat_args::message_content::ToolCall) -> OllamaToolCall {
         OllamaToolCall {
+            id: (!call.call_id.is_empty()).then(|| call.call_id.clone()),
             function: ollama_rs::generation::tools::ToolCallFunction {
                 name: call.fn_name.clone(),
+                // Position within a response; Ollama does not read it from requests.
+                index: None,
                 arguments: ToolConverter::parse_tool_call_arguments(&call.fn_arguments),
             },
+        }
+    }
+
+    /// Id Ollama assigned to the call; older servers and some models omit it.
+    fn issued_id(call: &OllamaToolCall) -> Option<&str> {
+        call.id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    /// Prefer the id Ollama issued so the client's tool result can be linked
+    /// back to the call.
+    fn call_id_for(call: &OllamaToolCall) -> String {
+        Self::issued_id(call).map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string)
+    }
+
+    fn tool_call_requests(calls: &[OllamaToolCall]) -> Vec<ToolCallRequest> {
+        calls
+            .iter()
+            .map(|call| ToolCallRequest {
+                call_id: Self::call_id_for(call),
+                fn_name: call.function.name.clone(),
+                fn_arguments: call.function.arguments.to_string(),
+            })
+            .collect()
+    }
+
+    /// Result of an auto-executed tool call, linked to the call the same way
+    /// ollama-rs's own coordinator does.
+    fn tool_result_message(call: &OllamaToolCall, content: String) -> ChatMessage {
+        let message = ChatMessage::tool(content).with_tool_name(call.function.name.clone());
+        match Self::issued_id(call) {
+            Some(id) => message.with_tool_call_id(id),
+            None => message,
         }
     }
 
@@ -350,32 +390,20 @@ impl OllamaChatService {
         }
     }
 
-    /// Expand a proto `ToolResults` into ollama-rs `ChatMessage`s. Each
-    /// result becomes its own message because ollama-rs `ChatMessage` has no
-    /// per-message `tool_call_id` slot, mirroring the OpenAI/llama-cpp
-    /// unpack rule (FR-TRSP-8). Validation (empty results / empty call_id /
-    /// fn_name resolution) is done by
-    /// `ToolConverter::validate_all_tool_results` at request_chat entry;
-    /// this function trusts the payload.
+    /// Expand resolved tool results into ollama-rs `ChatMessage`s. Each
+    /// result becomes its own message because an Ollama tool message carries
+    /// exactly one result, linked to its call by `tool_call_id` and
+    /// `tool_name`.
     fn expand_tool_results_into(
         out: &mut Vec<ChatMessage>,
         role: &MessageRole,
-        tr: &llm::llm_chat_args::message_content::ToolResults,
+        results: &[ResolvedToolResult],
     ) {
-        for r in &tr.results {
-            let body = if r.is_error {
-                format!("[ERROR] {}", r.content)
-            } else {
-                r.content.clone()
-            };
-            out.push(ChatMessage {
-                role: role.clone(),
-                content: body,
-                tool_calls: vec![],
-                images: None,
-                thinking: None,
-            });
-        }
+        out.extend(results.iter().map(|r| {
+            ChatMessage::new(role.clone(), r.display_content().into_owned())
+                .with_tool_name(r.fn_name.clone())
+                .with_tool_call_id(r.call_id.clone())
+        }));
     }
 
     /// Ollama messages hold one text and a tool-call list, so ordered parts are
@@ -404,19 +432,20 @@ impl OllamaChatService {
         use llm::llm_chat_args::chat_message::Body;
 
         let mut messages = Vec::with_capacity(args.messages.len());
-        for m in &args.messages {
+        for (idx, m) in args.messages.iter().enumerate() {
             let role = Self::role_to_enum(m.role());
 
-            // ToolResults must expand 1:N (one proto message → N tool-role
-            // ollama messages, one per result) because ollama-rs `ChatMessage`
-            // does not carry a per-message tool_call_id field, matching the
-            // OpenAI/llama-cpp unpack rule in FR-TRSP-8. All other content
-            // variants are 1:1.
+            // ToolResults expand 1:N (one proto message → one tool-role
+            // ollama message per result); all other content variants are 1:1.
             if let Some(Body::Content(content)) = &m.body
                 && let Some(llm::llm_chat_args::message_content::Content::ToolResults(tr)) =
                     &content.content
             {
-                Self::expand_tool_results_into(&mut messages, &role, tr);
+                if let Some(resolved) =
+                    ToolConverter::resolve_validated_tool_results(&args.messages[..idx], tr)
+                {
+                    Self::expand_tool_results_into(&mut messages, &role, &resolved);
+                }
                 continue;
             }
 
@@ -456,6 +485,8 @@ impl OllamaChatService {
                     Some(images)
                 },
                 thinking: None,
+                tool_name: None,
+                tool_call_id: None,
             });
         }
         messages
@@ -600,43 +631,9 @@ impl OllamaChatService {
                 }
 
                 // Return tool calls for client approval (manual mode)
-                let pending_calls: Vec<ToolCallRequest> = tool_calls
-                    .iter()
-                    .map(|call| ToolCallRequest {
-                        call_id: uuid::Uuid::new_v4().to_string(),
-                        fn_name: call.function.name.clone(),
-                        fn_arguments: call.function.arguments.to_string(),
-                    })
-                    .collect();
-
-                let tool_calls_content: Vec<llm::llm_chat_result::message_content::ToolCall> =
-                    pending_calls
-                        .iter()
-                        .map(|tc| llm::llm_chat_result::message_content::ToolCall {
-                            call_id: tc.call_id.clone(),
-                            fn_name: tc.fn_name.clone(),
-                            fn_arguments: tc.fn_arguments.clone(),
-                        })
-                        .collect();
-
-                Ok(LlmChatResult {
-                    content: Some(llm::llm_chat_result::MessageContent {
-                        content: Some(message_content::Content::ToolCalls(
-                            llm::llm_chat_result::message_content::ToolCalls {
-                                calls: tool_calls_content,
-                            },
-                        )),
-                    }),
-                    reasoning_content: None,
-                    done: false,
-                    usage: None,
-                    pending_tool_calls: Some(PendingToolCalls {
-                        calls: pending_calls,
-                    }),
-                    requires_tool_execution: Some(true),
-                    tool_execution_results: vec![],
-                    tool_execution_started: None,
-                })
+                Ok(ToolConverter::pending_tool_calls_result(
+                    Self::tool_call_requests(&tool_calls),
+                ))
             }
         }
     }
@@ -975,7 +972,7 @@ impl OllamaChatService {
             messages
                 .lock()
                 .await
-                .push(ChatMessage::tool(tool_result.to_string()));
+                .push(Self::tool_result_message(call, tool_result.to_string()));
 
             // Update context for next tool call
             current_context = updated_context;
@@ -1041,7 +1038,7 @@ impl OllamaChatService {
             messages
                 .lock()
                 .await
-                .push(ChatMessage::tool(tool_result.to_string()));
+                .push(Self::tool_result_message(call, tool_result.to_string()));
         }
         Ok(())
     }
@@ -1438,44 +1435,9 @@ impl OllamaChatService {
                     }
                     if !accumulated_tool_calls.is_empty() {
                         // Convert to pending tool calls format
-                        let pending_calls: Vec<ToolCallRequest> = accumulated_tool_calls
-                            .iter()
-                            .map(|call| ToolCallRequest {
-                                call_id: uuid::Uuid::new_v4().to_string(),
-                                fn_name: call.function.name.clone(),
-                                fn_arguments: call.function.arguments.to_string(),
-                            })
-                            .collect();
-
-                        let tool_calls_content: Vec<llm::llm_chat_result::message_content::ToolCall> =
-                            pending_calls
-                                .iter()
-                                .map(|tc| llm::llm_chat_result::message_content::ToolCall {
-                                    call_id: tc.call_id.clone(),
-                                    fn_name: tc.fn_name.clone(),
-                                    fn_arguments: tc.fn_arguments.clone(),
-                                })
-                                .collect();
-
-                        // Yield tool calls with pending status
-                        yield LlmChatResult {
-                            content: Some(llm::llm_chat_result::MessageContent {
-                                content: Some(message_content::Content::ToolCalls(
-                                    llm::llm_chat_result::message_content::ToolCalls {
-                                        calls: tool_calls_content,
-                                    },
-                                )),
-                            }),
-                            reasoning_content: None,
-                            done: false,
-                            usage: None,
-                            pending_tool_calls: Some(PendingToolCalls {
-                                calls: pending_calls,
-                            }),
-                            requires_tool_execution: Some(true),
-                            tool_execution_results: vec![],
-                            tool_execution_started: None,
-                        };
+                        yield ToolConverter::pending_tool_calls_result(
+                            Self::tool_call_requests(&accumulated_tool_calls),
+                        );
                     }
 
                     // Yield final done signal with usage from last chunk
@@ -1589,59 +1551,417 @@ mod tests {
         assert_eq!(converted[0].tool_calls[0].function.name, "lookup");
     }
 
+    fn resolved(call_id: &str, fn_name: &str, content: &str, is_error: bool) -> ResolvedToolResult {
+        ResolvedToolResult {
+            call_id: call_id.to_string(),
+            fn_name: fn_name.to_string(),
+            content: content.to_string(),
+            is_error,
+        }
+    }
+
+    fn ollama_tool_call(id: Option<&str>, name: &str) -> OllamaToolCall {
+        OllamaToolCall {
+            id: id.map(str::to_string),
+            function: ollama_rs::generation::tools::ToolCallFunction {
+                name: name.to_string(),
+                index: None,
+                arguments: serde_json::json!({}),
+            },
+        }
+    }
+
+    fn text_message(role: ChatRole, text: &str) -> ChatMessage {
+        ChatMessage {
+            role: role as i32,
+            body: Some(ChatMessageBody::Content(MessageContent {
+                content: Some(message_content::Content::Text(text.to_string())),
+            })),
+        }
+    }
+
+    fn assistant_tool_call_message(call_id: &str, fn_name: &str) -> ChatMessage {
+        use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_args::message_content::{
+            ToolCall, ToolCalls,
+        };
+        ChatMessage {
+            role: ChatRole::Assistant as i32,
+            body: Some(ChatMessageBody::Content(MessageContent {
+                content: Some(message_content::Content::ToolCalls(ToolCalls {
+                    calls: vec![ToolCall {
+                        call_id: call_id.to_string(),
+                        fn_name: fn_name.to_string(),
+                        fn_arguments: "{}".to_string(),
+                    }],
+                })),
+            })),
+        }
+    }
+
+    fn proto_tool_result_message(call_id: &str, fn_name: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Tool as i32,
+            body: Some(ChatMessageBody::Content(MessageContent {
+                content: Some(message_content::Content::ToolResults(ProtoToolResults {
+                    results: vec![ProtoToolResult {
+                        call_id: call_id.to_string(),
+                        fn_name: fn_name.to_string(),
+                        content: content.to_string(),
+                        is_error: false,
+                    }],
+                })),
+            })),
+        }
+    }
+
+    /// One-shot HTTP server standing in for Ollama. It answers the single
+    /// request with `response_body` and hands back the request JSON so
+    /// tests can assert on what was sent over the wire.
+    async fn spawn_mock_ollama(
+        content_type: &'static str,
+        response_body: String,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<serde_json::Value>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let (body_start, content_length) = loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before the request headers ended");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map(|value| value.trim().parse::<usize>().unwrap())
+                        .unwrap_or(0);
+                    break (pos + 4, length);
+                }
+            };
+            while buf.len() < body_start + content_length {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before the request body ended");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response_body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(response_body.as_bytes()).await.unwrap();
+            serde_json::from_slice(&buf[body_start..body_start + content_length]).unwrap()
+        });
+        (address, server)
+    }
+
+    async fn mock_service(address: std::net::SocketAddr) -> OllamaChatService {
+        let app_module = app::module::test::create_hybrid_test_app().await.unwrap();
+        OllamaChatService::new(
+            app_module.function_app,
+            app_module.function_set_app,
+            OllamaRunnerSettings {
+                model: "test-model".to_string(),
+                base_url: Some(format!("http://{address}")),
+                system_prompt: None,
+                pull_model: Some(false),
+            },
+        )
+        .unwrap()
+    }
+
+    /// Ollama response carrying one tool call with an Ollama-issued id and
+    /// one without, as older servers and some models omit it.
+    fn tool_call_response_message() -> serde_json::Value {
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_abc", "function": {"index": 0, "name": "lookup", "arguments": {}}},
+                {"function": {"name": "lookup_other", "arguments": {}}}
+            ]
+        })
+    }
+
+    fn assert_pending_call_ids(result: &LlmChatResult) {
+        let pending = &result
+            .pending_tool_calls
+            .as_ref()
+            .expect("tool calls should be pending in manual mode")
+            .calls;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].call_id, "call_abc");
+        assert!(!pending[1].call_id.is_empty());
+        assert_ne!(pending[1].call_id, "call_abc");
+
+        let Some(llm::llm_chat_result::message_content::Content::ToolCalls(calls)) = result
+            .content
+            .as_ref()
+            .and_then(|content| content.content.as_ref())
+        else {
+            panic!("tool calls should be returned as content: {result:?}");
+        };
+        let content_ids: Vec<&str> = calls.calls.iter().map(|c| c.call_id.as_str()).collect();
+        let pending_ids: Vec<&str> = pending.iter().map(|c| c.call_id.as_str()).collect();
+        assert_eq!(content_ids, pending_ids);
+    }
+
     #[test]
     fn expand_tool_results_into_fans_out_per_result() {
-        let tr = ProtoToolResults {
-            results: vec![
-                ProtoToolResult {
-                    call_id: "c1".to_string(),
-                    fn_name: "tool_a".to_string(),
-                    content: "first".to_string(),
-                    is_error: false,
-                },
-                ProtoToolResult {
-                    call_id: "c2".to_string(),
-                    fn_name: "tool_b".to_string(),
-                    content: "second-failed".to_string(),
-                    is_error: true,
-                },
-            ],
-        };
+        let results = vec![
+            resolved("c1", "tool_a", "first", false),
+            resolved("c2", "tool_b", "second-failed", true),
+        ];
         let mut out = Vec::new();
-        OllamaChatService::expand_tool_results_into(&mut out, &MessageRole::Tool, &tr);
+        OllamaChatService::expand_tool_results_into(&mut out, &MessageRole::Tool, &results);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].role, MessageRole::Tool);
         assert_eq!(out[0].content, "first");
+        assert_eq!(out[0].tool_name.as_deref(), Some("tool_a"));
+        assert_eq!(out[0].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(out[1].role, MessageRole::Tool);
         // is_error=true → [ERROR] prefix
         assert_eq!(out[1].content, "[ERROR] second-failed");
+        assert_eq!(out[1].tool_name.as_deref(), Some("tool_b"));
+        assert_eq!(out[1].tool_call_id.as_deref(), Some("c2"));
     }
 
     #[test]
     fn expand_tool_results_into_preserves_order() {
-        let tr = ProtoToolResults {
-            results: (0..4)
-                .map(|i| ProtoToolResult {
-                    call_id: format!("c{i}"),
-                    fn_name: format!("t{i}"),
-                    content: format!("r{i}"),
-                    is_error: false,
-                })
-                .collect(),
-        };
+        let results: Vec<_> = (0..4)
+            .map(|i| resolved(&format!("c{i}"), &format!("t{i}"), &format!("r{i}"), false))
+            .collect();
         let mut out = Vec::new();
-        OllamaChatService::expand_tool_results_into(&mut out, &MessageRole::Tool, &tr);
+        OllamaChatService::expand_tool_results_into(&mut out, &MessageRole::Tool, &results);
+        assert_eq!(out.len(), 4);
         for (i, msg) in out.iter().enumerate() {
             assert_eq!(msg.content, format!("r{i}"));
+            assert_eq!(msg.tool_call_id, Some(format!("c{i}")));
         }
     }
 
     #[test]
     fn expand_tool_results_into_empty_results_is_noop() {
-        let tr = ProtoToolResults { results: vec![] };
         let mut out = Vec::new();
-        OllamaChatService::expand_tool_results_into(&mut out, &MessageRole::Tool, &tr);
+        OllamaChatService::expand_tool_results_into(&mut out, &MessageRole::Tool, &[]);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn convert_messages_links_tool_results_to_tool_calls() {
+        let args = LlmChatArgs {
+            messages: vec![
+                text_message(ChatRole::User, "look it up"),
+                assistant_tool_call_message("c1", "lookup"),
+                // Empty fn_name is resolved from the preceding ToolCalls.
+                proto_tool_result_message("c1", "", "42"),
+            ],
+            ..Default::default()
+        };
+        let converted = TEST_RUNTIME.block_on(OllamaChatService::convert_messages(&args));
+        assert_eq!(converted.len(), 3);
+
+        let call = &converted[1].tool_calls[0];
+        assert_eq!(call.id.as_deref(), Some("c1"));
+        assert_eq!(call.function.name, "lookup");
+        assert_eq!(call.function.index, None);
+
+        let tool = &converted[2];
+        assert_eq!(tool.role, MessageRole::Tool);
+        assert_eq!(tool.content, "42");
+        assert_eq!(tool.tool_name.as_deref(), Some("lookup"));
+        assert_eq!(tool.tool_call_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn convert_messages_prefers_explicit_tool_result_fn_name() {
+        let args = LlmChatArgs {
+            messages: vec![
+                assistant_tool_call_message("c1", "lookup"),
+                proto_tool_result_message("c1", "explicit_name", "42"),
+            ],
+            ..Default::default()
+        };
+        let converted = TEST_RUNTIME.block_on(OllamaChatService::convert_messages(&args));
+        assert_eq!(converted[1].tool_name.as_deref(), Some("explicit_name"));
+    }
+
+    #[test]
+    fn to_ollama_tool_call_omits_empty_call_id() {
+        use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_args::message_content::ToolCall;
+        let call = OllamaChatService::to_ollama_tool_call(&ToolCall {
+            call_id: String::new(),
+            fn_name: "lookup".to_string(),
+            fn_arguments: "{}".to_string(),
+        });
+        assert_eq!(call.id, None);
+    }
+
+    #[test]
+    fn call_id_for_uses_ollama_issued_id() {
+        let call = ollama_tool_call(Some("call_x"), "lookup");
+        assert_eq!(OllamaChatService::call_id_for(&call), "call_x");
+    }
+
+    #[test]
+    fn call_id_for_generates_unique_id_when_missing() {
+        for call in [
+            ollama_tool_call(None, "lookup"),
+            ollama_tool_call(Some(""), "lookup"),
+        ] {
+            let first = OllamaChatService::call_id_for(&call);
+            let second = OllamaChatService::call_id_for(&call);
+            assert!(!first.is_empty());
+            assert_ne!(first, second);
+        }
+    }
+
+    #[test]
+    fn tool_result_message_carries_tool_name_and_call_id() {
+        let message = OllamaChatService::tool_result_message(
+            &ollama_tool_call(Some("call_x"), "lookup"),
+            "42".to_string(),
+        );
+        assert_eq!(message.role, MessageRole::Tool);
+        assert_eq!(message.content, "42");
+        assert_eq!(message.tool_name.as_deref(), Some("lookup"));
+        assert_eq!(message.tool_call_id.as_deref(), Some("call_x"));
+
+        let without_id = OllamaChatService::tool_result_message(
+            &ollama_tool_call(None, "lookup"),
+            "42".to_string(),
+        );
+        assert_eq!(without_id.tool_name.as_deref(), Some("lookup"));
+        assert_eq!(without_id.tool_call_id, None);
+    }
+
+    #[test]
+    fn request_chat_sends_tool_call_ids_and_names() {
+        TEST_RUNTIME.block_on(async {
+            let response = serde_json::json!({
+                "model": "test-model",
+                "created_at": "2024-01-01T00:00:00Z",
+                "message": {"role": "assistant", "content": "the answer is 42"},
+                "done": true
+            });
+            let (address, server) =
+                spawn_mock_ollama("application/json", response.to_string()).await;
+            let service = mock_service(address).await;
+            let args = LlmChatArgs {
+                messages: vec![
+                    text_message(ChatRole::User, "look it up"),
+                    assistant_tool_call_message("c1", "lookup"),
+                    proto_tool_result_message("c1", "", "42"),
+                ],
+                ..Default::default()
+            };
+
+            service
+                .request_chat(args, opentelemetry::Context::current(), HashMap::new())
+                .await
+                .unwrap();
+
+            let request = server.await.unwrap();
+            let messages = request["messages"].as_array().unwrap();
+            let assistant = messages
+                .iter()
+                .find(|m| m["role"] == "assistant")
+                .expect("assistant message should be sent");
+            let call = &assistant["tool_calls"][0];
+            assert_eq!(call["id"], "c1");
+            assert_eq!(call["function"]["name"], "lookup");
+            assert!(
+                call["function"].get("index").is_none(),
+                "index is response metadata and should not be sent: {call}"
+            );
+            let tool = messages
+                .iter()
+                .find(|m| m["role"] == "tool")
+                .expect("tool message should be sent");
+            assert_eq!(tool["tool_name"], "lookup");
+            assert_eq!(tool["tool_call_id"], "c1");
+            assert_eq!(tool["content"], "42");
+        });
+    }
+
+    #[test]
+    fn request_chat_manual_mode_returns_ollama_call_ids() {
+        TEST_RUNTIME.block_on(async {
+            let response = serde_json::json!({
+                "model": "test-model",
+                "created_at": "2024-01-01T00:00:00Z",
+                "message": tool_call_response_message(),
+                "done": true
+            });
+            let (address, server) =
+                spawn_mock_ollama("application/json", response.to_string()).await;
+            let service = mock_service(address).await;
+            let args = LlmChatArgs {
+                messages: vec![text_message(ChatRole::User, "look it up")],
+                ..Default::default()
+            };
+
+            let result = service
+                .request_chat(args, opentelemetry::Context::current(), HashMap::new())
+                .await
+                .unwrap();
+
+            assert_pending_call_ids(&result);
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn request_stream_chat_manual_mode_returns_ollama_call_ids() {
+        TEST_RUNTIME.block_on(async {
+            let chunks = [
+                serde_json::json!({
+                    "model": "test-model",
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "message": tool_call_response_message(),
+                    "done": false
+                }),
+                serde_json::json!({
+                    "model": "test-model",
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "message": {"role": "assistant", "content": ""},
+                    "done": true
+                }),
+            ];
+            let body: String = chunks.iter().map(|c| format!("{c}\n")).collect();
+            let (address, server) = spawn_mock_ollama("application/x-ndjson", body).await;
+            let service = mock_service(address).await;
+            let args = LlmChatArgs {
+                messages: vec![text_message(ChatRole::User, "look it up")],
+                ..Default::default()
+            };
+
+            let mut stream = Arc::new(service)
+                .request_stream_chat(args, HashMap::new(), None)
+                .await
+                .unwrap();
+            let mut pending = None;
+            while let Some(chunk) = stream.next().await {
+                if chunk.pending_tool_calls.is_some() {
+                    pending = Some(chunk);
+                }
+            }
+
+            assert_pending_call_ids(&pending.expect("pending tool calls should be streamed"));
+            server.await.unwrap();
+        });
     }
 
     #[test]

@@ -37,6 +37,22 @@ const TEST_MODEL: &str = "gpt-oss:20b";
 const OTLP_ADDR: &str = "http://otel-collector.default.svc.cluster.local:4317";
 const TEST_TIMEOUT: Duration = Duration::from_secs(300);
 
+// OLLAMA_TEST_HOST / OLLAMA_TEST_MODEL point these tests at another Ollama
+// server and model without editing the defaults above.
+fn ollama_host() -> String {
+    std::env::var("OLLAMA_TEST_HOST").unwrap_or_else(|_| OLLAMA_HOST.to_string())
+}
+
+fn test_model() -> String {
+    std::env::var("OLLAMA_TEST_MODEL").unwrap_or_else(|_| TEST_MODEL.to_string())
+}
+
+/// Only pull the default model: an overridden one is expected to be present
+/// already, and pulling a large model would stall the test.
+fn pull_test_model() -> bool {
+    std::env::var_os("OLLAMA_TEST_MODEL").is_none()
+}
+
 /// Create Ollama chat service for streaming tests
 async fn create_test_service() -> Result<Arc<OllamaChatService>> {
     // SAFETY: called in test setup before spawning threads
@@ -44,13 +60,13 @@ async fn create_test_service() -> Result<Arc<OllamaChatService>> {
     let app_module = create_hybrid_test_app().await?;
 
     let settings = OllamaRunnerSettings {
-        model: TEST_MODEL.to_string(),
-        base_url: Some(OLLAMA_HOST.to_string()),
+        model: test_model(),
+        base_url: Some(ollama_host()),
         system_prompt: Some(
             "You are a helpful assistant. When asked to run commands, you MUST use the available tools to execute them. Always call the runTask function when users ask for command execution."
                 .to_string(),
         ),
-        pull_model: Some(true),
+        pull_model: Some(pull_test_model()),
     };
 
     // Create function set for tool calls
@@ -101,7 +117,7 @@ fn create_manual_mode_args(message: &str) -> LlmChatArgs {
             extract_reasoning_content: Some(false),
             ..Default::default()
         }),
-        model: Some(TEST_MODEL.to_string()),
+        model: Some(test_model()),
         function_options: Some(FunctionOptions {
             use_function_calling: true,
             use_runners_as_function: Some(false),
@@ -351,7 +367,7 @@ fn test_streaming_without_tools() -> Result<()> {
                 extract_reasoning_content: Some(false),
                 ..Default::default()
             }),
-            model: Some(TEST_MODEL.to_string()),
+            model: Some(test_model()),
             function_options: None, // No tool calling
             json_schema: None,
         };

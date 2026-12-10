@@ -96,6 +96,43 @@ fn command_error_end(
     proto::stream_error::error_end_item(trailer.metadata.clone(), code, message, RUNNER_NAME)
 }
 
+/// Peak memory in KB reported to stream items, or `None` when not monitored or not yet measured.
+async fn peak_memory_kb(monitor: bool, max_memory: &Mutex<u64>) -> Option<u64> {
+    if !monitor {
+        return None;
+    }
+    let mem = *max_memory.lock().await;
+    (mem > 0).then_some(mem / 1024)
+}
+
+/// Builds the intermediate Data item for one stdout/stderr line of a running command.
+fn stream_line_item(
+    line: &[u8],
+    is_stderr: bool,
+    started_at: u64,
+    max_memory_kb: Option<u64>,
+) -> Option<ResultOutputItem> {
+    let text = Some(String::from_utf8_lossy(line).to_string());
+    let (stdout, stderr) = if is_stderr {
+        (None, text)
+    } else {
+        (text, None)
+    };
+    let result = CommandResult {
+        exit_code: None, // Not finished yet
+        stdout,
+        stderr,
+        execution_time_ms: None, // Not finished yet
+        started_at: Some(started_at),
+        max_memory_usage_kb: max_memory_kb,
+    };
+    ProstMessageCodec::serialize_message(&result)
+        .ok()
+        .map(|serialized| ResultOutputItem {
+            item: Some(Item::Data(serialized)),
+        })
+}
+
 /// Records the peak memory (bytes) of `pid` into `peak`, polling every 100ms
 /// until `stop` fires or the process is gone.
 async fn monitor_memory_usage(
@@ -933,9 +970,20 @@ impl RunnerTrait for CommandRunnerImpl {
                         tokio::select! {
                             stdout_result = stdout_fut, if !stdout_done => {
                                 match stdout_result {
-                                    Ok(0) => {
-                                        // EOF reached on stdout
+                                    Ok(0) | Err(_) => {
+                                        // EOF or read error; flush a last line lacking a trailing newline
+                                        // so it is not lost in either case
+                                        if let Err(e) = &stdout_result {
+                                            tracing::error!("Error reading from stdout: {:?}", e);
+                                        }
                                         stdout_done = true;
+                                        if !stdout_bytes.is_empty() {
+                                            let max_memory_kb = peak_memory_kb(should_monitor_memory, &max_memory).await;
+                                            if let Some(item) = stream_line_item(&stdout_bytes, false, started_at, max_memory_kb) {
+                                                yield item;
+                                            }
+                                            stdout_bytes.clear();
+                                        }
                                     },
                                     Ok(n) => {
                                         // Process the bytes we read
@@ -946,25 +994,9 @@ impl RunnerTrait for CommandRunnerImpl {
                                         for (i, &b) in stdout_bytes.iter().enumerate() {
                                             if b == b'\n' {
                                                 if i > start {
-                                                    let line = &stdout_bytes[start..i];
-
-                                                    let result = CommandResult {
-                                                        exit_code: None, // Not finished yet
-                                                        stdout: Some(String::from_utf8_lossy(line).to_string()),
-                                                        stderr: None,
-                                                        execution_time_ms: None, // Not finished yet
-                                                        started_at: Some(started_at),
-                                                        max_memory_usage_kb: if should_monitor_memory {
-                                                            let mem = *max_memory.lock().await;
-                                                            if mem > 0 { Some(mem/1024) } else { None }
-                                                        } else { None },
-                                                    };
-
-                                                    // Serialize and send
-                                                    if let Ok(serialized) = ProstMessageCodec::serialize_message(&result) {
-                                                        yield ResultOutputItem {
-                                                            item: Some(Item::Data(serialized)),
-                                                        };
+                                                    let max_memory_kb = peak_memory_kb(should_monitor_memory, &max_memory).await;
+                                                    if let Some(item) = stream_line_item(&stdout_bytes[start..i], false, started_at, max_memory_kb) {
+                                                        yield item;
                                                     }
                                                 }
                                                 start = i + 1;
@@ -978,17 +1010,24 @@ impl RunnerTrait for CommandRunnerImpl {
                                             stdout_bytes.clear();
                                         }
                                     },
-                                    Err(e) => {
-                                        tracing::error!("Error reading from stdout: {:?}", e);
-                                        stdout_done = true;
-                                    }
                                 }
                             },
                             stderr_result = stderr_fut, if !stderr_done => {
                                 match stderr_result {
-                                    Ok(0) => {
-                                        // EOF reached on stderr
+                                    Ok(0) | Err(_) => {
+                                        // EOF or read error; flush a last line lacking a trailing newline
+                                        // so it is not lost in either case
+                                        if let Err(e) = &stderr_result {
+                                            tracing::error!("Error reading from stderr: {:?}", e);
+                                        }
                                         stderr_done = true;
+                                        if !stderr_bytes.is_empty() {
+                                            let max_memory_kb = peak_memory_kb(should_monitor_memory, &max_memory).await;
+                                            if let Some(item) = stream_line_item(&stderr_bytes, true, started_at, max_memory_kb) {
+                                                yield item;
+                                            }
+                                            stderr_bytes.clear();
+                                        }
                                     },
                                     Ok(n) => {
                                         // Process the bytes we read
@@ -999,25 +1038,9 @@ impl RunnerTrait for CommandRunnerImpl {
                                         for (i, &b) in stderr_bytes.iter().enumerate() {
                                             if b == b'\n' {
                                                 if i > start {
-                                                    let line = &stderr_bytes[start..i];
-
-                                                    let result = CommandResult {
-                                                        exit_code: None, // Not finished yet
-                                                        stdout: None,
-                                                        stderr: Some(String::from_utf8_lossy(line).to_string()),
-                                                        execution_time_ms: None, // Not finished yet
-                                                        started_at: Some(started_at),
-                                                        max_memory_usage_kb: if should_monitor_memory {
-                                                            let mem = *max_memory.lock().await;
-                                                            if mem > 0 { Some(mem/1024) } else { None }
-                                                        } else { None },
-                                                    };
-
-                                                    // Serialize and send
-                                                    if let Ok(serialized) = ProstMessageCodec::serialize_message(&result) {
-                                                        yield ResultOutputItem {
-                                                            item: Some(Item::Data(serialized)),
-                                                        };
+                                                    let max_memory_kb = peak_memory_kb(should_monitor_memory, &max_memory).await;
+                                                    if let Some(item) = stream_line_item(&stderr_bytes[start..i], true, started_at, max_memory_kb) {
+                                                        yield item;
                                                     }
                                                 }
                                                 start = i + 1;
@@ -1031,10 +1054,6 @@ impl RunnerTrait for CommandRunnerImpl {
                                             stderr_bytes.clear();
                                         }
                                     },
-                                    Err(e) => {
-                                        tracing::error!("Error reading from stderr: {:?}", e);
-                                        stderr_done = true;
-                                    }
                                 }
                             },
                             exit_result = child.wait(), if !process_exited => {
@@ -1793,6 +1812,72 @@ mod tests {
             .await
             .expect("cancellation should abort the blocked stdin writer while waiting for exit")
             .unwrap();
+    }
+
+    /// Runs `script` via bash in stream mode and returns the (stdout, stderr)
+    /// lines of the intermediate Data items.
+    async fn stream_output_lines(script: &str) -> (Vec<String>, Vec<String>) {
+        let mut runner = CommandRunnerImpl::new();
+        let arg = CommandArgs {
+            command: "/bin/bash".to_string(),
+            args: vec!["-c".to_string(), script.to_string()],
+            with_memory_monitoring: false,
+            treat_nonzero_as_error: false,
+            success_exit_codes: vec![],
+            working_dir: "".to_string(),
+            stdin: String::new(),
+        };
+        let mut stream = runner
+            .run_stream(
+                &ProstMessageCodec::serialize_message(&arg).unwrap(),
+                HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let (mut stdout, mut stderr) = (vec![], vec![]);
+        while let Some(item) = stream.next().await {
+            if let Some(Item::Data(data)) = item.item {
+                let result =
+                    ProstMessageCodec::deserialize_message::<CommandResult>(&data).unwrap();
+                stdout.extend(result.stdout);
+                stderr.extend(result.stderr);
+            }
+        }
+        (stdout, stderr)
+    }
+
+    #[tokio::test]
+    async fn test_run_stream_emits_unterminated_last_stdout_line() {
+        let (stdout, stderr) = stream_output_lines("printf 'a\\nb'").await;
+        assert_eq!(stdout, vec!["a", "b"]);
+        assert!(stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_run_stream_emits_unterminated_last_stderr_line() {
+        let (stdout, stderr) = stream_output_lines("printf 'a\\nb' >&2").await;
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, vec!["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn test_run_stream_does_not_duplicate_terminated_last_line() {
+        let (stdout, _) = stream_output_lines("printf 'a\\nb\\n'").await;
+        assert_eq!(stdout, vec!["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn test_run_stream_emits_single_unterminated_line() {
+        let (stdout, _) = stream_output_lines("printf 'x'").await;
+        assert_eq!(stdout, vec!["x"]);
+    }
+
+    #[tokio::test]
+    async fn test_run_stream_emits_nothing_for_empty_output() {
+        let (stdout, stderr) = stream_output_lines("true").await;
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
     }
 
     #[tokio::test]

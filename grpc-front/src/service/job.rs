@@ -18,11 +18,31 @@ use jobworkerp_base::error::JobWorkerError;
 use prost::Message;
 use proto::jobworkerp::data::result_output_item;
 use proto::jobworkerp::data::{Job, JobId, JobProcessingStatus, JobResult, StreamingType};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc;
 use tonic::Response;
 use tonic::metadata::MetadataValue;
+
+const JOBWORKERP_HEADER_PREFIX: &str = "jobworkerp-";
+
+/// Converts request metadata into the metadata stored with an enqueued job.
+/// `jobworkerp-*` headers (the auth token among them) are addressed to this server and must
+/// never be persisted with the job.
+fn job_metadata(metadata: tonic::metadata::MetadataMap) -> HashMap<String, String> {
+    metadata
+        .into_headers()
+        .iter()
+        .filter(|(key, _)| !key.as_str().starts_with(JOBWORKERP_HEADER_PREFIX))
+        .filter_map(|(key, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (key.as_str().to_string(), value.to_string()))
+        })
+        .collect()
+}
 
 /// Convert a ResultOutputStream into a gRPC-compatible stream that ends on End item.
 fn wrap_result_output_stream(
@@ -437,7 +457,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
     ) -> Result<tonic::Response<CreateJobResponse>, tonic::Status> {
         let _span = Self::trace_request("job", "create", &super::without_metadata(&request));
         let (metadata, _extensions, req) = request.into_parts();
-        let metadata = Arc::new(super::process_metadata(metadata)?);
+        let metadata = Arc::new(job_metadata(metadata));
         self.validate_create(&req)?;
         // Reject client-stream-only runners from non-client-stream enqueue
         {
@@ -556,7 +576,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
             &super::without_metadata(&request),
         );
         let (metadata, _, req) = request.into_parts();
-        let metadata = Arc::new(super::process_metadata(metadata)?);
+        let metadata = Arc::new(job_metadata(metadata));
         self.validate_create(&req)?;
         validate_enqueue_for_result_request(&req)?;
 
@@ -627,7 +647,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
     ) -> Result<tonic::Response<Self::EnqueueForStreamStream>, tonic::Status> {
         let _span = Self::trace_request("job", "create", &super::without_metadata(&request));
         let (metadata, _, req) = request.into_parts();
-        let metadata = Arc::new(super::process_metadata(metadata)?);
+        let metadata = Arc::new(job_metadata(metadata));
         self.validate_create(&req)?;
         // Reject client-stream-only runners from non-client-stream enqueue
         let worker = {
@@ -691,7 +711,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
     ) -> Result<tonic::Response<Self::EnqueueWithClientStreamStream>, tonic::Status> {
         let _span = Self::trace_request("job", "enqueue_with_client_stream", &request);
         let (metadata, _, mut client_stream) = request.into_parts();
-        let metadata = Arc::new(super::process_metadata(metadata)?);
+        let metadata = Arc::new(job_metadata(metadata));
 
         // 1. First message MUST be job_request
         let first_msg = client_stream
@@ -1259,6 +1279,44 @@ impl JobGrpcImpl {
         );
 
         status
+    }
+}
+
+#[cfg(test)]
+mod job_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_client_headers_and_drops_jobworkerp_headers() {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert("x-request-id", "req-1".parse().unwrap());
+        metadata.insert("jobworkerp-auth", "private-auth-token".parse().unwrap());
+        metadata.insert("jobworkerp-other", "internal".parse().unwrap());
+
+        assert_eq!(
+            job_metadata(metadata),
+            HashMap::from([("x-request-id".to_string(), "req-1".to_string())])
+        );
+    }
+
+    #[test]
+    fn skips_values_that_are_not_visible_ascii() {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert("x-visible", "ok".parse().unwrap());
+        metadata.insert(
+            "x-opaque",
+            MetadataValue::try_from(&b"\xffbinary"[..]).unwrap(),
+        );
+
+        assert_eq!(
+            job_metadata(metadata),
+            HashMap::from([("x-visible".to_string(), "ok".to_string())])
+        );
+    }
+
+    #[test]
+    fn returns_empty_map_for_empty_metadata() {
+        assert!(job_metadata(tonic::metadata::MetadataMap::new()).is_empty());
     }
 }
 

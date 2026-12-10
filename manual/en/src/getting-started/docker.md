@@ -55,7 +55,7 @@ docker-compose -f docker-compose-scalable.yml up --scale jobworkerp-worker=3
 Set `DOCKER_SOCKET_GID` in the shell that starts Compose, not in
 `compose-scalable.env`. Do not make the socket world-writable.
 
-Set `AUTH_TOKEN` for deployments that expose gRPC. Protected gRPC requests must include the metadata header `jobworkerp-auth: <AUTH_TOKEN>`. **Do not set `AUTH_TOKEN` when using the Admin UI**: the bundled Admin UI client does not yet send this header, so protected calls (e.g. job enqueue) would fail with `Unauthenticated`. Leave `AUTH_TOKEN` unset until Admin UI support for the auth header is added.
+Set `AUTH_TOKEN` for deployments that expose gRPC. When `AUTH_TOKEN` is set, every business gRPC service (read-only RPCs included) requires the metadata header `jobworkerp-auth: <AUTH_TOKEN>`; only the gRPC health check and server reflection are exempt. **Do not set `AUTH_TOKEN` when using the Admin UI**: the bundled Admin UI client does not yet send this header, so every call from it would fail with `Unauthenticated`. Leave `AUTH_TOKEN` unset until Admin UI support for the auth header is added.
 
 ## Accessing After Launch
 

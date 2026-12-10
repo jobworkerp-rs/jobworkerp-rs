@@ -372,11 +372,10 @@ service EchoService { rpc Echo(EchoRequest) returns (EchoResponse); }
         use tokio_rustls::TlsAcceptor;
         use tokio_rustls::rustls::{
             ServerConfig,
-            crypto::ring,
             pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
         };
 
-        let _ = ring::default_provider().install_default();
+        crate::runner::tls::install_default_crypto_provider();
         let CertifiedKey { cert, signing_key } =
             generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_der = CertificateDer::from(cert.der().to_vec());

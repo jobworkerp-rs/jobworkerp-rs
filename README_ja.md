@@ -169,6 +169,8 @@ $ docker run -p 8080:8080 -p 9000:9000 -p 8000:8000 -p 8001:8001 \
   jobworkerp-all-in-one
 ```
 
+gRPC を公開する環境では `AUTH_TOKEN` を設定してください。`AUTH_TOKEN` 設定時は、すべての業務 gRPC サービス（Worker, Runner, Job, JobResult, JobProcessingStatus, JobRestore, FunctionSet, Function, WorkerInstance。参照系 RPC を含む）で metadata header `jobworkerp-auth: <AUTH_TOKEN>` が必要です。gRPC の health check と server reflection だけは対象外です。**Admin UI を使う場合は `AUTH_TOKEN` を設定しないでください**: 同梱の Admin UI クライアントはこのヘッダをまだ送信しないため、Admin UI からのすべての呼び出しが `Unauthenticated` で失敗します。Admin UI が認証ヘッダに対応するまでは `AUTH_TOKEN` を未設定のままにしてください。
+
 **ポート構成:**
 
 | ポート | サービス | アクセスURL |
@@ -424,6 +426,7 @@ SQLite は起動時に `infra/sql/migrations/sqlite` の正規 migration を自�
 | **GRPC設定** | GRPC_ADDR | grpcサーバアドレス:ポート | [::1]:9000 |
 | | USE_GRPC_WEB | grpcサーバでgRPC webを利用するか(boolean) | false |
 | | GRPC_WEB_ALLOWED_ORIGINS | ブラウザからgRPC-Webを呼び出せるオリジン(CORS)のカンマ区切りリスト。`*`で全オリジン許可(開発用のみ)。未設定の場合は他オリジンからのアクセスを許可しない。USE_GRPC_WEBがtrueのときのみ有効 | (未設定) |
+| | AUTH_TOKEN | 設定時、health / reflection を除くすべての gRPC サービスで `jobworkerp-auth` metadata として要求されるトークン | - |
 | **MCP設定** | MCP_CONFIG | MCPサーバー設定ファイルパス | mcp-settings.toml |
 | **ワーカーインスタンス設定** | WORKER_INSTANCE_ENABLED | ワーカーインスタンス登録の有効/無効 | true |
 | | WORKER_INSTANCE_HEARTBEAT_INTERVAL_SEC | ハートビート間隔 | 30 |

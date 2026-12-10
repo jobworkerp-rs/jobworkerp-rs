@@ -54,7 +54,7 @@ jsonschema = { workspace = true }
 libloading = { workspace = true }
 liquid = "0.26"
 nix = { workspace = true, features = ["signal"] }
-ollama-rs = { version = "0.3", default-features = false, features = [
+ollama-rs = { version = "0.3.7", default-features = false, features = [
     "rustls",
     "stream",
 ] }

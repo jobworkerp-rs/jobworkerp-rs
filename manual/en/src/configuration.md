@@ -50,7 +50,7 @@ before upgrading an existing database.
 | **gRPC Settings** | GRPC_ADDR | gRPC server address:port | 0.0.0.0:9000 |
 | | USE_GRPC_WEB | Whether to use gRPC web on the gRPC server (boolean) | false |
 | | GRPC_WEB_ALLOWED_ORIGINS | Comma-separated origins allowed to call gRPC-Web from browsers (CORS). `*` allows every origin (development only). Unset allows no cross-origin access. Only used when USE_GRPC_WEB is true | (unset) |
-| | AUTH_TOKEN | Token required by protected gRPC RPCs via `jobworkerp-auth` metadata when set | - |
+| | AUTH_TOKEN | Token required by all gRPC services except health/reflection via `jobworkerp-auth` metadata when set | - |
 | **Feature Flags** | MCP_ENABLED | Enable MCP server mode (all-in-one mode only) | false |
 | | MCP_ADDR | MCP server bind address | 127.0.0.1:8000 |
 | | AG_UI_ENABLED | Enable AG-UI server (all-in-one mode only) | false |

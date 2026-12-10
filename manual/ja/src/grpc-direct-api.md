@@ -63,7 +63,7 @@ grpcurl -plaintext localhost:9000 list jobworkerp.service.RunnerService
 grpcurl -plaintext localhost:9000 describe jobworkerp.service.JobRequest
 ```
 
-サーバーで `AUTH_TOKEN` を設定している場合、保護対象 RPC には `jobworkerp-auth` metadata header を付けます:
+サーバーで `AUTH_TOKEN` を設定している場合、health check と reflection を除くすべての RPC には `jobworkerp-auth` metadata header を付けます:
 
 ```bash
 AUTH_HEADER=()

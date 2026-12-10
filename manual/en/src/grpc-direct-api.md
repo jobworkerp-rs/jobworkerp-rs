@@ -63,7 +63,7 @@ grpcurl -plaintext localhost:9000 list jobworkerp.service.RunnerService
 grpcurl -plaintext localhost:9000 describe jobworkerp.service.JobRequest
 ```
 
-If `AUTH_TOKEN` is set on the server, add the `jobworkerp-auth` metadata header to protected RPCs:
+If `AUTH_TOKEN` is set on the server, add the `jobworkerp-auth` metadata header to every RPC except the health check and reflection:
 
 ```bash
 AUTH_HEADER=()

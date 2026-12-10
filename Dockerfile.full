@@ -3,12 +3,12 @@
 # For GitHub Actions, use `Dockerfile` instead (requires pre-built binary)
 
 # Admin UI Build Stage
-FROM node:20-slim AS ui-builder
+FROM node:24-slim AS ui-builder
 
 WORKDIR /app
 
-# Install pnpm
-RUN npm install -g pnpm
+# Use the pnpm version pinned in packageManager (admin-ui/package.json)
+RUN corepack enable
 
 # Copy admin-ui package files
 COPY admin-ui/package.json admin-ui/pnpm-lock.yaml admin-ui/pnpm-workspace.yaml ./

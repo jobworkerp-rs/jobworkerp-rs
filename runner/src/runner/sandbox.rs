@@ -845,16 +845,12 @@ impl RunnerTrait for SandboxRunner {
         metadata: HashMap<String, String>,
         using: Option<&str>,
     ) -> Result<BoxStream<'static, ResultOutputItem>> {
-        let client_stream = match using {
-            None | Some(DEFAULT_METHOD_NAME) => false,
-            Some(METHOD_RUN_WITH_CLIENT) => true,
-            Some(method) => bail!("unsupported SANDBOX method: {method}"),
-        };
+        let client_stream = client_stream_for(using)?;
         self.run_stream_inner(arg, metadata, client_stream).await
     }
 
     fn supports_client_stream(&self, using: Option<&str>) -> bool {
-        using == Some(METHOD_RUN_WITH_CLIENT)
+        super::method_name(using) == METHOD_RUN_WITH_CLIENT
     }
 
     fn setup_client_stream_channel(
@@ -1261,9 +1257,40 @@ impl ClientInputSink for ExecInputSink {
     }
 }
 
+/// Whether `using` selects the client-streaming method; unset and empty mean `run`.
+fn client_stream_for(using: Option<&str>) -> Result<bool> {
+    match super::method_name(using) {
+        DEFAULT_METHOD_NAME => Ok(false),
+        METHOD_RUN_WITH_CLIENT => Ok(true),
+        method => Err(super::invalid(format!(
+            "unsupported SANDBOX method: {method}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_stream_for_treats_unset_and_empty_as_run() {
+        assert!(!client_stream_for(None).unwrap());
+        assert!(!client_stream_for(Some("")).unwrap());
+        assert!(!client_stream_for(Some(DEFAULT_METHOD_NAME)).unwrap());
+        assert!(client_stream_for(Some(METHOD_RUN_WITH_CLIENT)).unwrap());
+    }
+
+    #[test]
+    fn client_stream_for_rejects_unknown_method() {
+        assert!(client_stream_for(Some("unknown")).is_err());
+    }
+
+    #[test]
+    fn empty_using_is_not_client_stream() {
+        let runner = SandboxRunner::new();
+        assert!(!runner.supports_client_stream(Some("")));
+        assert!(!runner.skip_stream_idle_timeout(Some("")));
+    }
 
     #[test]
     fn only_run_with_client_skips_the_worker_idle_timeout() {

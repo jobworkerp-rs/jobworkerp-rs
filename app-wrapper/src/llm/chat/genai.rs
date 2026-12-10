@@ -24,7 +24,7 @@ use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_args::message_content::
 use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_result::message_content;
 use jobworkerp_runner::jobworkerp::runner::llm::llm_runner_settings::GenaiRunnerSettings;
 use jobworkerp_runner::jobworkerp::runner::llm::{
-    LlmChatArgs, LlmChatResult, PendingToolCalls, ToolCallRequest, llm_chat_result,
+    LlmChatArgs, LlmChatResult, ToolCallRequest, llm_chat_result,
 };
 use proto::jobworkerp::data::{ResultOutputItem, StreamErrorCode, result_output_item};
 use std::collections::HashMap;
@@ -435,18 +435,10 @@ impl GenaiChatService {
                     continue;
                 }
                 Some(ProtoContent::ToolResults(tr)) => {
-                    // Re-run resolve_tool_results so fn_name is forwarded
-                    // to genai. validate_all_tool_results already guarded
-                    // this at request_chat entry, so an Err here means a
-                    // programming error rather than client input.
-                    match ToolConverter::resolve_tool_results(&messages[..idx], tr) {
-                        Ok(resolved) => Self::resolved_tool_results_to_genai_content(&resolved),
-                        Err(e) => {
-                            tracing::error!(
-                                "internal: tool_results resolution failed after validation: {e}"
-                            );
-                            continue;
-                        }
+                    // Re-resolve so fn_name is forwarded to genai.
+                    match ToolConverter::resolve_validated_tool_results(&messages[..idx], tr) {
+                        Some(resolved) => Self::resolved_tool_results_to_genai_content(&resolved),
+                        None => continue,
                     }
                 }
                 None => continue,
@@ -671,34 +663,7 @@ impl GenaiChatService {
                     })
                     .collect();
 
-                let tool_calls_content: Vec<llm_chat_result::message_content::ToolCall> =
-                    pending_calls
-                        .iter()
-                        .map(|tc| llm_chat_result::message_content::ToolCall {
-                            call_id: tc.call_id.clone(),
-                            fn_name: tc.fn_name.clone(),
-                            fn_arguments: tc.fn_arguments.clone(),
-                        })
-                        .collect();
-
-                Ok(LlmChatResult {
-                    content: Some(llm_chat_result::MessageContent {
-                        content: Some(message_content::Content::ToolCalls(
-                            llm_chat_result::message_content::ToolCalls {
-                                calls: tool_calls_content,
-                            },
-                        )),
-                    }),
-                    reasoning_content: None,
-                    done: false,
-                    usage: None,
-                    pending_tool_calls: Some(PendingToolCalls {
-                        calls: pending_calls,
-                    }),
-                    requires_tool_execution: Some(true),
-                    tool_execution_results: vec![],
-                    tool_execution_started: None,
-                })
+                Ok(ToolConverter::pending_tool_calls_result(pending_calls))
             }
         }
     }
@@ -1478,32 +1443,8 @@ impl GenaiChatService {
                                 filter_selector_tools,
                             );
                             if !pending_calls.is_empty() {
-
-                                let tool_calls_content: Vec<llm_chat_result::message_content::ToolCall> =
-                                    pending_calls
-                                        .iter()
-                                        .map(|tc| llm_chat_result::message_content::ToolCall {
-                                            call_id: tc.call_id.clone(),
-                                            fn_name: tc.fn_name.clone(),
-                                            fn_arguments: tc.fn_arguments.clone(),
-                                        })
-                                        .collect();
-
-                                let llm_result = LlmChatResult {
-                                    content: Some(llm_chat_result::MessageContent {
-                                        content: Some(message_content::Content::ToolCalls(
-                                            llm_chat_result::message_content::ToolCalls {
-                                                calls: tool_calls_content,
-                                            },
-                                        )),
-                                    }),
-                                    done: false,
-                                    pending_tool_calls: Some(PendingToolCalls {
-                                        calls: pending_calls,
-                                    }),
-                                    requires_tool_execution: Some(true),
-                                    ..Default::default()
-                                };
+                                let llm_result =
+                                    ToolConverter::pending_tool_calls_result(pending_calls);
                                 let bytes = prost::Message::encode_to_vec(&llm_result);
                                 if !bytes.is_empty() {
                                     yield ResultOutputItem {

@@ -87,6 +87,7 @@ uuid = { workspace = true }
 tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
+jobworkerp-base = { path = "../base", features = ["test-utils"] }
 rcgen = "0.14"
 tokio-rustls = "0.26"
 # Self-reference so integration tests can access the test-utils gated module

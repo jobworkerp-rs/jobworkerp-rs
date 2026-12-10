@@ -80,6 +80,7 @@ pub mod sandbox;
 pub mod stream_collect;
 pub(crate) mod terminal_session;
 pub mod timeout_config;
+pub(crate) mod tls;
 pub mod workflow_unified;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -117,14 +118,14 @@ macro_rules! schema_to_json_string_option {
 
 /// Method a job asks for. Unset and empty both mean the default method, as in
 /// enqueue validation, so a client sending an empty `using` keeps working.
-pub(crate) fn method_name(using: Option<&str>) -> &str {
+pub fn method_name(using: Option<&str>) -> &str {
     match using {
         None | Some("") => proto::DEFAULT_METHOD_NAME,
         Some(name) => name,
     }
 }
 
-pub(crate) fn invalid(message: impl Into<String>) -> anyhow::Error {
+pub fn invalid(message: impl Into<String>) -> anyhow::Error {
     jobworkerp_base::error::JobWorkerError::InvalidParameter(message.into()).into()
 }
 

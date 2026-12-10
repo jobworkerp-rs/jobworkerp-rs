@@ -1,9 +1,11 @@
 use app::app::function::helper::McpNameConverter;
 use command_utils::util::json_schema::SchemaCombiner;
 use jobworkerp_base::error::JobWorkerError;
-use jobworkerp_runner::jobworkerp::runner::llm::LlmChatArgs;
 use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_args::ChatRole;
 use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_args::message_content::ToolExecutionRequest;
+use jobworkerp_runner::jobworkerp::runner::llm::{
+    LlmChatArgs, LlmChatResult, PendingToolCalls, ToolCallRequest,
+};
 use proto::jobworkerp::function::data::FunctionSpecs;
 use rmcp::ErrorData as McpError;
 use rmcp::model::{ListToolsResult, Tool};
@@ -47,7 +49,7 @@ impl ResolvedToolResult {
     /// Render `content` with the cross-provider error marker policy applied.
     ///
     /// Providers that lack a native `is_error` field (OpenAI / Gemini /
-    /// llama-cpp via the OAI-shaped jinja templates) must encode failure into
+    /// llama-cpp via the OAI-shaped jinja templates / Ollama) must encode failure into
     /// the content text itself. We prepend `[ERROR] ` so the model still sees
     /// the textual outcome and can route around it. Providers with a native
     /// field (e.g. Anthropic) should bypass this helper and pass `is_error`
@@ -896,6 +898,49 @@ impl ToolConverter {
             Self::resolve_tool_results(&args.messages[..idx], tr)?;
         }
         Ok(())
+    }
+
+    /// Resolve a `ToolResults` payload that `validate_all_tool_results`
+    /// already accepted at request entry. Provider adapters re-resolve while
+    /// converting messages to fill an empty fn_name; a failure here is a
+    /// programming error, so it is logged and the message is skipped.
+    pub fn resolve_validated_tool_results(
+        prefix: &[jobworkerp_runner::jobworkerp::runner::llm::llm_chat_args::ChatMessage],
+        results: &jobworkerp_runner::jobworkerp::runner::llm::llm_chat_args::message_content::ToolResults,
+    ) -> Option<Vec<ResolvedToolResult>> {
+        Self::resolve_tool_results(prefix, results)
+            .inspect_err(|e| {
+                tracing::error!("internal: tool_results resolution failed after validation: {e}")
+            })
+            .ok()
+    }
+
+    /// Manual-mode result handing tool calls back to the client for approval.
+    /// The calls are carried both as message content and as pending calls.
+    pub fn pending_tool_calls_result(pending_calls: Vec<ToolCallRequest>) -> LlmChatResult {
+        use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_result::{
+            MessageContent,
+            message_content::{Content, ToolCall, ToolCalls},
+        };
+        let calls = pending_calls
+            .iter()
+            .map(|tc| ToolCall {
+                call_id: tc.call_id.clone(),
+                fn_name: tc.fn_name.clone(),
+                fn_arguments: tc.fn_arguments.clone(),
+            })
+            .collect();
+        LlmChatResult {
+            content: Some(MessageContent {
+                content: Some(Content::ToolCalls(ToolCalls { calls })),
+            }),
+            done: false,
+            pending_tool_calls: Some(PendingToolCalls {
+                calls: pending_calls,
+            }),
+            requires_tool_execution: Some(true),
+            ..Default::default()
+        }
     }
 
     /// Check if a tool execution request is a selector pseudo-tool, and if so,
@@ -3096,6 +3141,68 @@ mod tests {
             ProtoContent::ToolResults(r) => r.clone(),
             other => panic!("expected ToolResults, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_resolve_validated_tool_results_returns_resolved() {
+        let messages = [
+            assistant_with_tool_calls(vec![("c1", "tool_a")]),
+            tool_msg_with_results(vec![("c1", "", "ok", false)]),
+        ];
+        let results = extract_tool_results(&messages[1]);
+        let resolved =
+            ToolConverter::resolve_validated_tool_results(&messages[..1], &results).unwrap();
+        assert_eq!(resolved[0].fn_name, "tool_a");
+    }
+
+    #[test]
+    fn test_resolve_validated_tool_results_none_on_unmatched_call_id() {
+        let messages = [
+            assistant_with_tool_calls(vec![("c1", "tool_a")]),
+            tool_msg_with_results(vec![("c9", "", "ok", false)]),
+        ];
+        let results = extract_tool_results(&messages[1]);
+        assert!(ToolConverter::resolve_validated_tool_results(&messages[..1], &results).is_none());
+    }
+
+    #[test]
+    fn test_pending_tool_calls_result_mirrors_calls_in_content() {
+        use jobworkerp_runner::jobworkerp::runner::llm::ToolCallRequest;
+        use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_result::message_content::Content;
+        let calls: Vec<ToolCallRequest> = ["c1", "c2"]
+            .iter()
+            .map(|id| ToolCallRequest {
+                call_id: id.to_string(),
+                fn_name: format!("fn_{id}"),
+                fn_arguments: "{}".to_string(),
+            })
+            .collect();
+
+        let result = ToolConverter::pending_tool_calls_result(calls.clone());
+
+        assert!(!result.done);
+        assert_eq!(result.requires_tool_execution, Some(true));
+        assert_eq!(result.pending_tool_calls.unwrap().calls, calls);
+        let Some(Content::ToolCalls(content)) = result.content.and_then(|c| c.content) else {
+            panic!("tool calls should be returned as content");
+        };
+        let content: Vec<_> = content
+            .calls
+            .into_iter()
+            .map(|c| (c.call_id, c.fn_name, c.fn_arguments))
+            .collect();
+        let expected: Vec<_> = calls
+            .into_iter()
+            .map(|c| (c.call_id, c.fn_name, c.fn_arguments))
+            .collect();
+        assert_eq!(content, expected);
+    }
+
+    #[test]
+    fn test_pending_tool_calls_result_empty_calls() {
+        let result = ToolConverter::pending_tool_calls_result(vec![]);
+        assert!(result.pending_tool_calls.unwrap().calls.is_empty());
+        assert_eq!(result.requires_tool_execution, Some(true));
     }
 
     #[test]

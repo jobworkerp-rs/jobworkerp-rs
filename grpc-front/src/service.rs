@@ -10,8 +10,6 @@ pub mod validation;
 pub mod worker;
 pub mod worker_instance;
 
-use std::collections::HashMap;
-
 /// Trace the request without ever passing authentication metadata to a Debug renderer.
 /// Keep only validated W3C parent context and a bounded route path so existing distributed
 /// tracing remains linked. The borrowed body avoids cloning potentially large Worker arguments.
@@ -50,56 +48,115 @@ fn valid_traceparent(value: &str) -> bool {
 
 pub const JOB_RESULT_HEADER_NAME: &str = "x-job-result-bin";
 pub const JOB_ID_HEADER_NAME: &str = "x-job-id-bin";
-// prefix for jobworkerp metadata(closed headers from runner)
-const JOBWORKERP_HEADER_PREFIX: &str = "jobworkerp-";
 
-// divide metadata to HashMap (for jobworkerp metadata, inner use)
-#[allow(clippy::result_large_err)]
-pub fn process_metadata(
-    metadata: tonic::metadata::MetadataMap,
-) -> Result<HashMap<String, String>, tonic::Status> {
-    let mut jobworkerp_metadata = HashMap::new();
-    let mut other_metadata = HashMap::new();
+// Shared-secret authentication: clients send the same value as the AUTH_TOKEN env var.
+const AUTH_TOKEN_ENV_KEY: &str = "AUTH_TOKEN";
+const AUTH_HEADER_KEY: &str = "jobworkerp-auth";
 
-    for (key, value) in metadata.into_headers().iter() {
-        let key_str = key.as_str();
-
-        if key_str.starts_with(JOBWORKERP_HEADER_PREFIX) {
-            // jobworkerp metadata
-            let clean_key = key_str
-                .trim_start_matches(JOBWORKERP_HEADER_PREFIX)
-                .to_string();
-            if let Ok(val) = value.to_str() {
-                jobworkerp_metadata.insert(clean_key, val.to_string());
-            }
-        } else {
-            // other metadata
-            if let Ok(val) = value.to_str() {
-                other_metadata.insert(key_str.to_string(), val.to_string());
-            }
-        }
+/// Compare without early exit so response timing does not reveal how much of the token matched.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= (x ^ y) as usize;
     }
-    process_jobworkerp_metadata(jobworkerp_metadata)?;
-
-    Ok(other_metadata)
+    diff == 0
 }
 
-// XXX simple authentication for jobworkerp metadata (authentication env and header use the same value)
-const AUTH_TOKEN_ENV_KEY: &str = "AUTH_TOKEN";
+/// Checks the `jobworkerp-auth` header against `AUTH_TOKEN`.
+/// Passes through when `AUTH_TOKEN` is unset, for backward compatibility.
+/// The env var is read on every call so a changed token takes effect without restart.
 #[allow(clippy::result_large_err)]
-fn process_jobworkerp_metadata(
-    jobworkerp_metadata: HashMap<String, String>,
-) -> Result<HashMap<String, String>, tonic::Status> {
-    if let Ok(auth_token) = std::env::var(AUTH_TOKEN_ENV_KEY) {
-        if let Some(token) = jobworkerp_metadata.get("auth") {
-            if token != &auth_token {
-                return Err(tonic::Status::unauthenticated("Invalid auth token"));
+pub(crate) fn check_auth(metadata: &tonic::metadata::MetadataMap) -> Result<(), tonic::Status> {
+    let Ok(auth_token) = std::env::var(AUTH_TOKEN_ENV_KEY) else {
+        return Ok(());
+    };
+    match metadata
+        .get(AUTH_HEADER_KEY)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(token) if constant_time_eq(token.as_bytes(), auth_token.as_bytes()) => Ok(()),
+        Some(_) => Err(tonic::Status::unauthenticated("Invalid auth token")),
+        None => Err(tonic::Status::unauthenticated("Missing auth token")),
+    }
+}
+
+/// tonic interceptor that protects a whole service with `AUTH_TOKEN`.
+#[allow(clippy::result_large_err)]
+pub(crate) fn auth_interceptor(
+    request: tonic::Request<()>,
+) -> Result<tonic::Request<()>, tonic::Status> {
+    check_auth(request.metadata())?;
+    Ok(request)
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    // AUTH_TOKEN is process-global, so serialize the tests that touch it.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_token<R>(token: Option<&str>, f: impl FnOnce() -> R) -> R {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var(AUTH_TOKEN_ENV_KEY).ok();
+        // SAFETY: access is serialized by ENV_LOCK within this module's tests.
+        unsafe {
+            match token {
+                Some(v) => std::env::set_var(AUTH_TOKEN_ENV_KEY, v),
+                None => std::env::remove_var(AUTH_TOKEN_ENV_KEY),
             }
-        } else {
-            return Err(tonic::Status::unauthenticated("Missing auth token"));
         }
-    } // no env AUTH_TOKEN, skip authentication for backward compatibility
-    Ok(jobworkerp_metadata)
+        let result = f();
+        unsafe {
+            match previous {
+                Some(v) => std::env::set_var(AUTH_TOKEN_ENV_KEY, v),
+                None => std::env::remove_var(AUTH_TOKEN_ENV_KEY),
+            }
+        }
+        result
+    }
+
+    fn metadata_with(value: Option<&str>) -> tonic::metadata::MetadataMap {
+        let mut m = tonic::metadata::MetadataMap::new();
+        if let Some(v) = value {
+            m.insert(AUTH_HEADER_KEY, v.parse().unwrap());
+        }
+        m
+    }
+
+    #[test]
+    fn passes_without_env_token() {
+        with_token(None, || {
+            assert!(check_auth(&metadata_with(None)).is_ok());
+            assert!(check_auth(&metadata_with(Some("anything"))).is_ok());
+        });
+    }
+
+    #[test]
+    fn rejects_missing_header() {
+        with_token(Some("secret"), || {
+            let err = check_auth(&metadata_with(None)).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        });
+    }
+
+    #[test]
+    fn rejects_wrong_token_including_prefix_and_longer() {
+        with_token(Some("secret"), || {
+            for bad in ["wrong", "secre", "secret1", ""] {
+                let err = check_auth(&metadata_with(Some(bad))).unwrap_err();
+                assert_eq!(err.code(), tonic::Code::Unauthenticated, "token={bad:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn accepts_correct_token() {
+        with_token(Some("secret"), || {
+            assert!(check_auth(&metadata_with(Some("secret"))).is_ok());
+        });
+    }
 }
 
 #[cfg(test)]

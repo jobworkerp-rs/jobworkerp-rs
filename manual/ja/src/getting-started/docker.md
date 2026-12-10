@@ -55,7 +55,7 @@ docker-compose -f docker-compose-scalable.yml up --scale jobworkerp-worker=3
 `DOCKER_SOCKET_GID` は `compose-scalable.env` ではなく Compose を起動するシェルで設定します。
 ソケットを world-writable に変更しないでください。
 
-gRPC を公開する環境では `AUTH_TOKEN` を設定してください。保護対象の gRPC リクエストでは metadata header として `jobworkerp-auth: <AUTH_TOKEN>` を送信します。**Admin UI を使う場合は `AUTH_TOKEN` を設定しないでください**: 同梱の Admin UI クライアントはこのヘッダをまだ送信しないため、保護対象の呼び出し（ジョブ投入など）が `Unauthenticated` で失敗します。Admin UI が認証ヘッダに対応するまでは `AUTH_TOKEN` を未設定のままにしてください。
+gRPC を公開する環境では `AUTH_TOKEN` を設定してください。`AUTH_TOKEN` 設定時は、health check と reflection を除くすべての業務 gRPC サービス（参照系 RPC を含む）で metadata header `jobworkerp-auth: <AUTH_TOKEN>` が必要です。**Admin UI を使う場合は `AUTH_TOKEN` を設定しないでください**: 同梱の Admin UI クライアントはこのヘッダをまだ送信しないため、Admin UI からのすべての呼び出しが `Unauthenticated` で失敗します。Admin UI が認証ヘッダに対応するまでは `AUTH_TOKEN` を未設定のままにしてください。
 
 ## 起動後のアクセス
 

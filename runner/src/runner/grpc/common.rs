@@ -92,6 +92,8 @@ impl GrpcConnection {
         }
 
         if settings.tls {
+            // Custom-CA connections need it too; see install_default_crypto_provider.
+            crate::runner::tls::install_default_crypto_provider();
             let mut tls_config = ClientTlsConfig::new();
 
             if let Some(tls_settings) = &settings.tls_config {
@@ -108,7 +110,6 @@ impl GrpcConnection {
                     tls_config = tls_config.ca_certificate(Certificate::from_pem(ca_cert));
                 } else {
                     // Use system root CAs when no custom CA is specified
-                    let _ = rustls::crypto::ring::default_provider().install_default();
                     tls_config = tls_config.with_enabled_roots();
                 }
 
@@ -120,7 +121,6 @@ impl GrpcConnection {
                     tls_config = tls_config.identity(Identity::from_pem(client_cert, client_key));
                 }
             } else {
-                let _ = rustls::crypto::ring::default_provider().install_default();
                 tls_config = tls_config
                     .domain_name(Self::strip_scheme(host))
                     .with_enabled_roots();

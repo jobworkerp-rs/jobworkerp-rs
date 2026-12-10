@@ -51,7 +51,7 @@ MySQL は手動適用です。復旧用スキーマ追加前の既存 MySQL に�
 | **GRPC設定** | GRPC_ADDR | grpcサーバアドレス:ポート | 0.0.0.0:9000 |
 | | USE_GRPC_WEB | grpcサーバでgRPC webを利用するか(boolean) | false |
 | | GRPC_WEB_ALLOWED_ORIGINS | ブラウザからgRPC-Webを呼び出せるオリジン(CORS)のカンマ区切りリスト。`*`で全オリジン許可(開発用のみ)。未設定の場合は他オリジンからのアクセスを許可しない。USE_GRPC_WEBがtrueのときのみ有効 | (未設定) |
-| | AUTH_TOKEN | 設定時、保護対象 gRPC RPC で `jobworkerp-auth` metadata として要求されるトークン | - |
+| | AUTH_TOKEN | 設定時、health / reflection を除くすべての gRPC サービスで `jobworkerp-auth` metadata として要求されるトークン | - |
 | **機能有効化** | MCP_ENABLED | MCPサーバーモードの有効化 (all-in-oneモード時) | false |
 | | MCP_ADDR | MCPサーバーバインドアドレス | 127.0.0.1:8000 |
 | | AG_UI_ENABLED | AG-UIサーバーの有効化 (all-in-oneモード時) | false |

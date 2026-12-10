@@ -49,6 +49,7 @@ Kubernetes など Compose 以外で使う場合も、同じ `docker/sandbox/Dock
 両メソッドは stdout/stderr を `ResultOutputItem::Data` として逐次返し、終了時に `End` を返します。
 
 - `EnqueueForStream` で `using` を省略すると `run` を使用します。ただし `JobService.Enqueue` は非ストリーミング実行専用のため、SANDBOX の `run` は呼び出せません。
+- `using` を省略した場合と空文字列の場合は、どちらも `run` として扱います。`run` と `run_with_client` 以外のメソッド名は拒否します。
 - `run` では出力チャンク間に `JobRequest.timeout` で指定した時間だけ出力がないと実行をキャンセルし、End の `Trailer.error` に `TIMEOUT` を設定します。コマンド全体の上限を指定する `timeout_ms` とは別です。
 - `run` は通常の enqueue を使用できないため、定期ジョブには使用できません。
 - `run_with_client` も client streaming 専用のため、定期ジョブには使用できません。

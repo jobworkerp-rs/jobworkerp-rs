@@ -200,9 +200,6 @@ impl<T: JobProcessingStatusGrpc + Tracing + Send + Debug + Sync + 'static>
     {
         let _s = Self::trace_request("job_status", "cleanup", &request);
 
-        // Authentication check (explicit call to process_metadata)
-        crate::service::process_metadata(request.metadata().clone())?;
-
         if !JOB_STATUS_CONFIG.rdb_indexing_enabled {
             return Err(tonic::Status::failed_precondition(
                 "Job processing status RDB indexing is disabled. \
@@ -267,9 +264,6 @@ impl<T: JobProcessingStatusGrpc + Tracing + Send + Debug + Sync + 'static>
         tonic::Status,
     > {
         let _s = Self::trace_request("job_status", "purge_stale_jobs", &request);
-
-        // Authentication check
-        crate::service::process_metadata(request.metadata().clone())?;
 
         if !JOB_STATUS_CONFIG.rdb_indexing_enabled {
             return Err(tonic::Status::failed_precondition(
