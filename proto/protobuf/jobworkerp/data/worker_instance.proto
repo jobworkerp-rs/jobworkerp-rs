@@ -71,6 +71,17 @@ message GpuInfo {
   // # Memory Total Bytes
   // Video memory, if the driver reports it
   optional uint64 memory_total_bytes = 2;
+
+  // # Compute Capability
+  // CUDA compute capability (e.g., "8.9"), if the driver reports it;
+  // unset with drivers too old to know the field
+  optional string compute_capability = 3;
+
+  // # Driver Version
+  // NVIDIA driver version (e.g., "570.86.15"), if the driver reports it;
+  // unset with drivers too old to know the field. The same on every GPU of
+  // a host, kept per GPU as nvidia-smi reports it
+  optional string driver_version = 4;
 }
 
 // # Disk Info

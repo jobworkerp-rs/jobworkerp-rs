@@ -49,9 +49,9 @@ MySQL は手動適用です。復旧用スキーマ追加前の既存 MySQL に�
 | | JOB_QUEUE_FEED_RETENTION_SECONDS | client streaming の入力の保持期間（秒）。0 は既定値、上限は 31536000（1 年）。詳しくは[ストリーミング](streaming.md)の client streaming の節を参照 | 3600 |
 | | STORAGE_RESTORE_AT_STARTUP | クラッシュ後のジョブ復旧フラグ | false |
 | **GRPC設定** | GRPC_ADDR | grpcサーバアドレス:ポート | 0.0.0.0:9000 |
-| | USE_GRPC_WEB | grpcサーバでgRPC webを利用するか(boolean) | false |
+| | USE_GRPC_WEB | grpcサーバでgRPC webを利用するか(boolean)。`PluginService` は gRPC-Web では提供しない | false |
 | | GRPC_WEB_ALLOWED_ORIGINS | ブラウザからgRPC-Webを呼び出せるオリジン(CORS)のカンマ区切りリスト。`*`で全オリジン許可(開発用のみ)。未設定の場合は他オリジンからのアクセスを許可しない。USE_GRPC_WEBがtrueのときのみ有効 | (未設定) |
-| | AUTH_TOKEN | 設定時、health / reflection を除くすべての gRPC サービスで `jobworkerp-auth` metadata として要求されるトークン | - |
+| | AUTH_TOKEN | 設定時、health / reflection を除くすべての gRPC サービスで `jobworkerp-auth` metadata として要求されるトークン。`PLUGIN_INSTALL_ENABLED` を true にするなら設定する | - |
 | **機能有効化** | MCP_ENABLED | MCPサーバーモードの有効化 (all-in-oneモード時) | false |
 | | MCP_ADDR | MCPサーバーバインドアドレス | 127.0.0.1:8000 |
 | | AG_UI_ENABLED | AG-UIサーバーの有効化 (all-in-oneモード時) | false |
@@ -64,7 +64,7 @@ MySQL は手動適用です。復旧用スキーマ追加前の既存 MySQL に�
 | | WORKER_INSTANCE_HEARTBEAT_INTERVAL_SEC | ハートビート間隔 | 30 |
 | | WORKER_INSTANCE_TIMEOUT_SEC | 非アクティブタイムアウト (Scalableモードのみ) | 90 |
 | | WORKER_INSTANCE_CLEANUP_INTERVAL_SEC | クリーンアップ間隔（秒） | 300 |
-| | WORKER_INSTANCE_LABELS | ホスト情報に付けるラベル（`key=value` をカンマで区切る）。ホスト情報（OS、CPU、メモリ、`nvidia-smi` で取る GPU、ディスク、実行ユーザー）は登録時に、ホスト状況（空きメモリ、負荷、ディスクの空き容量、実行中のジョブ数）は生存通知のたびに集め、`WorkerInstanceService` が両方を返す | （なし） |
+| | WORKER_INSTANCE_LABELS | ホスト情報に付けるラベル（`key=value` をカンマで区切る）。ホスト情報（OS、CPU、メモリ、`nvidia-smi` で取る GPU、ディスク、実行ユーザー）は登録時に、ホスト状況（空きメモリ、負荷、ディスクの空き容量、実行中のジョブ数）は生存通知のたびに集め、`WorkerInstanceService` が両方を返す。GPU ごとに、モデル名、VRAM、compute capability、ドライバの版を返す | （なし） |
 | **conductor への登録** | CONDUCTOR_URL | このノードを登録する jobworkerp-conductor の gRPC URL（grpc-front と all-in-one）。未設定なら登録しない。起動時に登録し、生存通知を送り、終了時に登録を解除する。conductor が止まっている間は再試行を続け、参加用トークンが拒否されたら止める。平文なので信頼できるネットワークの中で使う | （なし） |
 | | CONDUCTOR_JOIN_TOKEN / CONDUCTOR_JOIN_TOKEN_FILE | conductor と共有する参加用トークン（値か、値を書いたファイル）。CONDUCTOR_URL を設定したら必須。両方の設定はエラー | （なし） |
 | | CONDUCTOR_NODE_NAME | conductor でのノード名。scalable では必須 | hostname |
@@ -80,6 +80,9 @@ MySQL は手動適用です。復旧用スキーマ追加前の既存 MySQL に�
 | | WORKFLOW_EXPRESSION_CACHE_TTI_SEC | 上記キャッシュで、最後に使われてからこの秒数が経過した式を破棄する。0 で無効 | 1800 |
 | **Runner/Plugin設定** | PLUGIN_LOAD_TIMEOUT_SECS | プラグインロードタイムアウト（秒） | 10 |
 | | MCP_CONNECTION_TIMEOUT_SECS | MCP接続タイムアウト（秒） | 15 |
+| **プラグインのインストール設定** | PLUGIN_INSTALL_ENABLED | gRPC によるプラグインのインストール（`PluginService`。grpc-front と all-in-one、Standalone のみ）を有効にする。有効にする前に[gRPC によるプラグインのインストール](plugin-install.md)を読むこと | false |
+| | PLUGIN_INSTALL_DIR | インストールしたプラグインを置く、新しく作った空のディレクトリの絶対パス。1 つのデータベースと組にして使う。設定したプロセスは、インストールが無効でも、その中のプラグインの runner の作成を断り、`PLUGINS_RUNNER_DIR` の走査から除く | (なし) |
+| | PLUGIN_INSTALL_MAX_BYTES | 受け付けるプラグインのファイルの最大サイズ（バイト） | 1073741824 (1 GiB) |
 
 ## Scalableモードのステータス形式更新
 

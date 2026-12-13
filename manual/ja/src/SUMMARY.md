@@ -22,4 +22,5 @@
 - [プラグイン開発]()
   - [V1 トレイト](./plugin-development.md)
   - [V2 トレイト (async-ffi)](./plugin-development-v2.md)
+  - [gRPC によるプラグインのインストール](./plugin-install.md)
 - [運用上の注意点](./operations.md)

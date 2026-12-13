@@ -272,6 +272,63 @@ pub trait WorkerApp: UseRunnerApp + fmt::Debug + Send + Sync + 'static {
     /// Release a static worker by name: resolves name to id, then releases its runner pool.
     async fn release_static_worker_by_name(&self, name: &str) -> Result<bool>;
 
+    /// The workers of `runner_id`.
+    async fn find_list_of_runner(
+        &self,
+        runner_id: &proto::jobworkerp::data::RunnerId,
+    ) -> Result<Vec<Worker>> {
+        self.find_list(
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![runner_id.value],
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Deletes the runner `id`, then releases its static workers whatever
+    /// the delete returned: the removal unloads the runner before it
+    /// commits, and static pools would keep its instances.
+    async fn delete_runner_releasing_static_workers(
+        &self,
+        id: &proto::jobworkerp::data::RunnerId,
+    ) -> Result<bool> {
+        let deleted = self.runner_app().delete_runner(id).await;
+        self.release_static_workers_of(id).await;
+        deleted
+    }
+
+    /// Releases the static workers of `runner_id`, whose pools keep instances
+    /// of a runner that changed or is gone. Failures only warn.
+    async fn release_static_workers_of(&self, runner_id: &proto::jobworkerp::data::RunnerId) {
+        let workers = match self.find_list_of_runner(runner_id).await {
+            Ok(workers) => workers,
+            Err(e) => {
+                tracing::warn!(
+                    "cannot find the workers of runner {}: {e:#}",
+                    runner_id.value
+                );
+                return;
+            }
+        };
+        for worker in workers {
+            if let (Some(worker_id), Some(data)) = (worker.id, worker.data)
+                && data.use_static
+                && let Err(e) = self.release_static_worker(&worker_id).await
+            {
+                tracing::warn!(
+                    "cannot release the static runners of worker {}: {e:#}",
+                    worker_id.value
+                );
+            }
+        }
+    }
+
     /// Release all static workers: release all runner pools via pubsub.
     /// Note: uses `publish_worker_all_deleted`, which clears runner pools for all static workers
     /// and also clears worker definition caches for all workers (including non-static) as a side effect.

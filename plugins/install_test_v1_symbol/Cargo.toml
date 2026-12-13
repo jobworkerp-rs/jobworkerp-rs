@@ -1,0 +1,16 @@
+[package]
+name = "plugin_runner_install_test_v1_symbol"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "V2 plugin that also exports a V1 entry point, which plugin install refuses"
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+jobworkerp-plugin-abi = { path = "../../modules/jobworkerp-plugin-abi" }
+
+async-trait = { workspace = true }

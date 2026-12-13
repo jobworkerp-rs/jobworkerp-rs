@@ -16,12 +16,15 @@ message LLMCompletionArgs {
     optional float top_p = 3;
 
     // Penalty to be applied for repeating tokens, 1. means no penalty.
+    // Ollama only: genai ignores it.
     optional float repeat_penalty = 4;
 
     // The context size to consider for the repeat penalty.
+    // Ollama only: genai ignores it.
     optional int32 repeat_last_n = 5;
 
     // The seed to use when generating random samples.
+    // genai: sent as the provider's `seed`; negative values are not sent.
     optional int32 seed = 6;
 
     // Extract reasoning content from the response.

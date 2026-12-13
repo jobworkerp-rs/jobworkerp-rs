@@ -37,6 +37,7 @@ tonic = { workspace = true }
 tonic-health = { workspace = true }
 tonic-prost = { workspace = true }
 tonic-reflection = { workspace = true }
+tonic-types = { workspace = true }
 # tonic-tracing-opentelemetry = { version = "0.28" }
 tonic-web = { workspace = true }
 tower = { workspace = true }
@@ -51,6 +52,9 @@ jobworkerp-base = { path = "../base", features = ["test-utils"] }
 tokio = { workspace = true }
 infra = { path = "../infra", features = ["test-utils"] }
 app = { path = "../app", features = ["test-utils"] }
+jobworkerp-runner = { path = "../runner", features = ["test-utils"] }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

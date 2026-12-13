@@ -165,49 +165,117 @@ fn run_user() -> (String, bool) {
     (name, uid.is_root())
 }
 
-/// Lists NVIDIA GPUs through `program` (nvidia-smi). Any failure means no
-/// GPU to report: most hosts have none, and the driver tool is optional.
-async fn detect_gpus(program: &str) -> Vec<GpuInfo> {
-    let query = tokio::process::Command::new(program)
-        .args([
-            "--query-gpu=name,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(NVIDIA_SMI_TIMEOUT, query).await {
-        Ok(Ok(output)) if output.status.success() => {
-            parse_nvidia_smi(&String::from_utf8_lossy(&output.stdout))
+/// The nvidia-smi queries, tried in order. Each lists `memory.total` first and
+/// `name` last: model names may contain commas, so a line is split only at its
+/// leading commas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuQuery {
+    Current,
+    /// Drivers that do not know a field reject the whole query, so the fields
+    /// every driver supports are asked again on their own.
+    Legacy,
+}
+
+impl GpuQuery {
+    fn arg(self) -> &'static str {
+        match self {
+            Self::Current => "--query-gpu=memory.total,compute_cap,driver_version,name",
+            Self::Legacy => "--query-gpu=memory.total,name",
         }
-        Ok(Ok(output)) => {
-            tracing::debug!("{program} exited with {}", output.status);
-            Vec::new()
-        }
-        Ok(Err(e)) => {
-            tracing::debug!("{program} is not available: {e}");
-            Vec::new()
-        }
-        Err(_) => {
-            tracing::warn!("{program} did not answer within {NVIDIA_SMI_TIMEOUT:?}");
-            Vec::new()
+    }
+
+    fn field_count(self) -> usize {
+        match self {
+            Self::Current => 4,
+            Self::Legacy => 2,
         }
     }
 }
 
-/// Parses `name, memory.total` lines with memory in MiB; a memory value the
-/// driver cannot report ("[N/A]") leaves it unset.
-fn parse_nvidia_smi(output: &str) -> Vec<GpuInfo> {
+enum NvidiaSmiOutcome {
+    Output(String),
+    /// The tool ran and exited non-zero, as an old driver does for an
+    /// unknown field.
+    Failed,
+    /// The tool is missing or hung; asking again would fail the same way.
+    Unavailable,
+}
+
+/// Lists NVIDIA GPUs through `program` (nvidia-smi). Any failure means no
+/// GPU to report: most hosts have none, and the driver tool is optional.
+async fn detect_gpus(program: &str) -> Vec<GpuInfo> {
+    // One deadline for both queries keeps the registration delay bounded by
+    // NVIDIA_SMI_TIMEOUT even when the first query fails slowly.
+    let deadline = tokio::time::Instant::now() + NVIDIA_SMI_TIMEOUT;
+    for query in [GpuQuery::Current, GpuQuery::Legacy] {
+        match query_nvidia_smi(program, query, deadline).await {
+            NvidiaSmiOutcome::Output(output) => return parse_nvidia_smi(&output, query),
+            NvidiaSmiOutcome::Failed => continue,
+            NvidiaSmiOutcome::Unavailable => break,
+        }
+    }
+    Vec::new()
+}
+
+async fn query_nvidia_smi(
+    program: &str,
+    query: GpuQuery,
+    deadline: tokio::time::Instant,
+) -> NvidiaSmiOutcome {
+    let command = tokio::process::Command::new(program)
+        .args([query.arg(), "--format=csv,noheader,nounits"])
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout_at(deadline, command).await {
+        Ok(Ok(output)) if output.status.success() => {
+            NvidiaSmiOutcome::Output(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        Ok(Ok(output)) => {
+            tracing::debug!("{program} {} exited with {}", query.arg(), output.status);
+            NvidiaSmiOutcome::Failed
+        }
+        Ok(Err(e)) => {
+            tracing::debug!("{program} is not available: {e}");
+            NvidiaSmiOutcome::Unavailable
+        }
+        Err(_) => {
+            tracing::warn!("{program} did not answer within {NVIDIA_SMI_TIMEOUT:?}");
+            NvidiaSmiOutcome::Unavailable
+        }
+    }
+}
+
+/// Parses the output of `query` with memory in MiB. Lines without every
+/// field are skipped.
+fn parse_nvidia_smi(output: &str, query: GpuQuery) -> Vec<GpuInfo> {
+    let field_count = query.field_count();
     output
         .lines()
         .filter_map(|line| {
-            let (name, memory) = line.rsplit_once(',')?;
+            let fields: Vec<&str> = line.splitn(field_count, ',').collect();
+            let [memory, driver_fields @ .., name] = fields.as_slice() else {
+                return None;
+            };
             let name = name.trim();
-            (!name.is_empty()).then(|| GpuInfo {
+            (fields.len() == field_count && !name.is_empty()).then(|| GpuInfo {
                 name: name.to_string(),
-                memory_total_bytes: memory.trim().parse::<u64>().ok().map(|mib| mib * MIB),
+                memory_total_bytes: memory_bytes(memory),
+                compute_capability: driver_fields.first().and_then(|v| reported(v)),
+                driver_version: driver_fields.get(1).and_then(|v| reported(v)),
             })
         })
         .collect()
+}
+
+fn memory_bytes(mib: &str) -> Option<u64> {
+    reported(mib)?.parse::<u64>().ok().map(|mib| mib * MIB)
+}
+
+/// nvidia-smi prints a bracketed placeholder ("[N/A]", "[Not Supported]")
+/// for a value the driver cannot report.
+fn reported(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty() && !value.starts_with('[')).then(|| value.to_string())
 }
 
 #[cfg(test)]
@@ -305,23 +373,67 @@ mod tests {
         assert_eq!(kept, ["/"]);
     }
 
+    fn gpu(
+        name: &str,
+        memory_mib: Option<u64>,
+        compute_capability: Option<&str>,
+        driver_version: Option<&str>,
+    ) -> GpuInfo {
+        GpuInfo {
+            name: name.to_string(),
+            memory_total_bytes: memory_mib.map(|mib| mib * 1024 * 1024),
+            compute_capability: compute_capability.map(str::to_string),
+            driver_version: driver_version.map(str::to_string),
+        }
+    }
+
     #[test]
-    fn nvidia_smi_output_lists_each_gpu() {
-        let gpus = parse_nvidia_smi("NVIDIA GeForce RTX 4090, 24564\nNVIDIA RTX A4000, [N/A]\n\n");
+    fn nvidia_smi_output_lists_each_gpu_with_compute_capability_and_driver() {
+        let gpus = parse_nvidia_smi(
+            "24564, 8.9, 570.86.15, NVIDIA GeForce RTX 4090\n\
+             [N/A], [N/A], [Not Supported], NVIDIA RTX A4000\n\
+             \n\
+             16384, 7.5, 535.104.05, Tesla T4, PCIe\n\
+             8192, 8.6\n\
+             8192, 8.6, 550.1,  \n",
+            GpuQuery::Current,
+        );
         assert_eq!(
             gpus,
             vec![
-                GpuInfo {
-                    name: "NVIDIA GeForce RTX 4090".to_string(),
-                    memory_total_bytes: Some(24564 * 1024 * 1024),
-                },
-                GpuInfo {
-                    name: "NVIDIA RTX A4000".to_string(),
-                    memory_total_bytes: None,
-                },
+                gpu(
+                    "NVIDIA GeForce RTX 4090",
+                    Some(24564),
+                    Some("8.9"),
+                    Some("570.86.15")
+                ),
+                gpu("NVIDIA RTX A4000", None, None, None),
+                gpu(
+                    "Tesla T4, PCIe",
+                    Some(16384),
+                    Some("7.5"),
+                    Some("535.104.05")
+                ),
             ]
         );
-        assert!(parse_nvidia_smi("").is_empty());
+        assert!(parse_nvidia_smi("", GpuQuery::Current).is_empty());
+    }
+
+    #[test]
+    fn legacy_nvidia_smi_output_lists_name_and_memory() {
+        let gpus = parse_nvidia_smi(
+            "24564, NVIDIA GeForce RTX 4090\n[N/A], NVIDIA RTX A4000\n16384, Tesla T4, PCIe\n8192\n\n",
+            GpuQuery::Legacy,
+        );
+        assert_eq!(
+            gpus,
+            vec![
+                gpu("NVIDIA GeForce RTX 4090", Some(24564), None, None),
+                gpu("NVIDIA RTX A4000", None, None, None),
+                gpu("Tesla T4, PCIe", Some(16384), None, None),
+            ]
+        );
+        assert!(parse_nvidia_smi("", GpuQuery::Legacy).is_empty());
     }
 
     #[tokio::test]
@@ -331,5 +443,105 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    mod with_a_fake_nvidia_smi {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        /// Writes an executable stand-in for nvidia-smi that appends each
+        /// query it receives to `calls` next to it, then runs `body`.
+        fn fake_nvidia_smi(dir: &Path, body: &str) -> String {
+            let path = dir.join("nvidia-smi");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho \"$1\" >> \"$(dirname \"$0\")/calls\"\n{body}\n"),
+            )
+            .expect("write fake nvidia-smi");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("make fake nvidia-smi executable");
+            path.to_str().expect("utf-8 temp path").to_string()
+        }
+
+        fn recorded_queries(dir: &Path) -> Vec<String> {
+            std::fs::read_to_string(dir.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn a_current_driver_reports_compute_capability_and_driver_in_one_query() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let program = fake_nvidia_smi(
+                dir.path(),
+                "echo '24564, 8.9, 570.86.15, NVIDIA GeForce RTX 4090'",
+            );
+            assert_eq!(
+                detect_gpus(&program).await,
+                vec![gpu(
+                    "NVIDIA GeForce RTX 4090",
+                    Some(24564),
+                    Some("8.9"),
+                    Some("570.86.15")
+                )]
+            );
+            assert_eq!(recorded_queries(dir.path()), [GpuQuery::Current.arg()]);
+        }
+
+        #[tokio::test]
+        async fn an_old_driver_that_rejects_the_new_fields_falls_back_to_name_and_memory() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let program = fake_nvidia_smi(
+                dir.path(),
+                "case \"$1\" in *compute_cap*) \
+                   echo 'Field \"compute_cap\" is not a valid field to query.' >&2; exit 2;; \
+                 esac\n\
+                 echo '8192, NVIDIA GeForce GTX 1080'",
+            );
+            assert_eq!(
+                detect_gpus(&program).await,
+                vec![gpu("NVIDIA GeForce GTX 1080", Some(8192), None, None)]
+            );
+            assert_eq!(
+                recorded_queries(dir.path()),
+                [GpuQuery::Current.arg(), GpuQuery::Legacy.arg()]
+            );
+        }
+
+        #[tokio::test]
+        async fn the_fallback_query_gets_only_the_time_the_first_one_left() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            // Each query alone fits in NVIDIA_SMI_TIMEOUT; both together do not.
+            let program = fake_nvidia_smi(
+                dir.path(),
+                "sleep 3\n\
+                 case \"$1\" in *compute_cap*) exit 2;; esac\n\
+                 echo '8192, NVIDIA GeForce GTX 1080'",
+            );
+            let started = std::time::Instant::now();
+            assert!(detect_gpus(&program).await.is_empty());
+            // Well under the 6 s two full queries would take, with room for
+            // process start-up and kill on a loaded machine.
+            assert!(
+                started.elapsed() < NVIDIA_SMI_TIMEOUT + std::time::Duration::from_secs(1),
+                "took {:?}",
+                started.elapsed()
+            );
+        }
+
+        #[tokio::test]
+        async fn no_gpu_is_reported_when_both_queries_fail() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let program = fake_nvidia_smi(dir.path(), "exit 9");
+            assert!(detect_gpus(&program).await.is_empty());
+            assert_eq!(
+                recorded_queries(dir.path()),
+                [GpuQuery::Current.arg(), GpuQuery::Legacy.arg()]
+            );
+        }
     }
 }

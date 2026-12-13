@@ -6,6 +6,7 @@ use super::conversion::{ResolvedToolResult, ToolCallName, ToolConverter};
 use crate::llm::ThinkTagHelper;
 use crate::llm::reasoning::ReasoningParams;
 use crate::llm::result_stream::{PROVIDER_STREAM_INTERRUPTED, llm_error_end};
+use crate::llm::sampling::SamplingParams;
 use crate::llm::tracing::genai_helper::GenaiTracingHelper;
 use anyhow::Result;
 use app::app::function::function_set::{FunctionSetApp, FunctionSetAppImpl};
@@ -248,9 +249,7 @@ impl GenaiChatService {
         };
 
         if let Some(opt) = args.options.as_ref() {
-            chat_opts.temperature = opt.temperature.map(|v| v as f64);
-            chat_opts.max_tokens = opt.max_tokens.map(|v| v as u32);
-            chat_opts.top_p = opt.top_p.map(|v| v as f64);
+            SamplingParams::from(opt).apply_to_genai(&mut chat_opts);
             ReasoningParams::from(opt).apply_to_genai(&mut chat_opts, adapter_kind)?;
         }
 
@@ -760,21 +759,7 @@ impl GenaiChatService {
                     .map_err(|error| generation_request_error(error, retry_safe))
             };
 
-            let model_parameters = {
-                let mut params = HashMap::new();
-                if let Some(ref opts) = options {
-                    if let Some(temp) = opts.temperature {
-                        params.insert("temperature".to_string(), serde_json::json!(temp));
-                    }
-                    if let Some(max_tokens) = opts.max_tokens {
-                        params.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
-                    }
-                    if let Some(top_p) = opts.top_p {
-                        params.insert("top_p".to_string(), serde_json::json!(top_p));
-                    }
-                }
-                params
-            };
+            let model_parameters = Self::convert_model_options_to_parameters_genai(&options);
 
             let span_attributes = self.create_chat_completion_span_attributes(
                 &model,
@@ -2166,6 +2151,7 @@ mod tests {
                 temperature: Some(0.42),
                 max_tokens: Some(128),
                 top_p: Some(0.9),
+                seed: Some(42),
                 extract_reasoning_content: Some(true),
                 ..Default::default()
             }),
@@ -2176,6 +2162,7 @@ mod tests {
         assert!((opts.temperature.unwrap() - 0.42_f64).abs() < 1e-6);
         assert_eq!(opts.max_tokens, Some(128));
         assert!((opts.top_p.unwrap() - 0.9_f64).abs() < 1e-6);
+        assert_eq!(opts.seed, Some(42));
         assert_eq!(opts.normalize_reasoning_content, Some(true));
         assert!(matches!(
             opts.response_format,

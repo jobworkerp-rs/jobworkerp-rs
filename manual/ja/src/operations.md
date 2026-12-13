@@ -13,3 +13,4 @@
   - IPv6環境ではランダムな値にフォールバックします
 - jobworkerp-rsをKubernetes環境にデプロイし、DOCKERランナーを利用する場合は、Pod内からDocker APIにアクセスするためにDocker Outside of Docker (DooD) またはDocker in Docker (DinD) の設定が必要です（未検証）
 - Runner Plugin内の処理でpanicが発生するとWorkerプロセス全体がクラッシュします。Workerはsupervisord、Kubernetes Deployment等の耐障害性のある仕組みで運用することを推奨します。詳細は[プラグイン開発](plugin-development.md)を参照してください
+  - gRPC でインストールしたプラグインは、インストールの時点でコンストラクタが動くので、そこでのクラッシュは受け取ったサーバーを落とします。[gRPC によるプラグインのインストール](plugin-install.md)を参照してください

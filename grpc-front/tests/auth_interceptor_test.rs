@@ -3,21 +3,18 @@
 //!
 //! `AUTH_TOKEN` is process-global, so run with `--test-threads=1`.
 
-use app::module::test::create_rdb_chan_test_app;
-use grpc_front::front::server::start_server_with_shutdown;
-use grpc_utils::GrpcWebCorsOrigins;
+#[path = "support/test_server.rs"]
+mod test_server;
+
 use infra_utils::infra::test::TEST_RUNTIME;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use test_server::{TestServer, WEB_ORIGIN, raw_http, reflected_services};
 use tonic::Code;
 use tonic::codegen::http::uri::PathAndQuery;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 
 const TOKEN: &str = "integration-test-token";
 const AUTH_HEADER: &str = "jobworkerp-auth";
-const WEB_ORIGIN: &str = "http://localhost:5173";
 
 /// Unary RPCs that are safe to call with an empty message against the test database.
 const UNARY_RPCS: &[&str] = &[
@@ -53,6 +50,16 @@ const REJECT_ONLY_RPCS: &[&str] = &[
     "/jobworkerp.service.JobProcessingStatusService/PurgeStaleJobs",
     "/jobworkerp.function.service.FunctionService/Call",
 ];
+/// PluginService serves plain gRPC only (not gRPC-Web), so it is checked by
+/// the plain gRPC scenarios alone. Install is disabled on the test server.
+const PLUGIN_UNARY_RPCS: &[&str] = &[
+    "/jobworkerp.service.PluginService/GetCapabilities",
+    "/jobworkerp.service.PluginService/Uninstall",
+];
+const PLUGIN_REJECT_ONLY_RPCS: &[&str] = &[
+    "/jobworkerp.service.PluginService/Install",
+    "/jobworkerp.service.PluginService/FindInstalledList",
+];
 
 fn set_auth_token(token: Option<&str>) {
     // SAFETY: tests in this binary run single-threaded (`--test-threads=1`).
@@ -60,58 +67,6 @@ fn set_auth_token(token: Option<&str>) {
         match token {
             Some(v) => std::env::set_var("AUTH_TOKEN", v),
             None => std::env::remove_var("AUTH_TOKEN"),
-        }
-    }
-}
-
-fn free_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
-}
-
-struct TestServer {
-    addr: SocketAddr,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-impl TestServer {
-    async fn start(use_web: bool) -> Self {
-        let app_module = Arc::new(create_rdb_chan_test_app(true, false).await.unwrap());
-        let addr = free_addr();
-        let origins = if use_web {
-            GrpcWebCorsOrigins::parse(WEB_ORIGIN).unwrap()
-        } else {
-            GrpcWebCorsOrigins::Disabled
-        };
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let _ = start_server_with_shutdown(app_module, addr, use_web, origins, None, rx).await;
-        });
-        for _ in 0..100 {
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                return Self {
-                    addr,
-                    shutdown: Some(tx),
-                };
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("server did not start on {addr}");
-    }
-
-    async fn channel(&self) -> Channel {
-        Endpoint::from_shared(format!("http://{}", self.addr))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap()
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
         }
     }
 }
@@ -148,45 +103,6 @@ async fn health_code(channel: &Channel) -> Code {
     }
 }
 
-async fn reflection_lists_services(channel: &Channel) -> bool {
-    use tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient;
-    use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
-    use tonic_reflection::pb::v1::{ServerReflectionRequest, server_reflection_response};
-
-    let mut client = ServerReflectionClient::new(channel.clone());
-    let request = ServerReflectionRequest {
-        host: String::new(),
-        message_request: Some(MessageRequest::ListServices(String::new())),
-    };
-    let Ok(response) = client
-        .server_reflection_info(tokio_stream::once(request))
-        .await
-    else {
-        return false;
-    };
-    matches!(
-        response.into_inner().message().await,
-        Ok(Some(message))
-            if matches!(
-                message.message_response,
-                Some(server_reflection_response::MessageResponse::ListServicesResponse(_))
-            )
-    )
-}
-
-/// Sends a raw HTTP/1.1 request (gRPC-Web is plain HTTP/1.1) and returns the lowercased response.
-async fn raw_http(addr: SocketAddr, request: String, body: &[u8]) -> String {
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
-        .await
-        .expect("response timed out")
-        .unwrap();
-    String::from_utf8_lossy(&response).to_lowercase()
-}
-
 async fn grpc_web_unary(addr: SocketAddr, path: &str, token: Option<&str>) -> String {
     let auth = token
         .map(|t| format!("{AUTH_HEADER}: {t}\r\n"))
@@ -206,8 +122,15 @@ fn is_unauthenticated(response: &str) -> bool {
     response.contains("grpc-status: 16") || response.contains("grpc-status:16")
 }
 
+fn plain_grpc_unary_rpcs() -> impl Iterator<Item = &'static &'static str> {
+    UNARY_RPCS.iter().chain(PLUGIN_UNARY_RPCS)
+}
+
 async fn assert_all_rejected(channel: &Channel, token: Option<&str>) {
-    for path in UNARY_RPCS.iter().chain(REJECT_ONLY_RPCS) {
+    for path in plain_grpc_unary_rpcs()
+        .chain(REJECT_ONLY_RPCS)
+        .chain(PLUGIN_REJECT_ONLY_RPCS)
+    {
         assert_eq!(
             call(channel, path, token).await,
             Code::Unauthenticated,
@@ -223,7 +146,7 @@ fn run_grpc_scenario(use_web: bool) {
 
         // (a) AUTH_TOKEN unset: everything works as before.
         set_auth_token(None);
-        for path in UNARY_RPCS {
+        for path in plain_grpc_unary_rpcs() {
             assert_ne!(
                 call(&channel, path, None).await,
                 Code::Unauthenticated,
@@ -238,7 +161,7 @@ fn run_grpc_scenario(use_web: bool) {
         assert_all_rejected(&channel, Some(&TOKEN[..TOKEN.len() - 1])).await;
 
         // (d) correct token reaches the handler.
-        for path in UNARY_RPCS {
+        for path in plain_grpc_unary_rpcs() {
             assert_ne!(
                 call(&channel, path, Some(TOKEN)).await,
                 Code::Unauthenticated,
@@ -257,7 +180,7 @@ fn run_grpc_scenario(use_web: bool) {
 
         // (e) health and reflection never require the token.
         assert_eq!(health_code(&channel).await, Code::Ok);
-        assert!(reflection_lists_services(&channel).await);
+        assert!(reflected_services(&channel).await.is_some());
 
         set_auth_token(None);
     });

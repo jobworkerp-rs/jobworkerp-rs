@@ -8,6 +8,7 @@ use crate::app::job::rdb_chan::RdbChanJobAppImpl;
 use crate::app::job_result::JobResultApp;
 use crate::app::job_result::hybrid::HybridJobResultAppImpl;
 use crate::app::job_result::rdb::RdbJobResultAppImpl;
+use crate::app::plugin_install::path::InstallDir;
 use crate::app::runner::hybrid::HybridRunnerAppImpl;
 use crate::app::runner::rdb::RdbRunnerAppImpl;
 use crate::app::runner::{RunnerApp, RunnerDataWithDescriptor};
@@ -23,6 +24,7 @@ use infra::infra::module::rdb::RdbChanRepositoryModule;
 use infra::infra::module::{HybridRepositoryModule, RedisRdbOptionalRepositoryModule};
 use infra::infra::{IdGeneratorWrapper, JobQueueConfig};
 use jobworkerp_base::job_status_config::JobStatusConfig;
+use jobworkerp_base::plugin_install_config::PluginInstallConfig;
 use jobworkerp_runner::runner::factory::RunnerSpecFactory;
 use memory_utils::cache::moka::{MokaCacheConfig, MokaCacheImpl};
 use proto::jobworkerp::data::StorageType;
@@ -37,6 +39,12 @@ pub fn load_storage_config() -> StorageConfig {
         .from_env::<StorageConfig>()
         .unwrap_or_default()
 }
+/// `PLUGINS_RUNNER_DIR`: comma-separated directories whose plugin files are
+/// loaded at startup (default: the working directory).
+pub fn plugins_runner_dir_from_env() -> String {
+    env::var("PLUGINS_RUNNER_DIR").unwrap_or("./".to_string())
+}
+
 pub fn load_worker_config() -> WorkerConfig {
     envy::prefixed("WORKER_")
         .from_env::<WorkerConfig>()
@@ -153,7 +161,9 @@ impl AppModule {
             num_counters: mc_config.num_counters,
             ttl: None, // no ttl for descriptor cache
         };
-        let plugin_dir = env::var("PLUGINS_RUNNER_DIR").unwrap_or("./".to_string());
+        let plugin_dir = plugins_runner_dir_from_env();
+        let plugin_install_dir =
+            PluginInstallConfig::dir_from_env().map(|dir| InstallDir::resolve(&dir));
         let job_status_config = Arc::new(JobStatusConfig::from_env());
         let job_queue_config = config_module.job_queue_config.clone();
         let id_generator = Arc::new(IdGeneratorWrapper::new());
@@ -169,13 +179,16 @@ impl AppModule {
                     )
                     .await,
                 );
-                let runner_app = Arc::new(RdbRunnerAppImpl::new(
-                    plugin_dir.clone(),
-                    config_module.storage_config.clone(),
-                    &moka_config,
-                    repositories.clone(),
-                    descriptor_cache.clone(),
-                ));
+                let runner_app = Arc::new(
+                    RdbRunnerAppImpl::new(
+                        plugin_dir.clone(),
+                        config_module.storage_config.clone(),
+                        &moka_config,
+                        repositories.clone(),
+                        descriptor_cache.clone(),
+                    )
+                    .with_plugin_install_dir(plugin_install_dir),
+                );
                 let worker_app = Arc::new(RdbWorkerAppImpl::new(
                     config_module.storage_config.clone(),
                     id_generator.clone(),
@@ -305,14 +318,17 @@ impl AppModule {
                     .await,
                 );
                 // TODO imprement and use hybrid runner app
-                let runner_app = Arc::new(HybridRunnerAppImpl::new(
-                    plugin_dir,
-                    config_module.storage_config.clone(),
-                    &moka_config,
-                    repositories.clone(),
-                    descriptor_cache.clone(),
-                    id_generator.clone(),
-                ));
+                let runner_app = Arc::new(
+                    HybridRunnerAppImpl::new(
+                        plugin_dir,
+                        config_module.storage_config.clone(),
+                        &moka_config,
+                        repositories.clone(),
+                        descriptor_cache.clone(),
+                        id_generator.clone(),
+                    )
+                    .with_plugin_install_dir(plugin_install_dir),
+                );
                 let worker_app = Arc::new(HybridWorkerAppImpl::new(
                     config_module.storage_config.clone(),
                     id_generator.clone(),
@@ -751,14 +767,62 @@ pub mod test {
         use_mock_id: bool,
         enable_rdb_indexing: bool,
     ) -> Result<AppModule> {
+        use infra::infra::module::rdb::test::setup_test_rdb_module;
+        build_rdb_chan_test_app(
+            setup_test_rdb_module(enable_rdb_indexing).await,
+            use_mock_id,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// A standalone test app built as the production one is where plugin
+    /// install depends on it: the worker side uses the repository's runner
+    /// factory (so a runner installed through the app runs on the worker),
+    /// the caches keep entries as long as in production (so a test of
+    /// clearing them does not pass by expiry), and the runner app knows the
+    /// install directory.
+    pub async fn create_plugin_install_test_app(
+        plugin_install_dir: Option<InstallDir>,
+    ) -> Result<AppModule> {
+        use infra::infra::module::rdb::test::setup_test_rdb_module;
+        build_rdb_chan_test_app(
+            setup_test_rdb_module(false).await,
+            false,
+            true,
+            plugin_install_dir,
+        )
+        .await
+    }
+
+    /// [`create_plugin_install_test_app`] on the rows left by an earlier
+    /// app, as a restarted process finds them.
+    pub async fn rebuild_plugin_install_test_app(
+        plugin_install_dir: Option<InstallDir>,
+    ) -> Result<AppModule> {
+        use infra::infra::module::rdb::test::test_rdb_module_keeping_rows;
+        build_rdb_chan_test_app(
+            test_rdb_module_keeping_rows(false).await,
+            false,
+            true,
+            plugin_install_dir,
+        )
+        .await
+    }
+
+    async fn build_rdb_chan_test_app(
+        rdb_module: RdbChanRepositoryModule,
+        use_mock_id: bool,
+        as_in_production: bool,
+        plugin_install_dir: Option<InstallDir>,
+    ) -> Result<AppModule> {
         use crate::app::job::rdb_chan::RdbChanJobAppImpl;
         use crate::app::job_result::rdb::RdbJobResultAppImpl;
         use crate::app::runner::rdb::RdbRunnerAppImpl;
         use crate::app::worker::rdb::RdbWorkerAppImpl;
         use infra::infra::job::queue::JobQueueCancellationRepository;
-        use infra::infra::module::rdb::test::setup_test_rdb_module;
 
-        let rdb_module = setup_test_rdb_module(enable_rdb_indexing).await;
         let repositories = Arc::new(rdb_module);
 
         let id_generator = if use_mock_id {
@@ -769,7 +833,11 @@ pub mod test {
 
         let moka_config = MokaCacheConfig {
             num_counters: 10000,
-            ttl: Some(Duration::from_millis(100)),
+            ttl: Some(if as_in_production {
+                Duration::from_secs(AppModule::DEFAULT_CACHE_TTL_SEC)
+            } else {
+                Duration::from_millis(100)
+            }),
         };
 
         let storage_config = Arc::new(StorageConfig {
@@ -794,16 +862,28 @@ pub mod test {
             channel_concurrencies: vec![2],
         });
 
-        let descriptor_cache =
-            Arc::new(memory_utils::cache::moka::MokaCacheImpl::new(&moka_config));
-
-        let runner_app = Arc::new(RdbRunnerAppImpl::new(
-            TEST_PLUGIN_DIR.to_string(),
-            storage_config.clone(),
-            &moka_config,
-            repositories.clone(),
-            descriptor_cache.clone(),
+        // In production the descriptor cache has no TTL.
+        let descriptor_cache = Arc::new(memory_utils::cache::moka::MokaCacheImpl::new(
+            &MokaCacheConfig {
+                num_counters: moka_config.num_counters,
+                ttl: if as_in_production {
+                    None
+                } else {
+                    moka_config.ttl
+                },
+            },
         ));
+
+        let runner_app = Arc::new(
+            RdbRunnerAppImpl::new(
+                TEST_PLUGIN_DIR.to_string(),
+                storage_config.clone(),
+                &moka_config,
+                repositories.clone(),
+                descriptor_cache.clone(),
+            )
+            .with_plugin_install_dir(plugin_install_dir),
+        );
 
         let worker_app = Arc::new(RdbWorkerAppImpl::new(
             storage_config.clone(),
@@ -821,14 +901,19 @@ pub mod test {
             .rdb_job_processing_status_index_repository
             .clone();
 
+        let runner_factory = if as_in_production {
+            repositories.runner_repository.runner_factory.clone()
+        } else {
+            Arc::new(RunnerSpecFactory::new(
+                Arc::new(Plugins::new()),
+                Arc::new(McpServerFactory::default()),
+            ))
+        };
         let config_module = Arc::new(AppConfigModule {
             storage_config: storage_config.clone(),
             worker_config,
             job_queue_config: job_queue_config.clone(),
-            runner_factory: Arc::new(RunnerSpecFactory::new(
-                Arc::new(Plugins::new()),
-                Arc::new(McpServerFactory::default()),
-            )),
+            runner_factory,
         });
 
         let feed_sender_store = Arc::new(infra::infra::feed::chan::ChanFeedSenderStore::new(

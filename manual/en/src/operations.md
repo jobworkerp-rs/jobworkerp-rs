@@ -13,3 +13,4 @@
   - In IPv6 environments, the machine ID falls back to a random value
 - When deploying jobworkerp-rs on Kubernetes and using the DOCKER runner, Docker Outside of Docker (DooD) or Docker in Docker (DinD) configuration is required for Pod-level Docker API access (unverified)
 - If a panic occurs within a Runner Plugin, the entire Worker process will crash. It is recommended to operate Workers with fault-tolerant mechanisms such as supervisord or Kubernetes Deployments. See [Plugin Development](plugin-development.md) for details
+  - A plugin installed over gRPC runs its constructor while it is installed, so a crash there takes down the server that received it. See [Installing Plugins over gRPC](plugin-install.md)

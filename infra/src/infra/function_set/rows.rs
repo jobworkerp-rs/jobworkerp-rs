@@ -4,7 +4,7 @@ use proto::jobworkerp::function::data::{
 };
 
 // Constants for target_type values
-const RUNNER_TYPE: i32 = 0;
+pub(crate) const RUNNER_TYPE: i32 = 0;
 const WORKER_TYPE: i32 = 1;
 
 // db row definitions

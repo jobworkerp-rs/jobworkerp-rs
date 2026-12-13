@@ -59,6 +59,9 @@ pub trait GenaiTracingHelper: GenericLLMTracingHelper {
             if let Some(top_p) = opts.top_p {
                 parameters.insert("top_p".to_string(), serde_json::json!(top_p));
             }
+            if let Some(seed) = opts.seed {
+                parameters.insert("seed".to_string(), serde_json::json!(seed));
+            }
             if let Some(normalize) = opts.normalize_reasoning_content {
                 parameters.insert(
                     "normalize_reasoning_content".to_string(),
@@ -278,5 +281,25 @@ pub trait GenaiCompletionTracingHelper: GenericLLMTracingHelper {
             usage_data,
             content,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::chat::genai::GenaiChatService;
+
+    #[test]
+    fn model_parameters_record_seed_only_when_set() {
+        let with_seed = Some(ChatOptions {
+            seed: Some(42),
+            ..Default::default()
+        });
+        let params = GenaiChatService::convert_model_options_to_parameters_genai(&with_seed);
+        assert_eq!(params.get("seed"), Some(&serde_json::json!(42)));
+
+        let without_seed = Some(ChatOptions::default());
+        let params = GenaiChatService::convert_model_options_to_parameters_genai(&without_seed);
+        assert!(!params.contains_key("seed"));
     }
 }

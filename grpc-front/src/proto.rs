@@ -56,6 +56,10 @@ pub mod jobworkerp {
         pub type WorkerInstanceData = data::WorkerInstanceData;
         pub type WorkerInstance = data::WorkerInstance;
         pub type JobExecutionOverrides = data::JobExecutionOverrides;
+        // Plugin install types
+        pub type PluginInstallCapabilities = data::PluginInstallCapabilities;
+        pub type PluginArtifact = data::PluginArtifact;
+        pub type InstalledPlugin = data::InstalledPlugin;
     }
     pub mod service {
         tonic::include_proto!("jobworkerp.service");

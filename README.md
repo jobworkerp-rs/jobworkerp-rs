@@ -180,7 +180,7 @@ $ docker run -p 8080:8080 -p 9000:9000 -p 8000:8000 -p 8001:8001 \
   jobworkerp-all-in-one
 ```
 
-Set `AUTH_TOKEN` for deployments that expose gRPC. When `AUTH_TOKEN` is set, every business gRPC service (Worker, Runner, Job, JobResult, JobProcessingStatus, JobRestore, FunctionSet, Function, WorkerInstance; read-only RPCs included) requires the metadata header `jobworkerp-auth: <AUTH_TOKEN>`; only the gRPC health check and server reflection are exempt. **Do not set `AUTH_TOKEN` when using the Admin UI**: the bundled Admin UI client does not yet send this header, so every call from it would fail with `Unauthenticated`. Leave `AUTH_TOKEN` unset until Admin UI support for the auth header is added.
+Set `AUTH_TOKEN` for deployments that expose gRPC. When `AUTH_TOKEN` is set, every business gRPC service (Worker, Runner, Job, JobResult, JobProcessingStatus, JobRestore, FunctionSet, Function, WorkerInstance, Plugin; read-only RPCs included) requires the metadata header `jobworkerp-auth: <AUTH_TOKEN>`; only the gRPC health check and server reflection are exempt. **Do not set `AUTH_TOKEN` when using the Admin UI**: the bundled Admin UI client does not yet send this header, so every call from it would fail with `Unauthenticated`. Leave `AUTH_TOKEN` unset until Admin UI support for the auth header is added.
 
 **Port configuration:**
 
@@ -419,9 +419,9 @@ before upgrading an existing database.
 
 | Category | Environment Variable Name | Description | Default Value |
 |---------|----------------------------|-------------|---------------|
-| **Runner Execution Settings** | PLUGINS_RUNNER_DIR | Directory for storing plugins | plugins |
+| **Runner Execution Settings** | PLUGINS_RUNNER_DIR | Directory for storing plugins | ./ |
 | | DOCKER_GID | Docker group ID (for DockerRunner) | - |
-| **Job Queue Settings** | WORKER_DEFAULT_CONCURRENCY | Default channel concurrency (`0` disables the default channel) | 4 |
+| **Job Queue Settings** | WORKER_DEFAULT_CONCURRENCY | Default channel concurrency (`0` disables the default channel) | Number of CPU cores |
 | | WORKER_DEFAULT_CHANNEL_DISABLED | Explicitly disable the default channel (takes precedence over concurrency) | false |
 | | WORKER_CHANNELS | Names of additional job queue channels (comma-separated) | - |
 | | WORKER_CHANNEL_CONCURRENCIES | Concurrency of additional job queue channels (comma-separated) | - |
@@ -435,7 +435,7 @@ before upgrading an existing database.
 | | JOB_QUEUE_FETCH_INTERVAL | Interval for periodic fetch of jobs stored in RDB | 1000 |
 | | JOB_QUEUE_FEED_RETENTION_SECONDS | Retention (seconds) of client streaming input sent before the runner starts, counted from the last send. 0 uses the default; capped at 31536000 (one year). See the streaming chapter of the manual for details | 3600 |
 | | STORAGE_RESTORE_AT_STARTUP | Flag for restoring jobs after crashes | false |
-| **gRPC Settings** | GRPC_ADDR | gRPC server address:port | [::1]:9000 |
+| **gRPC Settings** | GRPC_ADDR | gRPC server address:port | 0.0.0.0:9000 |
 | | USE_GRPC_WEB | Whether to use gRPC web on the gRPC server (boolean) | false |
 | | GRPC_WEB_ALLOWED_ORIGINS | Comma-separated origins allowed to call gRPC-Web from browsers (CORS). `*` allows every origin (development only). Unset allows no cross-origin access. Only used when USE_GRPC_WEB is true | (unset) |
 | | AUTH_TOKEN | Token required by all gRPC services except health/reflection via `jobworkerp-auth` metadata when set | - |
@@ -453,6 +453,7 @@ before upgrading an existing database.
 
 - Implement the [Runner trait](infra/src/infra/runner/plugins.rs) as a dylib
   - Place it in the directory specified by the `PLUGINS_RUNNER_DIR` environment variable to register it as a runner
+  - Or send a V2 plugin to a running server through `PluginService` (opt-in): see [Installing Plugins over gRPC](manual/en/src/plugin-install.md)
   - Example implementation: [HelloPlugin](plugins/hello_runner/src/lib.rs)
 
 ### About Error Codes

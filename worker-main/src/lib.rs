@@ -1,6 +1,7 @@
 pub mod instance;
 
 use anyhow::Result;
+use app::app::plugin_install::PluginInstallContext;
 use app::module::background::{BackgroundTasks, ProcessRole};
 use app::module::{AppConfigModule, AppModule};
 use app_wrapper::modules::AppWrapperModule;
@@ -126,6 +127,9 @@ pub async fn boot_all_in_one() -> Result<()> {
     let (shutdown_send, shutdown_recv) = tokio::sync::watch::channel(false);
 
     let plugins = Arc::new(Plugins::new());
+    // Before the MCP servers start: a bad setting stops the process first.
+    let prepared_plugin_install = PluginInstallContext::prepare_from_env()?;
+
     // load mcp config
     let mcp_clients = match McpConfig::load(&jobworkerp_base::MCP_CONFIG_PATH.clone()).await {
         Ok(mcp_clients) => {
@@ -153,6 +157,8 @@ pub async fn boot_all_in_one() -> Result<()> {
     ));
 
     app_module.on_start_all_in_one().await?;
+    // Held until the process ends: it keeps PLUGIN_INSTALL_DIR locked.
+    let plugin_install = prepared_plugin_install.start(&app_module).await?;
 
     // Initialize Worker Instance Registry (registers instance and starts heartbeat)
     let instance_manager =
@@ -196,6 +202,7 @@ pub async fn boot_all_in_one() -> Result<()> {
     // gRPC Front Server future with coordinated shutdown
     let grpc_lock = lock.clone();
     let grpc_app_module = app_module.clone();
+    let grpc_plugin_install = plugin_install.clone();
     let mut grpc_shutdown_recv = shutdown_recv.clone();
     let grpc_future = async move {
         let addr = *jobworkerp_base::GRPC_ADDR;
@@ -211,6 +218,7 @@ pub async fn boot_all_in_one() -> Result<()> {
 
         let result = grpc_front::front::server::start_server_with_shutdown(
             grpc_app_module,
+            grpc_plugin_install,
             addr,
             use_web,
             grpc_web_origins,
@@ -307,6 +315,9 @@ pub async fn boot_all_in_one_mcp() -> Result<()> {
     let mcp_auth_config = resolve_mcp_auth_config_from_env()?;
 
     let plugins = Arc::new(Plugins::new());
+    // Before the MCP servers start: a bad setting stops the process first.
+    let prepared_plugin_install = PluginInstallContext::prepare_from_env()?;
+
     // load mcp config
     let mcp_clients = match McpConfig::load(&jobworkerp_base::MCP_CONFIG_PATH.clone()).await {
         Ok(mcp_clients) => {
@@ -334,6 +345,8 @@ pub async fn boot_all_in_one_mcp() -> Result<()> {
     ));
 
     app_module.on_start_all_in_one().await?;
+    // Held until the process ends: it keeps PLUGIN_INSTALL_DIR locked.
+    let plugin_install = prepared_plugin_install.start(&app_module).await?;
 
     // Initialize Worker Instance Registry (registers instance and starts heartbeat)
     let instance_manager =
@@ -381,6 +394,7 @@ pub async fn boot_all_in_one_mcp() -> Result<()> {
     // gRPC Front Server future
     let grpc_lock = lock.clone();
     let grpc_app_module = app_module.clone();
+    let grpc_plugin_install = plugin_install.clone();
     let mut grpc_shutdown_recv = shutdown_recv.clone();
     let grpc_future = async move {
         let addr = *jobworkerp_base::GRPC_ADDR;
@@ -396,6 +410,7 @@ pub async fn boot_all_in_one_mcp() -> Result<()> {
 
         let result = grpc_front::front::server::start_server_with_shutdown(
             grpc_app_module,
+            grpc_plugin_install,
             addr,
             use_web,
             grpc_web_origins,

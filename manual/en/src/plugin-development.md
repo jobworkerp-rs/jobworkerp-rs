@@ -2,7 +2,7 @@
 
 This guide explains how to create a plugin for JobWorkerP using Rust. Plugins allow you to extend JobWorkerP's functionality by implementing custom runners that can execute jobs.
 
-> **Writing a new plugin?** A newer **V2 trait** (async-ffi based, cooperative cancellation via `CancellationToken`, push-style streaming) is also available. See [Plugin Development (V2 / async-ffi)](./plugin-development-v2.md). V1 and V2 coexist on the same host, and existing V1 plugin binaries remain compatible.
+> **Writing a new plugin?** A newer **V2 trait** (async-ffi based, cooperative cancellation via `CancellationToken`, push-style streaming) is also available. See [Plugin Development (V2 / async-ffi)](./plugin-development-v2.md). V1 and V2 coexist on the same host, and existing V1 plugin binaries remain compatible when placed in `PLUGINS_RUNNER_DIR`. [Installing over gRPC](./plugin-install.md) accepts V2 plugins only.
 
 ## Overview
 
@@ -424,3 +424,5 @@ The resulting library will be in `target/release/libmy_plugin.so` (or `.dylib`, 
 
 1. Place the compiled library file in the directory specified by the `PLUGINS_RUNNER_DIR` environment variable (default: `./`). Plugins placed in this directory are automatically registered as runners.
 2. Example implementation: [HelloPlugin](https://github.com/jobworkerp-rs/jobworkerp-rs/blob/main/plugins/hello_runner/src/lib.rs)
+
+V1 plugins cannot be [installed over gRPC](./plugin-install.md) (`PluginService`), which refuses them as `NOT_V2_PLUGIN`. Port the plugin to [V2](./plugin-development-v2.md) to install it that way.

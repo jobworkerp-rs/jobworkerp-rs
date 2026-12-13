@@ -298,6 +298,7 @@ mod tests {
     fn the_node_does_not_publish_the_contract_it_only_calls() {
         let served = String::from_utf8_lossy(crate::proto::FILE_DESCRIPTOR_SET);
         assert!(served.contains("WorkerInstanceService"));
+        assert!(served.contains("PluginService"));
         assert!(!served.contains("NodeRegistrationService"));
     }
 

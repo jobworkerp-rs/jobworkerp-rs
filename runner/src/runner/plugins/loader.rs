@@ -15,6 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock as TokioRwLock;
 
+/// Entry point of V2 plugins (`#[repr(C)]` vtable, ABI-version checked).
+pub(crate) const LOAD_PLUGIN_V2_SYMBOL: &str = "load_multi_method_plugin_v2";
+/// Entry point of V1 multi-method plugins (Rust trait object across FFI).
+pub(crate) const LOAD_MULTI_METHOD_PLUGIN_SYMBOL: &str = "load_multi_method_plugin";
+/// Entry point of legacy plugins (Rust trait object across FFI).
+pub(crate) const LOAD_LEGACY_PLUGIN_SYMBOL: &str = "load_plugin";
+
 /// FFI symbol for legacy plugins (origin/main compatible)
 #[allow(improper_ctypes_definitions)]
 type LoaderFunc<'a> = Symbol<'a, extern "C" fn() -> Box<dyn PluginRunner + Send + Sync>>;
@@ -106,10 +113,18 @@ fn validate_v2_vtable(raw: &PluginInstanceRaw) -> Result<()> {
     Ok(())
 }
 
+/// What the loader holds for one runner name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginRegistration {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+}
+
 #[derive(Debug)]
 pub struct RunnerPluginLoader {
-    // Logically "available" plugins list (name, description, path)
-    active_plugins: Vec<(String, String, PathBuf)>,
+    // Logically "available" plugins list
+    active_plugins: Vec<PluginRegistration>,
 }
 
 impl RunnerPluginLoader {
@@ -121,19 +136,59 @@ impl RunnerPluginLoader {
 
     /// Get list of active plugin names
     pub fn active_plugin_names(&self) -> Vec<String> {
-        self.active_plugins
-            .iter()
-            .map(|(name, _, _)| name.clone())
-            .collect()
+        self.active_plugins.iter().map(|p| p.name.clone()).collect()
     }
 
-    /// Get list of active plugin info (name, description, path)
-    pub fn active_plugin_info(&self) -> &Vec<(String, String, PathBuf)> {
+    /// Get list of active plugin info
+    pub fn active_plugin_info(&self) -> &[PluginRegistration] {
         &self.active_plugins
     }
 
     pub fn exists(&self, name: &str) -> bool {
-        self.active_plugins.iter().any(|p| p.0.as_str() == name)
+        self.position(name).is_some()
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.active_plugins.iter().position(|p| p.name == name)
+    }
+
+    /// A copy of the registration of `name`, to restore it later with
+    /// [`Self::restore_registration`].
+    pub fn registration(&self, name: &str) -> Option<PluginRegistration> {
+        self.position(name)
+            .map(|idx| self.active_plugins[idx].clone())
+    }
+
+    /// Puts back `snapshot` (or removes the registration when it is `None`),
+    /// only while `name` is still registered with `installed`, the path the
+    /// caller loaded (pass the same path given to the load). Returns whether
+    /// it did. A registration that someone else changed in the meantime is
+    /// left alone.
+    ///
+    /// Nothing is loaded: a registration only exists after its library was
+    /// loaded into the process-wide cache, where it stays, so the snapshot's
+    /// runner can be created again even if its file is gone.
+    pub fn restore_registration(
+        &mut self,
+        name: &str,
+        installed: &Path,
+        snapshot: Option<PluginRegistration>,
+    ) -> bool {
+        debug_assert!(snapshot.as_ref().is_none_or(|s| s.name == name));
+        let Some(idx) = self.position(name) else {
+            return false;
+        };
+        if self.active_plugins[idx].path != installed {
+            return false;
+        }
+        match snapshot {
+            Some(s) => self.active_plugins[idx] = s,
+            None => {
+                self.active_plugins.remove(idx);
+            }
+        }
+        tracing::info!("Plugin '{}' registration restored", name);
+        true
     }
 
     // Helper: Get or load library from global cache
@@ -190,11 +245,7 @@ impl RunnerPluginLoader {
     /// 3. `load_plugin` - Legacy plugins (origin/main compatible, no collect_stream)
     pub async fn find_plugin_runner_by_name(&self, name: &str) -> Option<PluginRunnerWrapperImpl> {
         // Search only in logically "available" plugins
-        let path = self
-            .active_plugins
-            .iter()
-            .find(|p| p.0.as_str() == name)
-            .map(|(_, _, path)| path.clone())?;
+        let path = self.active_plugins[self.position(name)?].path.clone();
 
         let lib = Self::get_or_load_library(&path).await.ok()?;
 
@@ -206,7 +257,7 @@ impl RunnerPluginLoader {
             tokio::task::spawn_blocking(move || unsafe {
                 // Try V2 multi-method plugin first (highest priority: cooperative cancellation)
                 if let Ok(load_v2) =
-                    lib.get::<MultiMethodLoaderFuncV2>(b"load_multi_method_plugin_v2\0")
+                    lib.get::<MultiMethodLoaderFuncV2>(LOAD_PLUGIN_V2_SYMBOL.as_bytes())
                 {
                     let raw = load_v2();
                     match validate_v2_vtable(&raw) {
@@ -241,7 +292,7 @@ impl RunnerPluginLoader {
 
                 // Fall back to v1 multi-method plugin
                 if let Ok(load_multi) =
-                    lib.get::<MultiMethodLoaderFunc>(b"load_multi_method_plugin\0")
+                    lib.get::<MultiMethodLoaderFunc>(LOAD_MULTI_METHOD_PLUGIN_SYMBOL.as_bytes())
                 {
                     let plugin = load_multi();
                     let variant = PluginRunnerVariant::MultiMethod(plugin);
@@ -251,7 +302,8 @@ impl RunnerPluginLoader {
                 }
 
                 // Fall back to legacy plugin
-                if let Ok(load_legacy) = lib.get::<LoaderFunc>(b"load_plugin\0") {
+                if let Ok(load_legacy) = lib.get::<LoaderFunc>(LOAD_LEGACY_PLUGIN_SYMBOL.as_bytes())
+                {
                     let plugin = load_legacy();
                     let variant = PluginRunnerVariant::Legacy(plugin);
                     return Some(PluginRunnerWrapperImpl::new(Arc::new(TokioRwLock::new(
@@ -324,7 +376,7 @@ impl PluginLoader for RunnerPluginLoader {
             tokio::task::spawn_blocking(move || unsafe {
                 // Try V2 multi-method plugin first
                 if let Ok(load_v2) =
-                    lib.get::<MultiMethodLoaderFuncV2>(b"load_multi_method_plugin_v2\0")
+                    lib.get::<MultiMethodLoaderFuncV2>(LOAD_PLUGIN_V2_SYMBOL.as_bytes())
                 {
                     let raw = load_v2();
                     if let Err(e) = validate_v2_vtable(&raw) {
@@ -346,20 +398,22 @@ impl PluginLoader for RunnerPluginLoader {
 
                 // Fall back to v1 multi-method plugin
                 if let Ok(load_multi) =
-                    lib.get::<MultiMethodLoaderFunc>(b"load_multi_method_plugin\0")
+                    lib.get::<MultiMethodLoaderFunc>(LOAD_MULTI_METHOD_PLUGIN_SYMBOL.as_bytes())
                 {
                     let plugin = load_multi();
                     return Ok::<_, anyhow::Error>((plugin.name(), plugin.description()));
                 }
 
                 // Fall back to legacy plugin
-                if let Ok(load_legacy) = lib.get::<LoaderFunc>(b"load_plugin\0") {
+                if let Ok(load_legacy) = lib.get::<LoaderFunc>(LOAD_LEGACY_PLUGIN_SYMBOL.as_bytes())
+                {
                     let plugin = load_legacy();
                     return Ok::<_, anyhow::Error>((plugin.name(), plugin.description()));
                 }
 
                 Err(anyhow::anyhow!(
-                    "Plugin missing all FFI symbols (load_plugin, load_multi_method_plugin, load_multi_method_plugin_v2)"
+                    "Plugin missing all FFI symbols ({LOAD_LEGACY_PLUGIN_SYMBOL}, \
+                     {LOAD_MULTI_METHOD_PLUGIN_SYMBOL}, {LOAD_PLUGIN_V2_SYMBOL})"
                 ))
             }),
         )
@@ -375,12 +429,7 @@ impl PluginLoader for RunnerPluginLoader {
         let name = name.map(|s| s.to_string()).unwrap_or(plugin_name);
 
         // 3. Logical duplicate check
-        if self
-            .active_plugins
-            .iter()
-            .any(|p| p.0.as_str() == name.as_str())
-            && !overwrite
-        {
+        if self.exists(&name) && !overwrite {
             return Err(JobWorkerError::AlreadyExists(format!(
                 "plugin already loaded: {} ({})",
                 name,
@@ -395,8 +444,11 @@ impl PluginLoader for RunnerPluginLoader {
         }
 
         // 5. Add to logical plugin list
-        self.active_plugins
-            .push((name.clone(), description.clone(), path.to_path_buf()));
+        self.active_plugins.push(PluginRegistration {
+            name: name.clone(),
+            description: description.clone(),
+            path: path.to_path_buf(),
+        });
 
         tracing::info!(
             "Plugin '{}' registered (library may be cached in memory)",
@@ -414,14 +466,14 @@ impl PluginLoader for RunnerPluginLoader {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, p)| p.0.as_str() == name)
+            .find(|(_, p)| p.name == name)
         {
-            let (removed_name, _, removed_path) = self.active_plugins.remove(idx);
+            let removed = self.active_plugins.remove(idx);
 
             tracing::info!(
                 "Plugin '{}' unregistered (library remains in memory at {:?})",
-                removed_name,
-                removed_path
+                removed.name,
+                removed.path
             );
 
             Ok(true)

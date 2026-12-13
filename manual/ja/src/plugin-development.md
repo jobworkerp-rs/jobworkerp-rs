@@ -2,7 +2,7 @@
 
 このガイドでは、Rustを使用してJobWorkerPのプラグインを作成する方法を説明します。プラグインを使用することで、独自のジョブ実行ロジック（ランナー）を実装し、JobWorkerPの機能を拡張することができます。
 
-> **新規プラグインを書く場合**: より新しい **V2 trait** (async-ffi ベース、`CancellationToken` による協調的キャンセル、push 型ストリーミング) も利用可能です。詳細は [プラグイン開発 (V2 / async-ffi)](./plugin-development-v2.md) を参照してください。V1 と V2 は同一ホスト上で並存可能で、既存 V1 プラグインのバイナリ互換性は維持されます。
+> **新規プラグインを書く場合**: より新しい **V2 trait** (async-ffi ベース、`CancellationToken` による協調的キャンセル、push 型ストリーミング) も利用可能です。詳細は [プラグイン開発 (V2 / async-ffi)](./plugin-development-v2.md) を参照してください。V1 と V2 は同一ホスト上で並存可能で、`PLUGINS_RUNNER_DIR` に置く場合は既存 V1 プラグインのバイナリ互換性は維持されます。[gRPC によるインストール](./plugin-install.md)は V2 のプラグインだけを受け付けます。
 
 ## 概要
 
@@ -424,3 +424,5 @@ cargo build --release
 
 1. コンパイルされたライブラリファイルを環境変数 `PLUGINS_RUNNER_DIR` で指定されたディレクトリに配置します（デフォルト: `./`）。ディレクトリ内に配置するだけでRunnerとして自動登録されます。
 2. 実装例: [HelloPlugin](https://github.com/jobworkerp-rs/jobworkerp-rs/blob/main/plugins/hello_runner/src/lib.rs)
+
+V1 のプラグインは [gRPC でインストール](./plugin-install.md)（`PluginService`）できません。`NOT_V2_PLUGIN` で断られます。その方法でインストールするには、[V2](./plugin-development-v2.md) に移してください。

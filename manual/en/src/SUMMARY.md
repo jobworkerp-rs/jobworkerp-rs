@@ -21,4 +21,5 @@
 - [Plugin Development]()
   - [V1 Trait](./plugin-development.md)
   - [V2 Trait (async-ffi)](./plugin-development-v2.md)
+  - [Installing Plugins over gRPC](./plugin-install.md)
 - [Operations](./operations.md)

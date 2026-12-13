@@ -1,4 +1,5 @@
 pub mod hybrid;
+pub mod loading;
 pub mod rdb;
 
 use anyhow::Result;
@@ -48,6 +49,31 @@ pub trait RunnerApp: fmt::Debug + Send + Sync {
     ) -> Result<RunnerId>;
 
     async fn delete_runner(&self, id: &RunnerId) -> Result<bool>;
+
+    /// Creates a PLUGIN runner from a file in the plugin install directory,
+    /// which `create_runner` refuses: only the plugin install service puts
+    /// runners there.
+    async fn create_installed_plugin_runner(
+        &self,
+        name: &str,
+        description: &str,
+        definition: &str,
+    ) -> Result<RunnerId>;
+
+    /// Points the PLUGIN runner `id` at another file, keeping its id, and
+    /// returns whether a PLUGIN row with the id exists (true also when the
+    /// values were already the same). The caller loads the file and clears
+    /// the caches.
+    async fn update_plugin_runner_definition(
+        &self,
+        id: &RunnerId,
+        description: &str,
+        definition: &str,
+    ) -> Result<bool>;
+
+    /// Drops what the caches hold about the runner `id`: every runner entry
+    /// (paged list keys cannot be told apart) and its descriptor.
+    async fn clear_runner_cache(&self, id: &RunnerId);
 
     async fn find_runner(&self, id: &RunnerId) -> Result<Option<RunnerWithSchema>>
     where
@@ -600,6 +626,40 @@ pub trait RunnerCacheHelper {
             ))
         }
     }
+}
+
+/// Cache clearing shared by the runner apps.
+#[async_trait]
+pub trait RunnerCacheClear:
+    RunnerCacheHelper + UseMokaCache<Arc<String>, Vec<RunnerWithSchema>> + UseRunnerParserWithCache
+{
+    /// What a new runner `name` makes stale: the full lists, and a cached
+    /// "not found" for its name.
+    async fn clear_cache_of_created(&self, name: &str) {
+        let _ = self
+            .delete_cache_locked(&Self::find_all_list_cache_key(true))
+            .await;
+        let _ = self
+            .delete_cache_locked(&Self::find_all_list_cache_key(false))
+            .await;
+        let _ = self
+            .delete_cache_locked(&Self::find_name_cache_key(name))
+            .await;
+    }
+
+    /// Everything cached about the runner `id`: every runner entry (paged
+    /// list keys cannot be told apart) and its descriptor.
+    async fn clear_cache_of_runner(&self, id: &RunnerId) {
+        self.clear().await;
+        self.clear_cache_with_descriptor(id).await;
+    }
+}
+
+impl<T> RunnerCacheClear for T where
+    T: RunnerCacheHelper
+        + UseMokaCache<Arc<String>, Vec<RunnerWithSchema>>
+        + UseRunnerParserWithCache
+{
 }
 
 // #[cfg(test)]

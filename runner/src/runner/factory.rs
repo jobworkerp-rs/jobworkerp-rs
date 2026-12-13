@@ -10,7 +10,7 @@ use super::{
         config::McpServerConfig,
         proxy::{McpServerFactory, McpServerProxy},
     },
-    plugins::{PluginLoader, PluginMetadata, Plugins},
+    plugins::{PluginFileFilter, PluginLoader, PluginMetadata, PluginRegistration, Plugins},
     python::PythonCommandRunner,
     request::RequestRunner,
     sandbox::SandboxRunner,
@@ -19,6 +19,7 @@ use super::{
 use anyhow::Result;
 use jobworkerp_base::error::JobWorkerError;
 use proto::jobworkerp::data::RunnerType;
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,14 @@ impl RunnerSpecFactory {
     pub async fn load_plugins_from(&self, dir: &str) -> Vec<PluginMetadata> {
         self.plugins.load_plugin_files(dir).await
     }
+    /// [`Self::load_plugins_from`] of the files `keep` accepts.
+    pub async fn load_plugins_from_where(
+        &self,
+        dir: &str,
+        keep: &PluginFileFilter<'_>,
+    ) -> Vec<PluginMetadata> {
+        self.plugins.load_plugin_files_where(dir, keep).await
+    }
     pub async fn load_plugin(
         &self,
         name: Option<&str>,
@@ -50,6 +59,23 @@ impl RunnerSpecFactory {
     }
     pub async fn unload_plugins(&self, name: &str) -> Result<bool> {
         self.plugins.runner_plugins().write().await.unload(name)
+    }
+    pub async fn plugin_registration(&self, name: &str) -> Option<PluginRegistration> {
+        self.plugins.plugin_registration(name).await
+    }
+    /// Undoes a load of `installed` under `name` by putting back `snapshot`
+    /// (`None`: no registration); a no-op returning false if the name no
+    /// longer points at `installed`. See
+    /// [`RunnerPluginLoader::restore_registration`](super::plugins::loader::RunnerPluginLoader::restore_registration).
+    pub async fn restore_plugin_registration(
+        &self,
+        name: &str,
+        installed: &Path,
+        snapshot: Option<PluginRegistration>,
+    ) -> bool {
+        self.plugins
+            .restore_plugin_registration(name, installed, snapshot)
+            .await
     }
 
     pub async fn load_mcp_server(
@@ -283,7 +309,10 @@ mod test {
                 .await
                 .active_plugin_info()
                 .len(),
-            4 // Test, Hello, LegacyCompat, CancelTest (MistralLocalLLM moved to separate repository)
+            // Test, Hello, LegacyCompat, CancelTest and the three install
+            // test plugins (PanicCtor fails to load; MistralLocalLLM moved to
+            // a separate repository)
+            7
         );
         // from plugins
         assert_eq!(

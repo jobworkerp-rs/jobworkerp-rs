@@ -47,7 +47,7 @@ jobworkerp-runner = { path = "../runner" }
 prost-reflect = { workspace = true }
 prost = { workspace = true }
 jsonschema = { workspace = true }
-yaml-rust2 = "0.11"
+yaml-rust2 = "0.13"
 tonic = { workspace = true }
 
 [dev-dependencies]

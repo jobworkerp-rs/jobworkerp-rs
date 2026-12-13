@@ -18,13 +18,22 @@ pub struct ServerProcess {
 }
 
 impl ServerProcess {
-    /// Starts `binary` with nothing inherited but PATH, so settings of the
-    /// developer's shell cannot leak in, and waits until its gRPC port
-    /// accepts connections. `envs` come on top of the Standalone defaults.
-    /// A SQLite file in the workspace is the database unless `envs` sets
-    /// `MYSQL_URL`: the binary reads SQLite settings first, and a MySQL build
-    /// cannot use them.
+    /// [`Self::start`]s `binary` and waits until its gRPC port accepts
+    /// connections.
     pub fn spawn(binary: &Path, envs: &[(&str, &str)]) -> Self {
+        let mut process = Self::start(binary, envs);
+        process.wait_until_listening();
+        process
+    }
+
+    /// Starts `binary` with nothing inherited but PATH, so settings of the
+    /// developer's shell cannot leak in. Unlike [`Self::spawn`], does not wait
+    /// for the port: call [`Self::wait_until_listening`], or wait for a
+    /// server expected to fail at startup to exit. `envs` come on top of the
+    /// Standalone defaults. A SQLite file in the workspace is the database unless `envs`
+    /// sets `MYSQL_URL`: the binary reads SQLite settings first, and a MySQL
+    /// build cannot use them.
+    pub fn start(binary: &Path, envs: &[(&str, &str)]) -> Self {
         let workspace = tempfile::tempdir().expect("create workspace");
         // The binaries search parent directories for a .env when there is none.
         std::fs::write(workspace.path().join(".env"), "").expect("write empty .env");
@@ -58,17 +67,16 @@ impl ServerProcess {
             .stderr(Stdio::from(log))
             .spawn()
             .unwrap_or_else(|e| panic!("spawn {}: {e}", binary.display()));
-        let mut process = Self {
+        Self {
             child,
             workspace,
             addr,
             log_path,
-        };
-        process.wait_until_listening();
-        process
+        }
     }
 
-    fn wait_until_listening(&mut self) {
+    /// Panics if the server exits or does not listen in time.
+    pub fn wait_until_listening(&mut self) {
         let started = Instant::now();
         while TcpStream::connect_timeout(&self.addr, POLL_INTERVAL).is_err() {
             if let Some(status) = self.try_wait() {

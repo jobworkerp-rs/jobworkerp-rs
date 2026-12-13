@@ -1,4 +1,4 @@
-use super::rows::{FunctionSetRow, FunctionSetTargetRow};
+use super::rows::{FunctionSetRow, FunctionSetTargetRow, RUNNER_TYPE};
 use crate::infra::IdGeneratorWrapper;
 use crate::infra::UseIdGenerator;
 use anyhow::{Context, Result};
@@ -7,6 +7,7 @@ use infra_utils::infra::rdb::Rdb;
 use infra_utils::infra::rdb::RdbPool;
 use infra_utils::infra::rdb::UseRdbPool;
 use jobworkerp_base::error::JobWorkerError;
+use proto::jobworkerp::data::RunnerId;
 use proto::jobworkerp::function::data::{
     FunctionSet, FunctionSetData, FunctionSetId, FunctionUsing,
 };
@@ -283,6 +284,33 @@ pub trait FunctionSetRepository: UseRdbPool + UseIdGenerator + Sync + Send {
         .context(format!("error in find_list: ({limit:?}, {offset:?})"))
     }
 
+    /// Function sets that use the runner `runner_id` directly (not through
+    /// a worker).
+    async fn find_row_list_by_runner_id_tx<'c, E: Executor<'c, Database = Rdb>>(
+        &self,
+        tx: E,
+        runner_id: &RunnerId,
+    ) -> Result<Vec<FunctionSetRow>> {
+        // A subquery rather than a join: deleting a set leaves its target
+        // rows behind, and a set may use the runner more than once (with
+        // different `using`), neither of which may produce a row here.
+        sqlx::query_as::<Rdb, FunctionSetRow>(
+            "SELECT * FROM `function_set` WHERE `id` IN (
+                SELECT `set_id` FROM `function_set_target`
+                WHERE `target_type` = ? AND `target_id` = ?
+            ) ORDER BY `id`;",
+        )
+        .bind(RUNNER_TYPE)
+        .bind(runner_id.value)
+        .fetch_all(tx)
+        .await
+        .map_err(JobWorkerError::DBError)
+        .context(format!(
+            "error in find_row_list_by_runner_id: runner_id = {}",
+            runner_id.value
+        ))
+    }
+
     async fn count_list_tx<'c, E: Executor<'c, Database = Rdb>>(&self, tx: E) -> Result<i64> {
         sqlx::query_scalar("SELECT count(*) as count FROM `function_set`;")
             .fetch_one(tx)
@@ -435,6 +463,74 @@ mod test {
                 pool
             };
             _test_repository(rdb_pool).await
+        })
+    }
+
+    #[test]
+    fn function_sets_are_found_by_the_runner_they_use() -> Result<()> {
+        use crate::infra::UseIdGenerator;
+        use infra_utils::infra::test::{TEST_RUNTIME, setup_test_rdb_from};
+
+        fn targeting(id: function_id::Id, using: Option<&str>) -> FunctionUsing {
+            FunctionUsing {
+                function_id: Some(FunctionId { id: Some(id) }),
+                using: using.map(str::to_string),
+            }
+        }
+
+        TEST_RUNTIME.block_on(async {
+            let pool = setup_test_rdb_from(if cfg!(feature = "mysql") {
+                "sql/migrations/mysql"
+            } else {
+                "sql/migrations/sqlite"
+            })
+            .await;
+            let repository =
+                FunctionSetRepositoryImpl::new(Arc::new(IdGeneratorWrapper::new()), pool);
+            // Target rows of deleted sets stay in the shared database, so the
+            // runner id and set names must be new to it.
+            let target = repository.id_generator().generate_id()?;
+            let runner = || function_id::Id::RunnerId(RunnerId { value: target });
+            let worker = || function_id::Id::WorkerId(WorkerId { value: target });
+            let suffix = command_utils::util::datetime::now_millis();
+            let sets = [
+                (
+                    format!("uses_runner_twice_{suffix}"),
+                    vec![
+                        targeting(runner(), None),
+                        targeting(runner(), Some("other_method")),
+                    ],
+                ),
+                (
+                    format!("uses_worker_{suffix}"),
+                    vec![targeting(worker(), None)],
+                ),
+                (format!("deleted_{suffix}"), vec![targeting(runner(), None)]),
+            ];
+            let mut ids = Vec::new();
+            let mut tx = pool.begin().await?;
+            for (name, targets) in &sets {
+                let data = FunctionSetData {
+                    name: name.clone(),
+                    description: String::new(),
+                    category: 0,
+                    targets: targets.clone(),
+                };
+                ids.push(repository.create(&mut tx, &data).await?);
+            }
+            repository.delete_tx(&mut *tx, &ids[2]).await?;
+            tx.commit().await?;
+
+            let found = repository
+                .find_row_list_by_runner_id_tx(pool, &RunnerId { value: target })
+                .await;
+
+            for id in &ids[..2] {
+                repository.delete_tx(pool, id).await?;
+            }
+            let names: Vec<String> = found?.into_iter().map(|row| row.name).collect();
+            assert_eq!(names, vec![sets[0].0.clone()]);
+            Ok(())
         })
     }
 

@@ -29,7 +29,7 @@ app = { path = "../app" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 async-stream = { workspace = true }
-base64 = "0.22"
+base64 = "0.23"
 chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
 # dashmap = { workspace = true }
@@ -65,7 +65,7 @@ prost = { workspace = true }
 redis = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
-regress = "0.11"
+regress = "0.12"
 reqwest = { workspace = true }
 rmcp = { workspace = true }
 #features = [
@@ -110,7 +110,7 @@ jobworkerp-runner = { path = "../runner", features = ["test-utils"] }
 # `tests/workflow_nested_cancellation_test.rs` drives a live deployment over
 # those clients, so reuse the generated code instead of regenerating it here.
 grpc-front = { path = "../grpc-front" }
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 
 [features]
 default = []

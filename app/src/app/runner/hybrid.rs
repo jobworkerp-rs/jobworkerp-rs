@@ -1,5 +1,12 @@
-use super::{RunnerApp, RunnerCacheHelper, RunnerDataWithDescriptor, UseRunnerParserWithCache};
+use super::loading::load_runners_from_db;
+use super::{
+    RunnerApp, RunnerCacheClear, RunnerCacheHelper, RunnerDataWithDescriptor,
+    UseRunnerParserWithCache,
+};
 use crate::app::StorageConfig;
+use crate::app::plugin_install::path::{
+    InstallDir, ensure_outside_install_dir, scanned_outside_install_dir,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use command_utils::util::option::ToVec;
@@ -26,6 +33,7 @@ pub struct HybridRunnerAppImpl {
     descriptor_cache: Arc<MokaCacheImpl<Arc<String>, RunnerDataWithDescriptor>>,
     repositories: Arc<HybridRepositoryModule>,
     id_generator: Arc<IdGeneratorWrapper>,
+    plugin_install_dir: Option<InstallDir>,
 }
 
 impl HybridRunnerAppImpl {
@@ -44,47 +52,14 @@ impl HybridRunnerAppImpl {
             descriptor_cache,
             repositories,
             id_generator,
+            plugin_install_dir: None,
         }
     }
-    // load runners from db in initialization
-    async fn load_runners_from_db(&self) {
-        if let Ok(runners) = self
-            .runner_repository()
-            .find_row_list_tx(self.runner_repository().db_pool(), true, None, None)
-            .await
-        {
-            for data in runners.into_iter() {
-                if let Err(e) = match data.r#type {
-                    val if val == RunnerType::McpServer as i32 => {
-                        tracing::debug!("load mcp server: {:?}", data);
-                        self.runner_repository()
-                            .load_mcp_server(
-                                data.name.as_str(),
-                                data.description.as_str(),
-                                data.definition.as_str(),
-                            )
-                            .await
-                            .map(|_| ())
-                    }
-                    val if val == RunnerType::Plugin as i32 => self
-                        .runner_repository()
-                        .load_plugin(Some(data.name.as_str()), &data.definition, false)
-                        .await
-                        .map(|_| ()),
-                    _ => Ok(()), // skip other types
-                } {
-                    if let Some(JobWorkerError::AlreadyExists(_)) =
-                        e.downcast_ref::<JobWorkerError>()
-                    {
-                        tracing::debug!("load runner is already exists: {:?}", e);
-                    } else {
-                        tracing::warn!("load runner error: {:?}", e);
-                    }
-                }
-            }
-        } else {
-            tracing::warn!("load runner from db error");
-        }
+    /// Refuses plugin runners inside `dir`, the plugin install directory,
+    /// and leaves the files there out of the plugin directory scan.
+    pub fn with_plugin_install_dir(mut self, dir: Option<InstallDir>) -> Self {
+        self.plugin_install_dir = dir;
+        self
     }
 }
 
@@ -98,10 +73,12 @@ impl UseRunnerParserWithCache for HybridRunnerAppImpl {
 impl RunnerApp for HybridRunnerAppImpl {
     async fn load_runner(&self) -> Result<bool> {
         self.runner_repository()
-            .add_from_plugins_from(self.plugin_dir.as_str())
+            .add_from_plugins_from(self.plugin_dir.as_str(), &|path| {
+                scanned_outside_install_dir(self.plugin_install_dir.as_ref(), path)
+            })
             .await?;
         self.runner_repository().add_from_mcp_config_file().await?;
-        self.load_runners_from_db().await;
+        load_runners_from_db(self.runner_repository()).await;
         let _ = self
             .delete_cache(&Self::find_all_list_cache_key(true))
             .await;
@@ -122,6 +99,8 @@ impl RunnerApp for HybridRunnerAppImpl {
                     .await
             }
             val if val == RunnerType::Plugin as i32 => {
+                // Before create_plugin, which loads the library.
+                ensure_outside_install_dir(self.plugin_install_dir.as_ref(), definition)?;
                 self.runner_repository()
                     .create_plugin(name, description, definition)
                     .await
@@ -131,46 +110,50 @@ impl RunnerApp for HybridRunnerAppImpl {
             ))
             .into()),
         }?;
-        // clear memory cache
-        let _ = self
-            .delete_cache_locked(&Self::find_all_list_cache_key(true))
-            .await;
-        let _ = self
-            .delete_cache_locked(&Self::find_all_list_cache_key(false))
-            .await;
-        // Clear name cache to invalidate previous NotFound results
-        let _ = self
-            .delete_cache_locked(&Self::find_name_cache_key(name))
-            .await;
+        self.clear_cache_of_created(name).await;
         Ok(r)
     }
 
-    async fn delete_runner(&self, id: &RunnerId) -> Result<bool> {
-        // Get runner name before deletion for cache invalidation
-        let runner_name = self
+    async fn create_installed_plugin_runner(
+        &self,
+        name: &str,
+        description: &str,
+        definition: &str,
+    ) -> Result<RunnerId> {
+        let result = self
             .runner_repository()
-            .find(id)
-            .await?
-            .and_then(|r| r.data.map(|d| d.name));
-
-        let res = self.runner_repository().remove(id).await?;
-        // clear memory cache
-        let _ = self
-            .delete_cache_locked(&Self::find_cache_key(&id.value))
+            .create_plugin(name, description, definition)
             .await;
-        let _ = self
-            .delete_cache_locked(&Self::find_all_list_cache_key(true))
-            .await;
-        let _ = self
-            .delete_cache_locked(&Self::find_all_list_cache_key(false))
-            .await;
-        // Clear name cache if runner was found
-        if let Some(name) = runner_name {
-            let _ = self
-                .delete_cache_locked(&Self::find_name_cache_key(&name))
-                .await;
+        match result {
+            Ok(_) => self.clear_cache_of_created(name).await,
+            // A lookup may have cached the plugin while it was briefly
+            // registered before create_plugin undid it.
+            Err(_) => self.clear().await,
         }
-        Ok(res)
+        result
+    }
+
+    async fn update_plugin_runner_definition(
+        &self,
+        id: &RunnerId,
+        description: &str,
+        definition: &str,
+    ) -> Result<bool> {
+        self.runner_repository()
+            .update_plugin_definition(id, description, definition)
+            .await
+    }
+
+    async fn clear_runner_cache(&self, id: &RunnerId) {
+        self.clear_cache_of_runner(id).await;
+    }
+
+    async fn delete_runner(&self, id: &RunnerId) -> Result<bool> {
+        let deleted = self.runner_repository().remove(id).await;
+        // Whatever the delete returned, as the removal unloads the runner
+        // before it commits.
+        self.clear_cache_of_runner(id).await;
+        deleted
     }
 
     async fn find_runner(&self, id: &RunnerId) -> Result<Option<RunnerWithSchema>>
@@ -389,6 +372,45 @@ mod test {
         //     .create_test_runner(&RunnerId { value: 1 }, "Test")
         //     .await?;
         Ok(runner_app)
+    }
+
+    // The refusal itself is covered with the RDB runner app; this checks the
+    // Scalable app refuses too.
+    #[test]
+    fn a_plugin_inside_the_install_dir_is_refused_before_loading() -> Result<()> {
+        use crate::app::plugin_install::path::InstallDir;
+        use crate::app::runner::rdb::tests::{is_invalid_parameter, place_plugin};
+        use infra::infra::runner::rdb::UseRdbRunnerRepository;
+        use jobworkerp_runner::runner::factory::UseRunnerSpecFactory;
+        use jobworkerp_runner::runner::test_common::temp_dir_beside_built_plugins;
+        use proto::jobworkerp::data::RunnerType;
+
+        TEST_RUNTIME.block_on(async {
+            let installed = temp_dir_beside_built_plugins();
+            let app = create_test_app()
+                .await?
+                .with_plugin_install_dir(Some(InstallDir::resolve(installed.path())));
+            let placed = place_plugin(installed.path());
+
+            let result = app
+                .create_runner(
+                    "HybridInsideInstallDir",
+                    "description",
+                    RunnerType::Plugin as i32,
+                    placed.to_str().unwrap(),
+                )
+                .await;
+
+            assert!(is_invalid_parameter(&result), "{result:?}");
+            assert!(
+                app.runner_repository()
+                    .runner_spec_factory()
+                    .plugin_registration("HybridInsideInstallDir")
+                    .await
+                    .is_none()
+            );
+            Ok(())
+        })
     }
 
     // create test (create and find)

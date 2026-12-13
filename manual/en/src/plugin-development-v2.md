@@ -463,6 +463,16 @@ or rebuild change is required when the host minor moves forward.
 Major bumps **break** ABI; existing plugins must rebuild against the
 new crate version. No major bump is planned at the time of writing.
 
+## Installing over gRPC
+
+Besides placing the library in `PLUGINS_RUNNER_DIR`, a V2 plugin can be sent to a running server through `PluginService` when the server enables it. See [Installing Plugins over gRPC](./plugin-install.md) for the settings and the RPCs. The library has to:
+
+- export only the V2 entry point, as `register_plugin_v2!` does; a library that also exports the V1 or legacy entry points is refused;
+- be built for the server's target (`GetCapabilities` reports the target triple and the plugin ABI version) and load without shared libraries the host lacks;
+- keep its constructor free of panics: the server creates a plugin instance while installing it.
+
+A version that changes the settings or argument schema can break the workers already configured for the runner.
+
 ## Migration from earlier V2 builds
 
 Plugins built against the previous V2 trait-object surface

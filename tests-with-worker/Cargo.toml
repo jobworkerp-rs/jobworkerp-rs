@@ -35,6 +35,7 @@ tonic-reflection = { workspace = true }
 
 [dev-dependencies]
 infra = { path = "../infra", features = ["stream-subscription-test-hook"] }
+jobworkerp-runner = { path = "../runner", features = ["test-utils"] }
 redis = { workspace = true }
 tokio-util = { workspace = true }
 

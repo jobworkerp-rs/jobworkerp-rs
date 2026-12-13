@@ -10,6 +10,7 @@ use crate::proto::jobworkerp::service::{
 };
 use crate::service::error_handle::handle_error;
 use app::app::runner::RunnerApp;
+use app::app::worker::WorkerApp;
 use app::module::AppModule;
 use async_stream::stream;
 use command_utils::trace::Tracing;
@@ -19,6 +20,7 @@ use tonic::Response;
 
 pub trait RunnerGrpc {
     fn app(&self) -> &Arc<dyn RunnerApp + 'static>;
+    fn worker_app(&self) -> &Arc<dyn WorkerApp + 'static>;
 }
 
 const MAX_RESERVED_RUNNER_ID: i64 = 65535;
@@ -63,7 +65,11 @@ impl<T: RunnerGrpc + Tracing + Send + Debug + Sync + 'static> RunnerService for 
                 .into(),
             ));
         }
-        match self.app().delete_runner(req).await {
+        match self
+            .worker_app()
+            .delete_runner_releasing_static_workers(req)
+            .await
+        {
             Ok(r) => Ok(Response::new(SuccessResponse { is_success: r })),
             Err(e) => Err(handle_error(&e)),
         }
@@ -215,6 +221,9 @@ impl RunnerGrpcImpl {
 impl RunnerGrpc for RunnerGrpcImpl {
     fn app(&self) -> &Arc<dyn RunnerApp + 'static> {
         &self.app_module.runner_app
+    }
+    fn worker_app(&self) -> &Arc<dyn WorkerApp + 'static> {
+        &self.app_module.worker_app
     }
 }
 

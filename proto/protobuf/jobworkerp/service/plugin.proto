@@ -1,0 +1,125 @@
+syntax = "proto3";
+
+package jobworkerp.service;
+
+import "jobworkerp/data/plugin.proto";
+import "jobworkerp/data/runner.proto";
+
+// # Get Plugin Install Capabilities Request
+// No fields yet; a message of its own so that fields can be added later
+message GetPluginInstallCapabilitiesRequest {}
+
+// # Install Plugin Header
+// First message of PluginService.Install: what is being installed
+message InstallPluginHeader {
+  // # Plugin ID
+  // ID of the plugin in its registry: 1 to 64 characters of [a-z0-9._-],
+  // not starting with "."
+  string plugin_id = 1;
+
+  // # Runner Name
+  // Name of the runner to create or update. Must stay the same across
+  // versions of the plugin.
+  string runner_name = 2;
+
+  // # Description
+  // Description of the runner
+  string description = 3;
+
+  // # Artifact
+  // The file that follows in chunks. version and variant are 1 to 64
+  // characters of [A-Za-z0-9._+-], not "." or ".."; file_name has the
+  // host's library extension, does not start with ".", has no "/" or NUL,
+  // and is at most 255 bytes; installed_at is ignored.
+  jobworkerp.data.PluginArtifact artifact = 4;
+}
+
+// # Install Plugin Request
+message InstallPluginRequest {
+  oneof request {
+    // # Header
+    // The first message
+    InstallPluginHeader header = 1;
+
+    // # Chunk
+    // Then the file, in chunks of at most 1 MiB
+    bytes chunk = 2;
+  }
+}
+
+// # Install Plugin Response
+message InstallPluginResponse {
+  // # Installed
+  jobworkerp.data.InstalledPlugin installed = 1;
+
+  // # Previous
+  // The file the runner used before, when an existing runner was updated
+  optional jobworkerp.data.PluginArtifact previous = 2;
+
+  // # Updated
+  // Whether an existing runner was switched to the new file
+  bool updated = 3;
+}
+
+// # Uninstall Plugin Request
+message UninstallPluginRequest {
+  // # Plugin ID
+  string plugin_id = 1;
+
+  // # Force
+  // Remove the runner even if workers or function sets use it
+  bool force = 2;
+}
+
+// # Uninstall Plugin Response
+message UninstallPluginResponse {
+  // # Removed Runner ID
+  // Unset when only files were left
+  optional jobworkerp.data.RunnerId removed_runner_id = 1;
+}
+
+// # Find Installed Plugin List Request
+// No fields yet; a message of its own so that filters can be added later
+message FindInstalledPluginListRequest {}
+
+// # Plugin Service
+// Installs plugin libraries sent by a client and registers them as runners.
+// Opt-in (PLUGIN_INSTALL_ENABLED) and available only in the Standalone
+// configuration. Served over plain gRPC only, not gRPC-Web.
+//
+// Errors carry a google.rpc.ErrorInfo with domain "jobworkerp.plugin_install"
+// and one of these reasons, listed here by status code.
+//
+// INVALID_ARGUMENT: INVALID_HEADER, SIZE_MISMATCH, SHA256_MISMATCH, NOT_V2_PLUGIN, ARCH_MISMATCH, UNEXPECTED_MESSAGE
+//
+// FAILED_PRECONDITION: DISABLED, SCALABLE, RUNNER_NAME_TAKEN, RUNNER_NAME_CHANGED, AMBIGUOUS_RUNNER, IN_USE, LOAD_FAILED
+//
+// RESOURCE_EXHAUSTED: NO_SPACE, TOO_LARGE
+//
+// DEADLINE_EXCEEDED: RECEIVE_STALLED
+//
+// NOT_FOUND: PLUGIN_NOT_FOUND
+//
+// IN_USE lists what uses the runner in the ErrorInfo metadata: "workers" and
+// "function_sets" hold JSON arrays of up to 20 names, and "worker_count" and
+// "function_set_count" the totals.
+service PluginService {
+  // # Get Capabilities
+  // What this server accepts; answers even when installs are unavailable
+  rpc GetCapabilities(GetPluginInstallCapabilitiesRequest)
+      returns (jobworkerp.data.PluginInstallCapabilities);
+
+  // # Install
+  // Installs a plugin, or switches its runner to another version, keeping
+  // the runner ID. Send the header, then the file in chunks.
+  rpc Install(stream InstallPluginRequest) returns (InstallPluginResponse);
+
+  // # Uninstall
+  // Removes the plugin's runner and files
+  rpc Uninstall(UninstallPluginRequest) returns (UninstallPluginResponse);
+
+  // # Find Installed List
+  // One entry per installed plugin
+  rpc FindInstalledList(FindInstalledPluginListRequest)
+      returns (stream jobworkerp.data.InstalledPlugin);
+}

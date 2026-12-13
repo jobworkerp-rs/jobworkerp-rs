@@ -40,6 +40,23 @@ mod tests {
         async fn delete_runner(&self, _id: &RunnerId) -> Result<bool> {
             unimplemented!()
         }
+        async fn create_installed_plugin_runner(
+            &self,
+            _name: &str,
+            _description: &str,
+            _definition: &str,
+        ) -> Result<RunnerId> {
+            unimplemented!()
+        }
+        async fn update_plugin_runner_definition(
+            &self,
+            _id: &RunnerId,
+            _description: &str,
+            _definition: &str,
+        ) -> Result<bool> {
+            unimplemented!()
+        }
+        async fn clear_runner_cache(&self, _id: &RunnerId) {}
         async fn find_runner(&self, _id: &RunnerId) -> Result<Option<RunnerWithSchema>> {
             Ok(self.runner_schema.clone())
         }

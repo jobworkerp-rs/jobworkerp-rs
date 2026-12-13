@@ -265,6 +265,50 @@ fn user_chat_template_kwargs_are_sent_on_stream() -> Result<()> {
 }
 
 #[test]
+fn seed_is_sent_in_request_body() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut server = MockServer::start(Reply::Json).await?;
+        let mut runner = runner_for(&server.base_url, CancellationToken::new()).await?;
+        let args = chat_args(LlmOptions {
+            seed: Some(103),
+            ..Default::default()
+        });
+
+        let (res, _) = runner
+            .run(&prost::Message::encode_to_vec(&args), HashMap::new(), None)
+            .await;
+        res?;
+
+        let body = server.next_request().await;
+        assert_eq!(body["seed"], 103, "{body}");
+        Ok(())
+    })
+}
+
+#[test]
+fn seed_is_sent_on_stream() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut server = MockServer::start(Reply::Sse).await?;
+        let mut runner = runner_for(&server.base_url, CancellationToken::new()).await?;
+        let args = chat_args(LlmOptions {
+            seed: Some(0),
+            ..Default::default()
+        });
+
+        let stream = runner
+            .run_stream(&prost::Message::encode_to_vec(&args), HashMap::new(), None)
+            .await?;
+        let items: Vec<_> = stream.collect().await;
+        assert!(!items.is_empty());
+
+        let body = server.next_request().await;
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["seed"], 0, "{body}");
+        Ok(())
+    })
+}
+
+#[test]
 fn unspecified_options_send_no_reasoning_fields() -> Result<()> {
     TEST_RUNTIME.block_on(async {
         let mut server = MockServer::start(Reply::Json).await?;
@@ -279,6 +323,7 @@ fn unspecified_options_send_no_reasoning_fields() -> Result<()> {
         let body = server.next_request().await;
         assert!(body.get("chat_template_kwargs").is_none(), "{body}");
         assert!(body.get("reasoning_effort").is_none(), "{body}");
+        assert!(body.get("seed").is_none(), "{body}");
         Ok(())
     })
 }

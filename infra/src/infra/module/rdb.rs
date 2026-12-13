@@ -201,6 +201,7 @@ pub mod test {
         job::rdb::RdbChanJobRepositoryImpl, job_result::rdb::RdbJobResultRepositoryImpl,
         worker::rdb::RdbWorkerRepositoryImpl,
     };
+    use infra_utils::infra::rdb::RdbPool;
     use infra_utils::infra::test::setup_test_rdb_from;
     use jobworkerp_base::job_status_config::JobStatusConfig;
     use memory_utils::chan::broadcast::BroadcastChan;
@@ -211,10 +212,8 @@ pub mod test {
     use sqlx::Executor;
     use std::sync::Arc;
 
-    pub async fn setup_test_rdb_module(enable_rdb_indexing: bool) -> RdbChanRepositoryModule {
-        use infra_utils::infra::test::truncate_tables;
-        use memory_utils::chan::ChanBuffer;
-
+    /// The pool of the test database, shared by the tests of the process.
+    pub async fn test_pool() -> &'static RdbPool {
         let dir = if cfg!(feature = "mysql") {
             "../infra/sql/migrations/mysql"
         } else {
@@ -222,6 +221,13 @@ pub mod test {
         };
         let pool = setup_test_rdb_from(dir).await;
         pool.execute("SELECT 1;").await.expect("test connection");
+        pool
+    }
+
+    pub async fn setup_test_rdb_module(enable_rdb_indexing: bool) -> RdbChanRepositoryModule {
+        use infra_utils::infra::test::truncate_tables;
+
+        let pool = test_pool().await;
         // not runner
         truncate_tables(
             pool,
@@ -238,6 +244,23 @@ pub mod test {
         pool.execute("DELETE FROM runner WHERE id > 1000000;")
             .await
             .expect("delete test runners");
+        test_rdb_module_on(pool, enable_rdb_indexing).await
+    }
+
+    /// [`setup_test_rdb_module`] on the rows as they are, with a new runner
+    /// factory: what a restart of the process finds.
+    pub async fn test_rdb_module_keeping_rows(
+        enable_rdb_indexing: bool,
+    ) -> RdbChanRepositoryModule {
+        test_rdb_module_on(test_pool().await, enable_rdb_indexing).await
+    }
+
+    async fn test_rdb_module_on(
+        pool: &'static RdbPool,
+        enable_rdb_indexing: bool,
+    ) -> RdbChanRepositoryModule {
+        use memory_utils::chan::ChanBuffer;
+
         let runner_factory = RunnerSpecFactory::new(
             Arc::new(Plugins::new()),
             Arc::new(McpServerFactory::default()),

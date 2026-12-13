@@ -48,9 +48,9 @@ before upgrading an existing database.
 | | JOB_QUEUE_FEED_RETENTION_SECONDS | Retention (seconds) of client streaming input. 0 uses the default; capped at 31536000 (one year). See the client streaming section of [Streaming](streaming.md) for details | 3600 |
 | | STORAGE_RESTORE_AT_STARTUP | Flag for restoring jobs after crashes | false |
 | **gRPC Settings** | GRPC_ADDR | gRPC server address:port | 0.0.0.0:9000 |
-| | USE_GRPC_WEB | Whether to use gRPC web on the gRPC server (boolean) | false |
+| | USE_GRPC_WEB | Whether to use gRPC web on the gRPC server (boolean). `PluginService` is never served over gRPC-Web | false |
 | | GRPC_WEB_ALLOWED_ORIGINS | Comma-separated origins allowed to call gRPC-Web from browsers (CORS). `*` allows every origin (development only). Unset allows no cross-origin access. Only used when USE_GRPC_WEB is true | (unset) |
-| | AUTH_TOKEN | Token required by all gRPC services except health/reflection via `jobworkerp-auth` metadata when set | - |
+| | AUTH_TOKEN | Token required by all gRPC services except health/reflection via `jobworkerp-auth` metadata when set. Set it when `PLUGIN_INSTALL_ENABLED` is true | - |
 | **Feature Flags** | MCP_ENABLED | Enable MCP server mode (all-in-one mode only) | false |
 | | MCP_ADDR | MCP server bind address | 127.0.0.1:8000 |
 | | AG_UI_ENABLED | Enable AG-UI server (all-in-one mode only) | false |
@@ -63,7 +63,7 @@ before upgrading an existing database.
 | | WORKER_INSTANCE_HEARTBEAT_INTERVAL_SEC | Heartbeat interval | 30 |
 | | WORKER_INSTANCE_TIMEOUT_SEC | Inactive timeout (Scalable only) | 90 |
 | | WORKER_INSTANCE_CLEANUP_INTERVAL_SEC | Cleanup interval (seconds) | 300 |
-| | WORKER_INSTANCE_LABELS | Labels reported with the host info, as `key=value` pairs separated by commas. The host info (OS, CPU, memory, GPU via `nvidia-smi`, disks, run user) is collected at registration and the host status (free memory, load, free disk space, running jobs) with each heartbeat; `WorkerInstanceService` returns both | (none) |
+| | WORKER_INSTANCE_LABELS | Labels reported with the host info, as `key=value` pairs separated by commas. The host info (OS, CPU, memory, GPU via `nvidia-smi`, disks, run user) is collected at registration and the host status (free memory, load, free disk space, running jobs) with each heartbeat; `WorkerInstanceService` returns both. For each GPU it reports the model, video memory, compute capability and driver version | (none) |
 | **Conductor Registration** | CONDUCTOR_URL | gRPC URL of a jobworkerp-conductor to register this node with (grpc-front and all-in-one). Unset: no registration. The node registers on start, sends heartbeats, unregisters on shutdown, and keeps retrying while the conductor is down; a rejected join token stops it. Plain text: use it on a trusted network | (none) |
 | | CONDUCTOR_JOIN_TOKEN / CONDUCTOR_JOIN_TOKEN_FILE | Join token shared with the conductor, as a value or a file holding it. Required with CONDUCTOR_URL; setting both is an error | (none) |
 | | CONDUCTOR_NODE_NAME | Node name in the conductor. Required for scalable storage | hostname |
@@ -79,6 +79,9 @@ before upgrading an existing database.
 | | WORKFLOW_EXPRESSION_CACHE_TTI_SEC | Evict cached expressions not used for this many seconds. 0 disables idle expiry | 1800 |
 | **Runner/Plugin Settings** | PLUGIN_LOAD_TIMEOUT_SECS | Plugin load timeout (seconds) | 10 |
 | | MCP_CONNECTION_TIMEOUT_SECS | MCP connection timeout (seconds) | 15 |
+| **Plugin Install Settings** | PLUGIN_INSTALL_ENABLED | Enables installing plugins over gRPC (`PluginService`; grpc-front and all-in-one, Standalone only). See [Installing Plugins over gRPC](plugin-install.md) before enabling it | false |
+| | PLUGIN_INSTALL_DIR | Absolute path of a new, empty directory for the installed plugins, paired with one database. Every process that sets it refuses plugin runners inside it and leaves it out of the `PLUGINS_RUNNER_DIR` scan, even when installing is disabled | (none) |
+| | PLUGIN_INSTALL_MAX_BYTES | Largest plugin file accepted (bytes) | 1073741824 (1 GiB) |
 
 ## Scalable status-format rollout
 

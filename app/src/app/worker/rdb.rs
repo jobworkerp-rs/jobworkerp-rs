@@ -580,6 +580,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_static_workers_of_a_runner_are_released() -> Result<()> {
+        use infra::infra::worker::pubsub::UseChanWorkerPubSubRepository;
+        use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};
+        TEST_RUNTIME.block_on(async {
+            let app = create_test_app(false).await?;
+            let worker = |name: &str, use_static: bool| WorkerData {
+                name: name.to_string(),
+                runner_id: Some(RunnerId { value: 1 }),
+                use_static,
+                ..Default::default()
+            };
+            let kept = app.create(&worker("release_of_static", true)).await?;
+            app.create(&worker("release_of_fresh", false)).await?;
+            let mut released = app.chan_worker_pubsub_repository().subscribe().await;
+
+            app.release_static_workers_of(&RunnerId { value: 1 }).await;
+
+            let message = tokio::time::timeout(Duration::from_secs(5), released.recv()).await??;
+            let notified: Worker = ProstMessageCodec::deserialize_message(&message)?;
+            assert_eq!(notified.id, Some(kept));
+            assert!(released.try_recv().is_err(), "only the static worker");
+            Ok(())
+        })
+    }
+
+    #[test]
     fn test_integrated() -> Result<()> {
         // Test creating multiple workers, finding them, updating one, and deleting one
         TEST_RUNTIME.block_on(async {

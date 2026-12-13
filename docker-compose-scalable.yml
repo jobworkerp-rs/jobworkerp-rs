@@ -37,7 +37,7 @@ services:
     restart: on-failure
   redis:
     hostname: 127.0.0.1
-    image: redis:7
+    image: redis:8
     command: [ "redis-server" ]
     ports:
       - 6379:6379

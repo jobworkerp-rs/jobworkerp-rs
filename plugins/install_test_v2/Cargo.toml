@@ -1,0 +1,18 @@
+[package]
+name = "plugin_runner_install_test_v2"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Small V2 plugin for the plugin install tests (v2)"
+license.workspace = true
+publish = false
+
+[lib]
+# One source for all the install test plugins (see the file's doc).
+path = "../install_test/src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+jobworkerp-plugin-abi = { path = "../../modules/jobworkerp-plugin-abi" }
+
+async-trait = { workspace = true }

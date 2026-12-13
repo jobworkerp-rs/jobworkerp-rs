@@ -39,7 +39,7 @@ once_cell = { workspace = true }
 prost = { workspace = true }
 redis = { workspace = true }
 regex = { workspace = true }
-regress = "0.10"
+regress = "0.12"
 reqwest = { workspace = true }
 #rmcp = { workspace = true }
 serde = { workspace = true }

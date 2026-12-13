@@ -169,7 +169,7 @@ $ docker run -p 8080:8080 -p 9000:9000 -p 8000:8000 -p 8001:8001 \
   jobworkerp-all-in-one
 ```
 
-gRPC を公開する環境では `AUTH_TOKEN` を設定してください。`AUTH_TOKEN` 設定時は、すべての業務 gRPC サービス（Worker, Runner, Job, JobResult, JobProcessingStatus, JobRestore, FunctionSet, Function, WorkerInstance。参照系 RPC を含む）で metadata header `jobworkerp-auth: <AUTH_TOKEN>` が必要です。gRPC の health check と server reflection だけは対象外です。**Admin UI を使う場合は `AUTH_TOKEN` を設定しないでください**: 同梱の Admin UI クライアントはこのヘッダをまだ送信しないため、Admin UI からのすべての呼び出しが `Unauthenticated` で失敗します。Admin UI が認証ヘッダに対応するまでは `AUTH_TOKEN` を未設定のままにしてください。
+gRPC を公開する環境では `AUTH_TOKEN` を設定してください。`AUTH_TOKEN` 設定時は、すべての業務 gRPC サービス（Worker, Runner, Job, JobResult, JobProcessingStatus, JobRestore, FunctionSet, Function, WorkerInstance, Plugin。参照系 RPC を含む）で metadata header `jobworkerp-auth: <AUTH_TOKEN>` が必要です。gRPC の health check と server reflection だけは対象外です。**Admin UI を使う場合は `AUTH_TOKEN` を設定しないでください**: 同梱の Admin UI クライアントはこのヘッダをまだ送信しないため、Admin UI からのすべての呼び出しが `Unauthenticated` で失敗します。Admin UI が認証ヘッダに対応するまでは `AUTH_TOKEN` を未設定のままにしてください。
 
 **ポート構成:**
 
@@ -408,9 +408,9 @@ SQLite は起動時に `infra/sql/migrations/sqlite` の正規 migration を自�
 
 | カテゴリ | 環境変数名 | 説明 | デフォルト値 |
 |---------|------------|------|-------------|
-| **実行runner設定** | PLUGINS_RUNNER_DIR | プラグイン格納ディレクトリ | plugins |
+| **実行runner設定** | PLUGINS_RUNNER_DIR | プラグイン格納ディレクトリ | ./ |
 | | DOCKER_GID | DockerグループID (DockerRunner用) | - |
-| **ジョブキュー設定** | WORKER_DEFAULT_CONCURRENCY | デフォルトチャンネルの並列度（`0`で無効化） | 4 |
+| **ジョブキュー設定** | WORKER_DEFAULT_CONCURRENCY | デフォルトチャンネルの並列度（`0`で無効化） | CPU コア数 |
 | | WORKER_DEFAULT_CHANNEL_DISABLED | デフォルトチャンネルを明示的に無効化（並列度より優先） | false |
 | | WORKER_CHANNELS | 追加ジョブキューチャンネルの名称(カンマ区切り) | - |
 | | WORKER_CHANNEL_CONCURRENCIES | 追加ジョブキューチャンネルの並列度(カンマ区切り) | - |
@@ -423,7 +423,7 @@ SQLite は起動時に `infra/sql/migrations/sqlite` の正規 migration を自�
 | | JOB_QUEUE_EXPIRE_JOB_RESULT_SECONDS | worker.broadcast_results=trueの場合の最大待ち時間 | 3600 |
 | | JOB_QUEUE_FETCH_INTERVAL | rdbに格納されたjobの定期fetch間隔 | 1000 |
 | | STORAGE_RESTORE_AT_STARTUP | クラッシュ後のジョブ復旧フラグ | false |
-| **GRPC設定** | GRPC_ADDR | grpcサーバアドレス:ポート | [::1]:9000 |
+| **GRPC設定** | GRPC_ADDR | grpcサーバアドレス:ポート | 0.0.0.0:9000 |
 | | USE_GRPC_WEB | grpcサーバでgRPC webを利用するか(boolean) | false |
 | | GRPC_WEB_ALLOWED_ORIGINS | ブラウザからgRPC-Webを呼び出せるオリジン(CORS)のカンマ区切りリスト。`*`で全オリジン許可(開発用のみ)。未設定の場合は他オリジンからのアクセスを許可しない。USE_GRPC_WEBがtrueのときのみ有効 | (未設定) |
 | | AUTH_TOKEN | 設定時、health / reflection を除くすべての gRPC サービスで `jobworkerp-auth` metadata として要求されるトークン | - |
@@ -438,6 +438,7 @@ SQLite は起動時に `infra/sql/migrations/sqlite` の正規 migration を自�
 
 - [Runner trait](infra/src/infra/runner/plugins.rs) をdylibとして実装する
   - 環境変数 `PLUGINS_RUNNER_DIR` に指定したディレクトリ内に配置することでrunnerとして登録される
+  - または、V2 のプラグインを `PluginService`（オプトイン）で動いているサーバーに送る：[gRPC によるプラグインのインストール](manual/ja/src/plugin-install.md)を参照
   - 実装例：[HelloPlugin](plugins/hello_runner/src/lib.rs)
 
 ### エラーコード

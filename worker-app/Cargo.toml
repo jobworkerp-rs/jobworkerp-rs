@@ -62,3 +62,4 @@ test-utils = []
 app-wrapper = { path = "../app-wrapper", features = ["test-utils"] }
 app = { path = "../app", features = ["test-utils"] }
 infra = { path = "../infra", features = ["test-utils"] }
+tempfile = { workspace = true }

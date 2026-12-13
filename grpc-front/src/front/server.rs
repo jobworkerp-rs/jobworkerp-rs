@@ -1,3 +1,4 @@
+use super::plain_grpc::require_plain_grpc;
 use crate::proto::FILE_DESCRIPTOR_SET;
 use crate::proto::jobworkerp::function::service::function_service_server::FunctionServiceServer;
 use crate::proto::jobworkerp::function::service::function_set_service_server::FunctionSetServiceServer;
@@ -5,6 +6,7 @@ use crate::proto::jobworkerp::service::job_processing_status_service_server::Job
 use crate::proto::jobworkerp::service::job_restore_service_server::JobRestoreServiceServer;
 use crate::proto::jobworkerp::service::job_result_service_server::JobResultServiceServer;
 use crate::proto::jobworkerp::service::job_service_server::JobServiceServer;
+use crate::proto::jobworkerp::service::plugin_service_server::PluginServiceServer;
 use crate::proto::jobworkerp::service::runner_service_server::RunnerServiceServer;
 use crate::proto::jobworkerp::service::worker_instance_service_server::WorkerInstanceServiceServer;
 use crate::proto::jobworkerp::service::worker_service_server::WorkerServiceServer;
@@ -15,11 +17,13 @@ use crate::service::job::JobGrpcImpl;
 use crate::service::job_restore::JobRestoreGrpcImpl;
 use crate::service::job_result::JobResultGrpcImpl;
 use crate::service::job_status::JobProcessingStatusGrpcImpl;
+use crate::service::plugin::PluginGrpcImpl;
 use crate::service::runner::RunnerGrpcImpl;
 use crate::service::worker::WorkerGrpcImpl;
 use crate::service::worker_instance::WorkerInstanceGrpcImpl;
 use anyhow::Result;
 use anyhow::anyhow;
+use app::app::plugin_install::PluginInstallContext;
 use app::module::AppModule;
 use command_utils::util::shutdown::ShutdownLock;
 use grpc_utils::{GrpcWebCorsOrigins, enable_grpc_web};
@@ -63,8 +67,12 @@ fn protected<S>(service: S) -> InterceptedService<S, AuthInterceptor> {
 
 /// Serves until `shutdown` turns true. The caller owns the signal handling,
 /// so SIGTERM stops the server just like SIGINT.
+// Each argument is a separate setting of the process; a struct for them
+// would only be unpacked again here.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_server(
     app_module: Arc<AppModule>,
+    plugin_install: PluginInstallContext,
     lock: ShutdownLock,
     addr: SocketAddr,
     use_web: bool,
@@ -81,6 +89,7 @@ pub async fn start_server(
 
     let result = start_server_with_shutdown(
         app_module,
+        plugin_install,
         addr,
         use_web,
         grpc_web_origins,
@@ -96,6 +105,7 @@ pub async fn start_server(
 /// Used when shutdown signal is managed by the caller (e.g., boot_all_in_one_mcp).
 pub async fn start_server_with_shutdown(
     app_module: Arc<AppModule>,
+    plugin_install: PluginInstallContext,
     addr: SocketAddr,
     use_web: bool,
     grpc_web_origins: GrpcWebCorsOrigins,
@@ -108,6 +118,11 @@ pub async fn start_server_with_shutdown(
         .register_encoded_file_descriptor_set(FILE_DESCRIPTOR_SET)
         .build_v1()
         .unwrap();
+    // Plain gRPC only, in both branches: installing a plugin runs its code,
+    // so it must not be reachable from browsers.
+    let plugin_service = require_plain_grpc(protected(PluginServiceServer::new(
+        PluginGrpcImpl::new(plugin_install),
+    )));
 
     if use_web {
         Server::builder()
@@ -165,6 +180,7 @@ pub async fn start_server_with_shutdown(
                 )),
                 &grpc_web_origins,
             ))
+            .add_service(plugin_service)
             .add_service(reflection)
             .add_service(health_service)
             .serve_with_shutdown(addr, async {
@@ -202,6 +218,7 @@ pub async fn start_server_with_shutdown(
             .add_service(protected(WorkerInstanceServiceServer::new(
                 WorkerInstanceGrpcImpl::new(app_module),
             )))
+            .add_service(plugin_service)
             .add_service(reflection)
             .add_service(health_service)
             .serve_with_shutdown(addr, async {

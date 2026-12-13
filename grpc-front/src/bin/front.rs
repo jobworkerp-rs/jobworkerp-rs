@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use app::app::plugin_install::PluginInstallContext;
 use app::module::background::{BackgroundTasks, ProcessRole};
 use app::module::{AppConfigModule, AppModule};
 use command_utils::util::shutdown;
@@ -22,6 +23,9 @@ async fn main() -> Result<()> {
     // Create shutdown signal for coordinated shutdown
     let (shutdown_send, shutdown_recv) = tokio::sync::watch::channel(false);
 
+    // Before the MCP servers start: a bad setting stops the process first.
+    let prepared_plugin_install = PluginInstallContext::prepare_from_env()?;
+
     // load mcp config
     let mcp_clients = match McpConfig::load(&jobworkerp_base::MCP_CONFIG_PATH.clone()).await {
         Ok(mcp_clients) => {
@@ -42,6 +46,8 @@ async fn main() -> Result<()> {
     let app_module = Arc::new(AppModule::new_by_env(config_module.clone()).await?);
     // setup runner on start front
     app_module.on_start_front().await?;
+    // Held until the process ends: it keeps PLUGIN_INSTALL_DIR locked.
+    let plugin_install = prepared_plugin_install.start(&app_module).await?;
 
     // The periodic tasks of this process (see app::module::background).
     let background_tasks = BackgroundTasks::spawn(
@@ -60,7 +66,9 @@ async fn main() -> Result<()> {
     shutdown::spawn_shutdown_handler(shutdown_send.clone());
 
     // trace::tracing_init_jaeger(&jeager_addr);
-    let ret = grpc_front::start_front_server(app_module, lock, shutdown_recv).await;
+    let ret =
+        grpc_front::start_front_server(app_module, plugin_install.clone(), lock, shutdown_recv)
+            .await;
 
     tracing::info!("waiting shutdown");
     wait.wait().await;

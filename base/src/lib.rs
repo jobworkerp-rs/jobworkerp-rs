@@ -8,6 +8,7 @@ pub mod codec;
 pub mod error;
 pub mod job_status_config;
 pub mod limits;
+pub mod plugin_install_config;
 pub mod temp_worker_reap_config;
 #[cfg(feature = "test-utils")]
 pub mod test_process;
@@ -42,6 +43,17 @@ pub static USE_WEB: Lazy<bool> = Lazy::new(|| {
 /// Unset or empty allows no cross-origin access.
 pub static GRPC_WEB_ALLOWED_ORIGINS: Lazy<String> =
     Lazy::new(|| env::var("GRPC_WEB_ALLOWED_ORIGINS").unwrap_or_default());
+
+/// Shared secret of the gRPC services: when set, clients send the same value
+/// in the `jobworkerp-auth` header.
+pub const AUTH_TOKEN_ENV_KEY: &str = "AUTH_TOKEN";
+
+/// `AUTH_TOKEN`, read on each call so that a changed token takes effect
+/// without a restart. An empty value is set: clients must then send an empty
+/// header value.
+pub fn auth_token_from_env() -> Option<String> {
+    env::var(AUTH_TOKEN_ENV_KEY).ok()
+}
 
 pub static MAX_FRAME_SIZE: Lazy<Option<u32>> =
     Lazy::new(|| env::var("MAX_FRAME_SIZE").ok().map(|s| s.parse().unwrap()));

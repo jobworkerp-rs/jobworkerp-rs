@@ -11,7 +11,7 @@ use jobworkerp_base::error::JobWorkerError;
 use jobworkerp_runner::runner::factory::RunnerSpecFactory;
 use jobworkerp_runner::runner::factory::UseRunnerSpecFactory;
 use jobworkerp_runner::runner::mcp::proxy::McpServerProxy;
-use jobworkerp_runner::runner::plugins::PluginMetadata;
+use jobworkerp_runner::runner::plugins::{PluginFileFilter, PluginMetadata};
 use proto::jobworkerp::data::RunnerId;
 use proto::jobworkerp::data::RunnerType;
 use sqlx::{Executor, Pool};
@@ -76,11 +76,15 @@ pub trait RunnerRepository:
         }
         Ok(())
     }
-    // auto-load plugins from plugin directory
-    async fn add_from_plugins_from(&self, dir: &str) -> Result<()> {
+    /// Loads the plugin files of `dir` that `keep` accepts, and creates a
+    /// runner row for each.
+    async fn add_from_plugins_from(&self, dir: &str, keep: &PluginFileFilter<'_>) -> Result<()> {
         use command_utils::util::datetime;
 
-        let metas = self.runner_spec_factory().load_plugins_from(dir).await;
+        let metas = self
+            .runner_spec_factory()
+            .load_plugins_from_where(dir, keep)
+            .await;
         for meta in metas.iter() {
             let data = RunnerRow {
                 id: self.id_generator().generate_id()?,
@@ -108,39 +112,52 @@ pub trait RunnerRepository:
         description: &str,
         file_path: &str,
     ) -> Result<RunnerId> {
-        use command_utils::util::datetime;
-
+        // A loader error (AlreadyExists included) leaves the registration
+        // untouched, so only what this call registered is undone below.
         let meta = self
             .runner_spec_factory()
             .load_plugin(Some(name), file_path, false)
             .await?;
-        let id = RunnerId {
-            value: self.id_generator().generate_id()?,
-        };
-        let data = RunnerRow {
-            id: id.value,
-            name: name.to_string(),
-            description: description.to_string(),
-            definition: meta.filename.clone(),
-            r#type: RunnerType::Plugin as i32, // PLUGIN
-            created_at: datetime::now_millis(),
-        };
-        if self.create(&data).await.inspect_err(|e| {
-            tracing::error!(
-                "Failed to create runner for plugins {}: {:?}",
-                &data.name,
-                e
-            );
-        })? {
-            tracing::info!("Plugin runner {} created", name);
-            Ok(id)
-        } else {
-            tracing::warn!("Plugin runner {} already exists", name);
-            Err(
-                JobWorkerError::AlreadyExists(format!("Plugin runner {name} already exists"))
-                    .into(),
-            )
+        let created = async {
+            use command_utils::util::datetime;
+
+            let id = RunnerId {
+                value: self.id_generator().generate_id()?,
+            };
+            let data = RunnerRow {
+                id: id.value,
+                name: name.to_string(),
+                description: description.to_string(),
+                definition: meta.filename.clone(),
+                r#type: RunnerType::Plugin as i32, // PLUGIN
+                created_at: datetime::now_millis(),
+            };
+            if self.create(&data).await.inspect_err(|e| {
+                tracing::error!(
+                    "Failed to create runner for plugins {}: {:?}",
+                    &data.name,
+                    e
+                );
+            })? {
+                tracing::info!("Plugin runner {} created", name);
+                Ok(id)
+            } else {
+                tracing::warn!("Plugin runner {} already exists", name);
+                Err(
+                    JobWorkerError::AlreadyExists(format!("Plugin runner {name} already exists"))
+                        .into(),
+                )
+            }
         }
+        .await;
+        if created.is_err() {
+            // Without this, the library stays registered under the name of
+            // a row that holds it (e.g. one whose file is gone) or of no row.
+            self.runner_spec_factory()
+                .restore_plugin_registration(name, std::path::Path::new(file_path), None)
+                .await;
+        }
+        created
     }
     // test and create mcp server
     async fn create_mcp_server(
@@ -291,6 +308,41 @@ pub trait RunnerRepository:
         .bind(&runner_row.definition)
         .bind(runner_row.r#type)
         .bind(runner_row.created_at)
+        .execute(tx)
+        .await
+        .map_err(JobWorkerError::DBError)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Points the plugin runner `id` at another library file. Returns
+    /// whether `id` is a plugin runner: on both SQLite and MySQL the row
+    /// counts as updated even when the values do not change.
+    async fn update_plugin_definition(
+        &self,
+        id: &RunnerId,
+        description: &str,
+        definition: &str,
+    ) -> Result<bool> {
+        self.update_plugin_definition_tx(self.db_pool(), id, description, definition)
+            .await
+    }
+
+    async fn update_plugin_definition_tx<'c, E: Executor<'c, Database = Rdb>>(
+        &self,
+        tx: E,
+        id: &RunnerId,
+        description: &str,
+        definition: &str,
+    ) -> Result<bool> {
+        // The type condition keeps a wrong id from rewriting another kind
+        // of runner.
+        let res = sqlx::query::<Rdb>(
+            "UPDATE `runner` SET `description` = ?, `definition` = ? WHERE `id` = ? AND `type` = ?;",
+        )
+        .bind(description)
+        .bind(definition)
+        .bind(id.value)
+        .bind(RunnerType::Plugin as i32)
         .execute(tx)
         .await
         .map_err(JobWorkerError::DBError)?;
@@ -859,7 +911,9 @@ mod test {
         assert_eq!(1, count - org_count);
 
         // add from plugins (no additional record, no error)
-        repository.add_from_plugins_from(TEST_PLUGIN_DIR).await?;
+        repository
+            .add_from_plugins_from(TEST_PLUGIN_DIR, &|_| true)
+            .await?;
 
         // delete record
         tx = db.begin().await.context("error in test")?;
@@ -1012,20 +1066,7 @@ mod test {
             let repository = RdbRunnerRepositoryImpl::new(rdb_pool, p.clone(), id_generator);
 
             let before_count = repository.count_list_tx(repository.db_pool()).await?;
-
-            // Determine plugin path: try release first (CI), then debug (local dev)
-            let plugin_filename = if cfg!(target_os = "macos") {
-                "libplugin_runner_test.dylib"
-            } else {
-                "libplugin_runner_test.so"
-            };
-            let release_path = format!("../target/release/{}", plugin_filename);
-            let debug_path = format!("../target/debug/{}", plugin_filename);
-            let plugin_path = if std::path::Path::new(&release_path).is_file() {
-                release_path
-            } else {
-                debug_path
-            };
+            let plugin_path = test_plugin_path();
 
             repository
                 .create_plugin("TestPlugin", "Test Plugin Description", &plugin_path)
@@ -1053,6 +1094,191 @@ mod test {
             repository._delete_tx(&mut *tx, &runner_id).await?;
             tx.commit().await.context("error in test cleanup commit")?;
 
+            Ok(())
+        })
+    }
+
+    fn test_plugin_path() -> String {
+        jobworkerp_runner::runner::test_common::built_plugin("plugin_runner_test")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    async fn test_pool() -> &'static RdbPool {
+        infra_utils::infra::test::setup_test_rdb_from(if cfg!(feature = "mysql") {
+            "sql/migrations/mysql"
+        } else {
+            "sql/migrations/sqlite"
+        })
+        .await
+    }
+
+    /// A repository with a loader of its own, so registrations made by one
+    /// test are not seen by another.
+    fn repository_with_own_loader(pool: &'static RdbPool) -> RdbRunnerRepositoryImpl {
+        RdbRunnerRepositoryImpl::new(
+            pool,
+            Arc::new(RunnerSpecFactory::new(
+                Arc::new(Plugins::new()),
+                Arc::new(McpServerFactory::default()),
+            )),
+            Arc::new(crate::infra::IdGeneratorWrapper::new()),
+        )
+    }
+
+    /// A runner name no earlier run left in the shared test database.
+    fn unique_runner_name(prefix: &str) -> String {
+        format!("{prefix}{}", command_utils::util::datetime::now_millis())
+    }
+
+    async fn insert_row(
+        repository: &RdbRunnerRepositoryImpl,
+        name: &str,
+        runner_type: RunnerType,
+        definition: &str,
+    ) -> Result<RunnerId> {
+        use crate::infra::UseIdGenerator;
+        let id = repository.id_generator().generate_id()?;
+        assert!(
+            repository
+                .create(&RunnerRow {
+                    id,
+                    name: name.to_string(),
+                    description: "before".to_string(),
+                    definition: definition.to_string(),
+                    r#type: runner_type as i32,
+                    created_at: command_utils::util::datetime::now_millis(),
+                })
+                .await?
+        );
+        Ok(RunnerId { value: id })
+    }
+
+    fn is_already_exists(e: &anyhow::Error) -> bool {
+        matches!(
+            e.downcast_ref::<jobworkerp_base::error::JobWorkerError>(),
+            Some(jobworkerp_base::error::JobWorkerError::AlreadyExists(_))
+        )
+    }
+
+    #[test]
+    fn a_plugin_whose_row_cannot_be_created_is_not_left_registered() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let repository = repository_with_own_loader(test_pool().await);
+            let name = unique_runner_name("RowlessRollback");
+            // A row whose file is gone: it holds the name without loading it.
+            insert_row(
+                &repository,
+                &name,
+                RunnerType::Plugin,
+                "/nonexistent/libgone.so",
+            )
+            .await?;
+
+            let result = repository
+                .create_plugin(&name, "description", &test_plugin_path())
+                .await;
+
+            repository
+                ._delete_by_name_tx(repository.db_pool(), &name)
+                .await?;
+            assert!(result.as_ref().is_err_and(is_already_exists), "{result:?}");
+            assert_eq!(
+                repository.runner_factory.plugin_registration(&name).await,
+                None
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_plugin_already_registered_under_the_name_stays_registered() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let repository = repository_with_own_loader(test_pool().await);
+            let name = unique_runner_name("RegisteredRollback");
+            let plugin_path = test_plugin_path();
+            repository
+                .runner_factory
+                .load_plugin(Some(&name), &plugin_path, false)
+                .await?;
+
+            let result = repository
+                .create_plugin(&name, "description", &plugin_path)
+                .await;
+
+            assert!(result.as_ref().is_err_and(is_already_exists), "{result:?}");
+            assert_eq!(
+                repository
+                    .runner_factory
+                    .plugin_registration(&name)
+                    .await
+                    .map(|r| r.path),
+                Some(std::path::PathBuf::from(&plugin_path))
+            );
+            assert_eq!(
+                repository
+                    .find_row_by_name_tx(repository.db_pool(), &name)
+                    .await?,
+                None
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_plugin_row_is_updated_by_id() -> Result<()> {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let repository = repository_with_own_loader(test_pool().await);
+            let plugin_name = unique_runner_name("UpdatePlugin");
+            let mcp_name = unique_runner_name("UpdateMcp");
+            let plugin_id = insert_row(
+                &repository,
+                &plugin_name,
+                RunnerType::Plugin,
+                "/a/libold.so",
+            )
+            .await?;
+            let mcp_id = insert_row(&repository, &mcp_name, RunnerType::McpServer, "{}").await?;
+            let missing_id = RunnerId {
+                value: plugin_id.value + 1_000_000,
+            };
+            let db = repository.db_pool();
+
+            let updated = repository
+                .update_plugin_definition(&plugin_id, "after", "/a/libnew.so")
+                .await?;
+            // Counts the matched row even when nothing changes.
+            let unchanged = repository
+                .update_plugin_definition(&plugin_id, "after", "/a/libnew.so")
+                .await?;
+            let missing = repository
+                .update_plugin_definition(&missing_id, "after", "/a/libnew.so")
+                .await?;
+            let not_a_plugin = repository
+                .update_plugin_definition(&mcp_id, "after", "/a/libnew.so")
+                .await?;
+            let plugin_row = repository.find_row_tx(db, &plugin_id).await?;
+            let mcp_row = repository.find_row_tx(db, &mcp_id).await?;
+
+            repository._delete_tx(db, &plugin_id).await?;
+            repository._delete_tx(db, &mcp_id).await?;
+            assert_eq!(
+                (updated, unchanged, missing, not_a_plugin),
+                (true, true, false, false)
+            );
+            let plugin_row = plugin_row.expect("plugin row");
+            assert_eq!(
+                (
+                    plugin_row.definition.as_str(),
+                    plugin_row.description.as_str()
+                ),
+                ("/a/libnew.so", "after")
+            );
+            let mcp_row = mcp_row.expect("mcp row");
+            assert_eq!(
+                (mcp_row.definition.as_str(), mcp_row.description.as_str()),
+                ("{}", "before")
+            );
             Ok(())
         })
     }

@@ -1,8 +1,10 @@
 pub mod ffi;
 pub mod impls;
 pub mod loader;
+pub mod symbols;
 
 use self::ffi::PluginInstance;
+pub use self::loader::PluginRegistration;
 use self::loader::RunnerPluginLoader;
 use crate::schema_to_json_string;
 use anyhow::Result;
@@ -27,6 +29,16 @@ pub struct PluginMetadata {
     pub name: String,
     pub description: String,
     pub filename: String,
+}
+
+impl PluginMetadata {
+    fn new(name: String, description: String, path: &Path) -> Self {
+        Self {
+            name,
+            description,
+            filename: path.to_string_lossy().to_string(),
+        }
+    }
 }
 
 /// Plugin loader trait for managing dynamic library loading
@@ -77,10 +89,20 @@ pub trait PluginLoader: Send + Sync {
     fn clear(&mut self) -> Result<()>;
 }
 
+/// The entries of a comma-separated plugin directory list (`PLUGINS_RUNNER_DIR`),
+/// as the directory scan reads them: untrimmed, empty entries kept.
+pub fn split_plugin_dirs(dirs: &str) -> impl Iterator<Item = &str> {
+    dirs.split(',')
+}
+
 #[derive(Debug)]
 enum PluginType {
     Runner,
 }
+
+/// Decides whether the directory scan loads a plugin file, by its path as
+/// found in the directory.
+pub type PluginFileFilter<'a> = dyn Fn(&Path) -> bool + Send + Sync + 'a;
 
 #[derive(Debug)]
 pub struct Plugins {
@@ -98,14 +120,26 @@ impl Plugins {
         }
     }
     pub async fn load_plugin_files(&self, runner_dir_str: &str) -> Vec<PluginMetadata> {
+        self.load_plugin_files_where(runner_dir_str, &|_| true)
+            .await
+    }
+
+    /// [`Self::load_plugin_files`] of the files `keep` accepts. It is asked
+    /// before a file is opened, so a refused file is neither loaded nor
+    /// listed.
+    pub async fn load_plugin_files_where(
+        &self,
+        runner_dir_str: &str,
+        keep: &PluginFileFilter<'_>,
+    ) -> Vec<PluginMetadata> {
         // default: current dir
-        let runner_dirs: Vec<&str> = runner_dir_str.split(',').collect_vec();
+        let runner_dirs: Vec<&str> = split_plugin_dirs(runner_dir_str).collect_vec();
         let mut loaded = Vec::new();
         for runner_dir in runner_dirs {
             match fs::read_dir(runner_dir) {
                 Ok(runner_path) => {
                     loaded.extend(
-                        self.load_plugin_files_from(runner_path, PluginType::Runner)
+                        self.load_plugin_files_from(runner_path, PluginType::Runner, keep)
                             .await,
                     );
                 }
@@ -141,7 +175,12 @@ impl Plugins {
     }
 
     // return: (name, file_name)
-    async fn load_plugin_files_from(&self, dir: ReadDir, ptype: PluginType) -> Vec<PluginMetadata> {
+    async fn load_plugin_files_from(
+        &self,
+        dir: ReadDir,
+        ptype: PluginType,
+        keep: &PluginFileFilter<'_>,
+    ) -> Vec<PluginMetadata> {
         let mut loaded = Vec::new();
         for file in dir.flatten() {
             if file.path().is_file()
@@ -150,6 +189,10 @@ impl Plugins {
                     .to_str()
                     .is_some_and(|n| n.ends_with(Self::get_library_extension()))
             {
+                let path = file.path();
+                if !keep(&path) {
+                    continue;
+                }
                 // use plugin name defined in plugin as plugin name
                 match self
                     .load_plugin_from_path(None, &file.path(), &ptype, false)
@@ -194,30 +237,71 @@ impl Plugins {
         ptype: &PluginType,
         overwrite: bool,
     ) -> Result<PluginMetadata> {
+        Self::ensure_library_file(path)?;
+        tracing::info!("load {:?} plugin file: {}", ptype, path.display());
+        match ptype {
+            PluginType::Runner => self
+                .runner_loader
+                .write()
+                .await
+                .load_path(name, path, overwrite)
+                .await
+                .map(|(name, description)| PluginMetadata::new(name, description, path)),
+        }
+    }
+
+    fn ensure_library_file(path: &Path) -> Result<()> {
         if path.is_file()
             && path
                 .file_name()
                 .and_then(|f| f.to_str())
                 .is_some_and(|n| n.ends_with(Self::get_library_extension()))
         {
-            tracing::info!("load {:?} plugin file: {}", ptype, path.display());
-            match ptype {
-                PluginType::Runner => self
-                    .runner_loader
-                    .write()
-                    .await
-                    .load_path(name, path, overwrite)
-                    .await
-                    .map(|(name, description)| PluginMetadata {
-                        name,
-                        description,
-                        filename: path.to_string_lossy().to_string(),
-                    }),
-            }
+            Ok(())
         } else {
             Err(JobWorkerError::InvalidParameter(format!("not a file: {path:?}")).into())
         }
     }
+
+    pub async fn plugin_registration(&self, name: &str) -> Option<PluginRegistration> {
+        self.runner_loader.read().await.registration(name)
+    }
+
+    /// Loads `path` as the runner plugin `name`, replacing its registration,
+    /// and returns the registration it replaced. The copy and the load
+    /// happen under one lock, so a registration changed by someone else
+    /// between them cannot be overwritten later by restoring a stale copy.
+    /// If the load fails, the previous registration stays.
+    ///
+    /// `path` must not have held other content earlier in this process:
+    /// loaded libraries are cached by path for the life of the process, so
+    /// a new file at a path loaded before would keep running the old one.
+    pub async fn replace_plugin(
+        &self,
+        name: &str,
+        path: &Path,
+    ) -> Result<(PluginMetadata, Option<PluginRegistration>)> {
+        Self::ensure_library_file(path)?;
+        tracing::info!("replace runner plugin {} with {}", name, path.display());
+        let mut loader = self.runner_loader.write().await;
+        let previous = loader.registration(name);
+        let (name, description) = loader.load_path(Some(name), path, true).await?;
+        Ok((PluginMetadata::new(name, description, path), previous))
+    }
+
+    /// See [`RunnerPluginLoader::restore_registration`].
+    pub async fn restore_plugin_registration(
+        &self,
+        name: &str,
+        installed: &Path,
+        snapshot: Option<PluginRegistration>,
+    ) -> bool {
+        self.runner_loader
+            .write()
+            .await
+            .restore_registration(name, installed, snapshot)
+    }
+
     pub fn runner_plugins(&self) -> Arc<TokioRwLock<RunnerPluginLoader>> {
         self.runner_loader.clone()
     }
@@ -668,6 +752,34 @@ mod tests {
 
         // Should not panic and should be empty initially
         drop(loader_guard);
+    }
+
+    #[tokio::test]
+    async fn a_file_the_scan_does_not_keep_is_neither_loaded_nor_listed() {
+        use crate::runner::test_common::{link_built_plugin, temp_dir_beside_built_plugins};
+        let dir = temp_dir_beside_built_plugins();
+        let refused = link_built_plugin("plugin_runner_install_test_v1", dir.path());
+        link_built_plugin("plugin_runner_install_test_v2", dir.path());
+        let plugins = Plugins::new();
+
+        let loaded = plugins
+            .load_plugin_files_where(dir.path().to_str().unwrap(), &|path| path != refused)
+            .await;
+
+        let names: Vec<&str> = loaded.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["install_test_v2"]);
+        assert!(
+            plugins
+                .plugin_registration("install_test_v1")
+                .await
+                .is_none()
+        );
+        assert!(
+            plugins
+                .plugin_registration("install_test_v2")
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]

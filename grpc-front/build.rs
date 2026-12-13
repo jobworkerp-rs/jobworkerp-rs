@@ -4,6 +4,13 @@ use std::path::PathBuf;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
+    // PluginService reports the exact target triple, so that a client picks
+    // a plugin build of the same target (std::env::consts lacks the vendor).
+    println!(
+        "cargo:rustc-env=JOBWORKERP_BUILD_TARGET={}",
+        env::var("TARGET").unwrap()
+    );
+
     tonic_prost_build::configure()
         .protoc_arg("--experimental_allow_proto3_optional")
         .file_descriptor_set_path(out_dir.join("jobworkerp_descriptor.bin")) // for reflection
@@ -16,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "../proto/protobuf/jobworkerp/service/worker_instance.proto",
                 "../proto/protobuf/jobworkerp/service/job.proto",
                 "../proto/protobuf/jobworkerp/service/job_result.proto",
+                "../proto/protobuf/jobworkerp/service/plugin.proto",
                 // functions
                 "../proto/protobuf/jobworkerp/function/service/function.proto",
                 "../proto/protobuf/jobworkerp/function/service/function_set.proto",

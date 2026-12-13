@@ -1,0 +1,123 @@
+syntax = "proto3";
+
+package jobworkerp.data;
+
+import "jobworkerp/data/runner.proto";
+
+// # Plugin ABI Version
+// Version of the plugin ABI (V2) that this server loads. A plugin built
+// against the same major version and a minor version not above this one
+// can be loaded.
+message PluginAbiVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+// # Plugin Install Unavailable Reason
+// Why this server does not accept plugin installs
+enum PluginInstallUnavailableReason {
+  PLUGIN_INSTALL_UNAVAILABLE_REASON_UNSPECIFIED = 0;
+  // Not enabled on this server (PLUGIN_INSTALL_ENABLED)
+  PLUGIN_INSTALL_UNAVAILABLE_REASON_DISABLED = 1;
+  // The server runs in the Scalable configuration, where an installed
+  // runner would not reach the other worker processes
+  PLUGIN_INSTALL_UNAVAILABLE_REASON_SCALABLE = 2;
+}
+
+// # Plugin Install Capabilities
+// What this server accepts, to choose a plugin build before sending it
+message PluginInstallCapabilities {
+  // # Enabled
+  // Whether PluginService.Install is available
+  bool enabled = 1;
+
+  // # Unavailable Reason
+  // Set when enabled is false
+  optional PluginInstallUnavailableReason unavailable_reason = 2;
+
+  // # Target
+  // Rust target triple the server was built for
+  // (e.g. "x86_64-unknown-linux-gnu", "aarch64-apple-darwin")
+  string target = 3;
+
+  // # ABI
+  // Plugin ABI version the server loads
+  PluginAbiVersion abi = 4;
+
+  // # Max File Bytes
+  // Largest plugin file the server accepts; always positive (there is no
+  // "unlimited")
+  uint64 max_file_bytes = 5;
+
+  // # Free Bytes
+  // Free space of the plugin install directory; set when enabled is true
+  optional uint64 free_bytes = 6;
+}
+
+// # Plugin Artifact
+// One installed plugin library file and the release it came from
+message PluginArtifact {
+  // # Version
+  // Release version of the plugin (e.g. "1.2.0")
+  string version = 1;
+
+  // # Variant
+  // Build variant of the release (e.g. "cpu", "cuda12")
+  string variant = 2;
+
+  // # File Name
+  // Name of the library file (e.g. "libplugin_runner_hello.so")
+  string file_name = 3;
+
+  // # Size
+  // Size of the library file in bytes
+  uint64 size = 4;
+
+  // # SHA-256
+  // Lowercase hex SHA-256 of the library file as installed (uncompressed)
+  string sha256 = 5;
+
+  // # Installed At
+  // When the file was installed (Unix timestamp in milliseconds)
+  int64 installed_at = 6;
+}
+
+// # Installed Plugin State
+enum InstalledPluginState {
+  INSTALLED_PLUGIN_STATE_UNSPECIFIED = 0;
+  // The runner is loaded from the installed file
+  INSTALLED_PLUGIN_STATE_LOADED = 1;
+  // The runner exists but is not loaded (e.g. its file failed to load)
+  INSTALLED_PLUGIN_STATE_NOT_LOADED = 2;
+  // The runner name is loaded from another file (see loaded_path)
+  INSTALLED_PLUGIN_STATE_LOADED_FROM_OTHER_PATH = 3;
+  // Only files remain; no runner uses them
+  INSTALLED_PLUGIN_STATE_FILES_ONLY = 4;
+}
+
+// # Installed Plugin
+// A plugin installed through PluginService
+message InstalledPlugin {
+  // # Plugin ID
+  // ID of the plugin in the registry it was installed from
+  string plugin_id = 1;
+
+  // # Runner ID
+  // Unset for FILES_ONLY
+  optional RunnerId runner_id = 2;
+
+  // # Runner Name
+  // Empty for FILES_ONLY
+  string runner_name = 3;
+
+  // # State
+  InstalledPluginState state = 4;
+
+  // # Artifact
+  // The installed file the runner uses
+  optional PluginArtifact artifact = 5;
+
+  // # Loaded Path
+  // File the runner name is loaded from; set for LOADED_FROM_OTHER_PATH
+  optional string loaded_path = 6;
+}

@@ -11,8 +11,7 @@ name: Release
 # Only a tag push (which needs write access) may start this workflow, the
 # build jobs get a read-only token and run on GitHub-hosted runners only, and
 # every job is limited to GitHub so that the private source, which tracks this
-# file, never runs it. The private source checks these rules on every change
-# (scripts/test-public-release-workflow.py).
+# file, never runs it. The private source checks these rules on every change.
 on:
   push:
     tags:

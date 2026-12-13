@@ -34,7 +34,7 @@ axum = { version = "0.8", features = ["macros"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-stream = { workspace = true }
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.7", features = ["cors"] }
 
 # Async utilities
 async-stream = { workspace = true }
@@ -44,7 +44,7 @@ futures = { workspace = true }
 # Serialization
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-json-patch = "3"
+json-patch = "5"
 
 # Redis (for scalable deployment)
 bb8 = { workspace = true }

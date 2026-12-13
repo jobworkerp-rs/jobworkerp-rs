@@ -5,6 +5,7 @@ pub mod job;
 pub mod job_restore;
 pub mod job_result;
 pub mod job_status;
+pub mod plugin;
 pub mod runner;
 pub mod validation;
 pub mod worker;
@@ -50,7 +51,6 @@ pub const JOB_RESULT_HEADER_NAME: &str = "x-job-result-bin";
 pub const JOB_ID_HEADER_NAME: &str = "x-job-id-bin";
 
 // Shared-secret authentication: clients send the same value as the AUTH_TOKEN env var.
-const AUTH_TOKEN_ENV_KEY: &str = "AUTH_TOKEN";
 const AUTH_HEADER_KEY: &str = "jobworkerp-auth";
 
 /// Compare without early exit so response timing does not reveal how much of the token matched.
@@ -67,7 +67,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// The env var is read on every call so a changed token takes effect without restart.
 #[allow(clippy::result_large_err)]
 pub(crate) fn check_auth(metadata: &tonic::metadata::MetadataMap) -> Result<(), tonic::Status> {
-    let Ok(auth_token) = std::env::var(AUTH_TOKEN_ENV_KEY) else {
+    let Some(auth_token) = jobworkerp_base::auth_token_from_env() else {
         return Ok(());
     };
     match metadata
@@ -92,6 +92,7 @@ pub(crate) fn auth_interceptor(
 #[cfg(test)]
 mod auth_tests {
     use super::*;
+    use jobworkerp_base::AUTH_TOKEN_ENV_KEY;
     use std::sync::Mutex;
 
     // AUTH_TOKEN is process-global, so serialize the tests that touch it.
