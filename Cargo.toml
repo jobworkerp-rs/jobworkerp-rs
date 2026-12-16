@@ -33,7 +33,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.27.0"
+version = "0.28.0"
 edition = "2024"
 authors = ["sutr"]
 description = "Job-Worker system with gRPC front server"
@@ -190,6 +190,10 @@ panic = "unwind"
 
 [profile.dev]
 panic = "unwind"
+# Keeps the debug info in the object files instead of copying it into every
+# test binary, where it made up most of each binary's size. Debuggers and
+# backtraces still read it there.
+split-debuginfo = "unpacked"
 
 # The plugin install tests send these libraries whole over gRPC, so they are
 # kept small in debug builds too.

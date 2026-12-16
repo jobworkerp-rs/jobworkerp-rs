@@ -26,24 +26,32 @@ const UNREGISTER_TIMEOUT: Duration = Duration::from_secs(3);
 /// the node would otherwise look silent for hours.
 const MAX_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3600);
 
-fn heartbeat_interval_of(seconds: u32) -> Duration {
-    Duration::from_secs(u64::from(seconds.max(1))).min(MAX_HEARTBEAT_INTERVAL)
+fn heartbeat_interval_of(seconds: u32, min: Duration) -> Duration {
+    Duration::from_secs(u64::from(seconds))
+        .max(min)
+        .min(MAX_HEARTBEAT_INTERVAL)
 }
 
-/// Delays between failed registration attempts: doubled from `initial` up to
-/// `max`, so a conductor that is down is not flooded but is found soon after
-/// it comes back.
+/// Pacing of the calls to the conductor.
 #[derive(Debug, Clone, Copy)]
-pub struct RegisterBackoff {
-    pub initial: Duration,
-    pub max: Duration,
+pub struct RegistrationTimings {
+    /// Delays between failed registration attempts are doubled from
+    /// `retry_initial` up to `retry_max`, so a conductor that is down is not
+    /// flooded but is found soon after it comes back.
+    pub retry_initial: Duration,
+    pub retry_max: Duration,
+    /// Heartbeats are never sent more often than this, whatever the
+    /// conductor asks for, so a misconfigured conductor cannot make the node
+    /// call it in a busy loop.
+    pub min_heartbeat_interval: Duration,
 }
 
-impl Default for RegisterBackoff {
+impl Default for RegistrationTimings {
     fn default() -> Self {
         Self {
-            initial: Duration::from_secs(1),
-            max: Duration::from_secs(60),
+            retry_initial: Duration::from_secs(1),
+            retry_max: Duration::from_secs(60),
+            min_heartbeat_interval: Duration::from_secs(1),
         }
     }
 }
@@ -72,14 +80,14 @@ impl NodeRegistrar {
                 return None;
             }
         };
-        Self::spawn(config, RegisterBackoff::default(), shutdown)
+        Self::spawn(config, RegistrationTimings::default(), shutdown)
             .inspect_err(|e| tracing::error!("not registering with the conductor: {e:#}"))
             .ok()
     }
 
     pub fn spawn(
         config: NodeRegistrationConfig,
-        retry: RegisterBackoff,
+        timings: RegistrationTimings,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self> {
         let channel = lazy_channel(&config.conductor_url)?;
@@ -89,7 +97,7 @@ impl NodeRegistrar {
             config,
         };
         Ok(Self {
-            task: tokio::spawn(session.run(retry, shutdown)),
+            task: tokio::spawn(session.run(timings, shutdown)),
         })
     }
 
@@ -130,13 +138,13 @@ struct Session {
 }
 
 impl Session {
-    async fn run(mut self, retry: RegisterBackoff, mut shutdown: watch::Receiver<bool>) {
+    async fn run(mut self, timings: RegistrationTimings, mut shutdown: watch::Receiver<bool>) {
         // True once the conductor may know this registrar, including while a
         // registration that shutdown cut short may already have been taken.
         let mut known = false;
         let mut registered = false;
-        let mut heartbeat_interval = retry.max;
-        let mut backoff = retry.initial;
+        let mut heartbeat_interval = timings.retry_max;
+        let mut backoff = timings.retry_initial;
         let mut wait = Duration::ZERO;
         loop {
             if unless_shutdown(&mut shutdown, tokio::time::sleep(wait))
@@ -180,8 +188,10 @@ impl Session {
                 };
                 match result {
                     Ok(response) => {
-                        heartbeat_interval =
-                            heartbeat_interval_of(response.get_ref().heartbeat_interval_sec);
+                        heartbeat_interval = heartbeat_interval_of(
+                            response.get_ref().heartbeat_interval_sec,
+                            timings.min_heartbeat_interval,
+                        );
                         tracing::info!(
                             "registered with the conductor at {} as {} ({})",
                             self.config.conductor_url,
@@ -190,7 +200,7 @@ impl Session {
                         );
                         known = true;
                         registered = true;
-                        backoff = retry.initial;
+                        backoff = timings.retry_initial;
                         wait = heartbeat_interval;
                     }
                     Err(status) if is_rejected_token(&status) => {
@@ -203,7 +213,7 @@ impl Session {
                             self.config.conductor_url
                         );
                         wait = backoff;
-                        backoff = (backoff * 2).min(retry.max);
+                        backoff = (backoff * 2).min(timings.retry_max);
                     }
                 }
             }
@@ -279,9 +289,10 @@ mod tests {
         }
     }
 
-    const FAST_RETRY: RegisterBackoff = RegisterBackoff {
-        initial: Duration::from_millis(50),
-        max: Duration::from_millis(200),
+    const FAST: RegistrationTimings = RegistrationTimings {
+        retry_initial: Duration::from_millis(50),
+        retry_max: Duration::from_millis(200),
+        min_heartbeat_interval: Duration::from_millis(50),
     };
 
     async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -307,7 +318,7 @@ mod tests {
         let recorder = Recorder::default();
         let addr = start(recorder.clone()).await;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let registrar = NodeRegistrar::spawn(config(addr), FAST_RETRY, shutdown_rx).unwrap();
+        let registrar = NodeRegistrar::spawn(config(addr), FAST, shutdown_rx).unwrap();
 
         wait_until("a heartbeat", || {
             recorder.count(|c| matches!(c, Call::Heartbeat(_))) > 0
@@ -346,7 +357,7 @@ mod tests {
         let recorder = Recorder::delaying_register(Duration::from_secs(60));
         let addr = start(recorder.clone()).await;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let registrar = NodeRegistrar::spawn(config(addr), FAST_RETRY, shutdown_rx).unwrap();
+        let registrar = NodeRegistrar::spawn(config(addr), FAST, shutdown_rx).unwrap();
         wait_until("a registration in flight", || {
             recorder.count(|c| matches!(c, Call::Register(_))) > 0
         })
@@ -367,16 +378,20 @@ mod tests {
 
     #[test]
     fn the_heartbeat_interval_the_conductor_asks_for_is_bounded() {
-        assert_eq!(heartbeat_interval_of(0), Duration::from_secs(1));
-        assert_eq!(heartbeat_interval_of(30), Duration::from_secs(30));
-        assert_eq!(heartbeat_interval_of(u32::MAX), MAX_HEARTBEAT_INTERVAL);
+        let min = Duration::from_secs(1);
+        assert_eq!(heartbeat_interval_of(0, min), min);
+        assert_eq!(heartbeat_interval_of(1, min), min);
+        assert_eq!(heartbeat_interval_of(30, min), Duration::from_secs(30));
+        assert_eq!(heartbeat_interval_of(u32::MAX, min), MAX_HEARTBEAT_INTERVAL);
+        let short = Duration::from_millis(50);
+        assert_eq!(heartbeat_interval_of(0, short), short);
     }
 
     #[tokio::test]
     async fn a_node_registers_once_the_conductor_comes_up() {
         let addr = SocketAddr::from(([127, 0, 0, 1], jobworkerp_base::test_process::free_port()));
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let _registrar = NodeRegistrar::spawn(config(addr), FAST_RETRY, shutdown_rx).unwrap();
+        let _registrar = NodeRegistrar::spawn(config(addr), FAST, shutdown_rx).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         let recorder = Recorder::default();
@@ -392,7 +407,7 @@ mod tests {
         let recorder = Recorder::rejecting_token();
         let addr = start(recorder.clone()).await;
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let registrar = NodeRegistrar::spawn(config(addr), FAST_RETRY, shutdown_rx).unwrap();
+        let registrar = NodeRegistrar::spawn(config(addr), FAST, shutdown_rx).unwrap();
 
         wait_until("the registrar to stop", || registrar.is_finished()).await;
         assert_eq!(recorder.calls().len(), 1, "{:?}", recorder.calls());
@@ -403,7 +418,7 @@ mod tests {
         let recorder = Recorder::forgetting_once();
         let addr = start(recorder.clone()).await;
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let _registrar = NodeRegistrar::spawn(config(addr), FAST_RETRY, shutdown_rx).unwrap();
+        let _registrar = NodeRegistrar::spawn(config(addr), FAST, shutdown_rx).unwrap();
 
         wait_until("a second registration", || {
             recorder.count(|c| matches!(c, Call::Register(_))) == 2

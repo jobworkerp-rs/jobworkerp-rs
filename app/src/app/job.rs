@@ -15,6 +15,8 @@ pub mod find_list_with_processing_status_test;
 #[cfg(test)]
 pub mod hybrid_indexing_integration_test;
 #[cfg(test)]
+pub mod indexing_test_support;
+#[cfg(test)]
 pub mod process_deque_job_cleanup_test;
 #[cfg(test)]
 pub mod purge_stale_status_test;

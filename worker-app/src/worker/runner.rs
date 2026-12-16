@@ -1683,10 +1683,10 @@ pub(crate) mod tests {
                 .get_or_init(|| async { Box::new(MockJobRunner::new().await) })
                 .await;
 
-            let run_after = datetime::now_millis() + 1000;
+            let run_after = datetime::now_millis() + 200;
             let jargs = ProstMessageCodec::serialize_message(&CommandArgs {
                 command: "sleep".to_string(),
-                args: vec!["1".to_string()],
+                args: vec!["0.3".to_string()],
                 with_memory_monitoring: true,
                 treat_nonzero_as_error: false,
                 success_exit_codes: vec![],
@@ -1748,7 +1748,7 @@ pub(crate) mod tests {
             assert_eq!(res.run_after_time, run_after);
             assert!(res.start_time >= run_after); // wait until run_after (expect short time)
             assert!(res.end_time > res.start_time);
-            assert!(res.end_time - res.start_time >= 1000); // sleep
+            assert!(res.end_time - res.start_time >= 300); // sleep
             let jargs = ProstMessageCodec::serialize_message(&CommandArgs {
                 command: "sleep".to_string(),
                 args: vec!["2".to_string()],
@@ -1763,8 +1763,10 @@ pub(crate) mod tests {
             let timeout_job = Job {
                 id: Some(JobId { value: 2 }),
                 data: Some(JobData {
-                    args: jargs,   // sleep 2sec
-                    timeout: 1000, // timeout 1sec
+                    // The process outlives the timeout by far, so the elapsed
+                    // time tells a timeout from waiting for the process.
+                    args: jargs,  // sleep 2sec
+                    timeout: 300, // timeout 300ms
                     ..job.data.as_ref().unwrap().clone()
                 }),
                 ..Default::default()
@@ -1778,18 +1780,18 @@ pub(crate) mod tests {
             assert_eq!(res.status, ResultStatus::MaxRetry as i32); // no retry
             assert_eq!(
                 res.output.unwrap().items,
-                b"RuntimeError(timeout error: \"timeout: 1000ms\")"
+                b"RuntimeError(timeout error: \"timeout: 300ms\")"
             ); // timeout error
             assert_eq!(res.retried, 0);
             assert_eq!(res.max_retry, 0);
             assert_eq!(res.priority, 0);
-            assert_eq!(res.timeout, 1000);
+            assert_eq!(res.timeout, 300);
             assert_eq!(res.enqueue_time, 0);
             assert_eq!(res.run_after_time, run_after);
             assert!(res.start_time > run_after);
             assert!(res.end_time > 0);
-            assert!(res.end_time - res.start_time >= 1000); // wait timeout 1sec
-            assert!(res.end_time - res.start_time < 2000); // timeout 1sec
+            assert!(res.end_time - res.start_time >= 300); // wait timeout 300ms
+            assert!(res.end_time - res.start_time < 2000); // not the process end
         });
         Ok(())
     }

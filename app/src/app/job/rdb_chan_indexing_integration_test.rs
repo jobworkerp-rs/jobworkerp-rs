@@ -7,6 +7,9 @@
 mod rdb_chan_indexing_integration_tests {
     use crate::module::test::create_rdb_chan_test_app;
 
+    use crate::app::job::indexing_test_support::{
+        find_pending_once_indexed, wait_for_indexed_status,
+    };
     use anyhow::Result;
     use infra::infra::job::status::JobProcessingStatusRepository;
     use infra::infra::job::status::rdb::JobProcessingStatusCountMode;
@@ -18,7 +21,6 @@ mod rdb_chan_indexing_integration_tests {
     };
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::time::Duration;
 
     #[test]
     fn test_async_indexing_order_guarantee() -> Result<()> {
@@ -101,8 +103,8 @@ mod rdb_chan_indexing_integration_tests {
                 Some(JobProcessingStatus::Pending)
             );
 
-            // Wait for async indexing to complete (PENDING)
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_indexed_status(index_repo.db_pool(), &job_id, JobProcessingStatus::Pending)
+                .await?;
 
             // Step 2: Start job (RUNNING status)
             tracing::info!("Step 2: Start job (RUNNING)");
@@ -130,8 +132,8 @@ mod rdb_chan_indexing_integration_tests {
                 }
             });
 
-            // Wait for async indexing to complete (RUNNING)
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_indexed_status(index_repo.db_pool(), &job_id, JobProcessingStatus::Running)
+                .await?;
 
             // Step 3: Complete job (logical deletion)
             tracing::info!("Step 3: Complete job (logical deletion)");
@@ -224,22 +226,9 @@ mod rdb_chan_indexing_integration_tests {
                 job_ids.push(job_id);
             }
 
-            // Wait for async indexing
-            tokio::time::sleep(Duration::from_millis(500)).await;
-
-            // Test FindByCondition
+            // Test FindByCondition once the asynchronous indexing caught up
             tracing::info!("Testing find_by_condition");
-            let results = app
-                .find_by_condition(
-                    Some(JobProcessingStatus::Pending),
-                    None,
-                    Some("test".to_string()),
-                    None,
-                    10,
-                    0,
-                    false,
-                )
-                .await?;
+            let results = find_pending_once_indexed(app.as_ref(), "test", &job_ids).await?;
 
             assert!(
                 !results.is_empty(),
@@ -343,21 +332,13 @@ mod rdb_chan_indexing_integration_tests {
                 )
                 .await?;
 
-            // Wait for async indexing
-            tokio::time::sleep(Duration::from_millis(500)).await;
-
             // The dispatcher / status API search by the literal default channel name.
-            let results = app
-                .find_by_condition(
-                    Some(JobProcessingStatus::Pending),
-                    None,
-                    Some(JobqueueAndCodec::DEFAULT_CHANNEL_NAME.to_string()),
-                    None,
-                    10,
-                    0,
-                    false,
-                )
-                .await?;
+            let results = find_pending_once_indexed(
+                app.as_ref(),
+                JobqueueAndCodec::DEFAULT_CHANNEL_NAME,
+                &[job_id],
+            )
+            .await?;
 
             assert!(
                 results.iter().any(|d| d.job_id == job_id),
@@ -463,8 +444,8 @@ mod rdb_chan_indexing_integration_tests {
                 Some(JobProcessingStatus::Pending)
             );
 
-            // Wait for async PENDING indexing
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_indexed_status(index_repo.db_pool(), &job_id, JobProcessingStatus::Pending)
+                .await?;
 
             // Cancel the job while it's still PENDING
             tracing::info!("Cancelling PENDING job");
@@ -476,8 +457,12 @@ mod rdb_chan_indexing_integration_tests {
                 Some(JobProcessingStatus::Cancelling)
             );
 
-            // Wait for async cancellation indexing
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_indexed_status(
+                index_repo.db_pool(),
+                &job_id,
+                JobProcessingStatus::Cancelling,
+            )
+            .await?;
 
             let rdb_pool = index_repo.db_pool();
             let query = "SELECT status, deleted_at FROM job_processing_status WHERE job_id = ?";
@@ -581,8 +566,7 @@ mod rdb_chan_indexing_integration_tests {
                 )
                 .await?;
 
-            // Wait for async PENDING indexing
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_indexed_status(index_repo.db_pool(), &job_id, JobProcessingStatus::Pending).await?;
 
             let rdb_pool = index_repo.db_pool();
             let query = "SELECT status, start_time, pending_time, priority, channel FROM job_processing_status WHERE job_id = ?";
@@ -646,8 +630,7 @@ mod rdb_chan_indexing_integration_tests {
                 }
             });
 
-            // Wait for async indexing
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_indexed_status(index_repo.db_pool(), &job_id, JobProcessingStatus::Running).await?;
 
             let row: Option<(i32, Option<i64>, Option<i64>)> = sqlx::query_as(
                 "SELECT status, start_time, pending_time FROM job_processing_status WHERE job_id = ?",

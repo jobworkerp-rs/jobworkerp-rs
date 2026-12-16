@@ -150,6 +150,14 @@ fn runner_with_token() -> (CommandRunnerImpl, CancellationToken) {
     (CommandRunnerImpl::new_with_cancel_monitoring(helper), token)
 }
 
+/// Shorter waits than the production ones, for tests that wait them out.
+fn short_timings() -> super::session::SessionTimings {
+    super::session::SessionTimings {
+        drain_limit: Duration::from_millis(300),
+        stop_grace: Duration::from_millis(200),
+    }
+}
+
 async fn read_pid(path: &Path) -> i32 {
     tokio::time::timeout(WAIT, async {
         loop {
@@ -424,7 +432,8 @@ async fn dropping_the_stream_stops_background_jobs_of_an_interactive_shell() {
 #[tokio::test]
 async fn cancelling_stops_background_jobs_of_an_interactive_shell() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut runner, token) = runner_with_token();
+    let (runner, token) = runner_with_token();
+    let mut runner = runner.with_session_timings(short_timings());
     let (_sender, stream, pid) =
         interactive_shell_with_background_job(&mut runner, &dir.path().join("pid")).await;
     token.cancel();
@@ -447,7 +456,7 @@ async fn background_jobs_end_with_the_session() {
 async fn the_session_stops_at_its_time_limit() {
     let mut runner = CommandRunnerImpl::new();
     let args = CommandSessionArgs {
-        stream_timeout_ms: Some(300),
+        stream_timeout_ms: Some(100),
         ..session("cat", &[])
     };
     let (_sender, stream) = start(&mut runner, &args).await;
@@ -456,7 +465,7 @@ async fn the_session_stops_at_its_time_limit() {
 
     // The worker default applies when the job sets no limit.
     let settings = CommandRunnerSettings {
-        default_stream_timeout_ms: Some(300),
+        default_stream_timeout_ms: Some(100),
     };
     runner
         .load(ProstMessageCodec::serialize_message(&settings).unwrap())
@@ -588,7 +597,8 @@ fn sigterm_ignoring_session(pidfile: &Path) -> CommandSessionArgs {
 async fn cancelling_kills_processes_that_ignore_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");
-    let (mut runner, token) = runner_with_token();
+    let (runner, token) = runner_with_token();
+    let mut runner = runner.with_session_timings(short_timings());
     let (_sender, stream) = start(&mut runner, &sigterm_ignoring_session(&pidfile)).await;
     let pid = read_pid(&pidfile).await;
     token.cancel();
@@ -631,7 +641,7 @@ fn noisy_child_after_exit(pidfile: &Path, stream_timeout_ms: Option<u64>) -> Com
 async fn output_after_the_leader_exits_does_not_keep_the_session_open() {
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");
-    let mut runner = CommandRunnerImpl::new();
+    let mut runner = CommandRunnerImpl::new().with_session_timings(short_timings());
     let (_sender, stream) = start(&mut runner, &noisy_child_after_exit(&pidfile, None)).await;
     let pid = read_pid(&pidfile).await;
     let finished = finish(stream).await;
@@ -645,7 +655,8 @@ async fn the_time_limit_applies_while_output_after_the_leader_exits_is_read() {
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");
     let mut runner = CommandRunnerImpl::new();
-    let args = noisy_child_after_exit(&pidfile, Some(1000));
+    // Ends within the drain, which would last up to its 2s limit.
+    let args = noisy_child_after_exit(&pidfile, Some(600));
     let (_sender, stream) = start(&mut runner, &args).await;
     let pid = read_pid(&pidfile).await;
     let started = std::time::Instant::now();

@@ -44,6 +44,22 @@ const READ_BUFFER_SIZE: usize = 8192;
 /// What happened in a session; the exit also reports the peak memory use.
 pub(super) type SessionEvent = ExecEvent<Option<u64>>;
 
+/// How long a session waits for its processes; tests shorten these.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SessionTimings {
+    pub(super) drain_limit: Duration,
+    pub(super) stop_grace: Duration,
+}
+
+impl Default for SessionTimings {
+    fn default() -> Self {
+        Self {
+            drain_limit: DRAIN_LIMIT,
+            stop_grace: STOP_GRACE,
+        }
+    }
+}
+
 /// The process to start.
 #[derive(Debug)]
 pub(super) struct SessionCommand {
@@ -61,6 +77,7 @@ pub(super) fn start(
     feed: mpsc::Receiver<FeedData>,
     cancel: CancellationToken,
     timeout: Option<Duration>,
+    timings: SessionTimings,
 ) -> Result<BoxStream<'static, SessionEvent>> {
     let (pty, pts) = pty_process::open().context("failed to open a terminal")?;
     if let Some(size) = command.size {
@@ -86,6 +103,7 @@ pub(super) fn start(
         leader,
         leader_reaped: false,
         stopped: false,
+        stop_grace: timings.stop_grace,
     };
     let (mut reader, writer) = pty.into_split();
     let feed_task = spawn_client_feed(feed, TerminalInput(Box::pin(writer)), cancel.clone());
@@ -127,7 +145,7 @@ pub(super) fn start(
             }
         };
         session.leader_reaped = true;
-        let drain_end = tokio::time::Instant::now() + DRAIN_LIMIT;
+        let drain_end = tokio::time::Instant::now() + timings.drain_limit;
         while output_open {
             let wake = tokio::select! {
                 biased;
@@ -201,6 +219,7 @@ struct SessionGuard {
     /// Set only once the session is known to be gone, so that a stream
     /// dropped in the middle of `stop` still kills what is left.
     stopped: bool,
+    stop_grace: Duration,
 }
 
 impl SessionGuard {
@@ -227,7 +246,7 @@ impl SessionGuard {
         }
         let mut remaining = self.members().await;
         signal_all(&remaining, Signal::SIGTERM);
-        let deadline = tokio::time::Instant::now() + STOP_GRACE;
+        let deadline = tokio::time::Instant::now() + self.stop_grace;
         while !remaining.is_empty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(STOP_POLL_INTERVAL).await;
             remaining = self.still_running(remaining).await;

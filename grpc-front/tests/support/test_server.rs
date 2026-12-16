@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::transport::{Channel, Endpoint};
+use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
+use tonic_reflection::pb::v1::server_reflection_response::MessageResponse;
 
 pub const WEB_ORIGIN: &str = "http://localhost:5173";
 /// A `PLUGINS_RUNNER_DIR` for the startup checks that overlaps nothing.
@@ -115,29 +117,32 @@ pub async fn raw_http(addr: SocketAddr, request: String, body: &[u8]) -> String 
     String::from_utf8_lossy(&response).to_lowercase()
 }
 
-/// The names of the services the server's reflection lists.
-pub async fn reflected_services(channel: &Channel) -> Option<Vec<String>> {
+/// The server's reflection reply to `request`.
+pub async fn reflect(channel: &Channel, request: MessageRequest) -> Option<MessageResponse> {
+    use tonic_reflection::pb::v1::ServerReflectionRequest;
     use tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient;
-    use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
-    use tonic_reflection::pb::v1::{ServerReflectionRequest, server_reflection_response};
 
     let mut client = ServerReflectionClient::new(channel.clone());
     let request = ServerReflectionRequest {
         host: String::new(),
-        message_request: Some(MessageRequest::ListServices(String::new())),
+        message_request: Some(request),
     };
     let response = client
         .server_reflection_info(tokio_stream::once(request))
         .await
         .ok()?;
-    match response
+    response
         .into_inner()
         .message()
         .await
         .ok()??
         .message_response
-    {
-        Some(server_reflection_response::MessageResponse::ListServicesResponse(list)) => {
+}
+
+/// The names of the services the server's reflection lists.
+pub async fn reflected_services(channel: &Channel) -> Option<Vec<String>> {
+    match reflect(channel, MessageRequest::ListServices(String::new())).await {
+        Some(MessageResponse::ListServicesResponse(list)) => {
             Some(list.service.into_iter().map(|s| s.name).collect())
         }
         _ => None,

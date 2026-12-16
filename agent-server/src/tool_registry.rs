@@ -72,6 +72,7 @@ pub enum SchemaResolutionError {
     WorkerNotFound,
     MethodNotFound,
     SchemaNotFound,
+    InvalidSchema(String),
     Unavailable(String),
 }
 
@@ -81,6 +82,9 @@ impl fmt::Display for SchemaResolutionError {
             Self::WorkerNotFound => formatter.write_str("worker was not found"),
             Self::MethodNotFound => formatter.write_str("worker method was not found"),
             Self::SchemaNotFound => formatter.write_str("worker method input schema was not found"),
+            Self::InvalidSchema(reason) => {
+                write!(formatter, "worker method input schema is invalid: {reason}")
+            }
             Self::Unavailable(message) => formatter.write_str(message),
         }
     }
@@ -215,6 +219,7 @@ pub enum ToolRegistryError {
     InvalidSchema {
         worker_id: i64,
         using: String,
+        reason: String,
     },
     MissingSchemaRevision {
         worker_id: i64,
@@ -287,9 +292,13 @@ impl fmt::Display for ToolRegistryError {
                 formatter,
                 "input schema for method {using:?} on worker {worker_id} was not found"
             ),
-            Self::InvalidSchema { worker_id, using } => write!(
+            Self::InvalidSchema {
+                worker_id,
+                using,
+                reason,
+            } => write!(
                 formatter,
-                "input schema for method {using:?} on worker {worker_id} is not a JSON Schema"
+                "input schema for method {using:?} on worker {worker_id} is not usable: {reason}"
             ),
             Self::MissingSchemaRevision { worker_id, using } => write!(
                 formatter,
@@ -754,6 +763,11 @@ async fn resolve_registration(
                 worker_id: registration.worker_id,
                 using: registration.using.clone(),
             },
+            SchemaResolutionError::InvalidSchema(reason) => ToolRegistryError::InvalidSchema {
+                worker_id: registration.worker_id,
+                using: registration.using.clone(),
+                reason,
+            },
             SchemaResolutionError::Unavailable(message) => ToolRegistryError::ResolverFailure {
                 worker_id: registration.worker_id,
                 using: registration.using.clone(),
@@ -767,10 +781,13 @@ async fn resolve_registration(
             using: registration.using.clone(),
         });
     }
-    if !resolved.schema.is_object() && !resolved.schema.is_boolean() {
+    // Compiling here rejects a schema the model could not be validated against before it is
+    // offered, instead of failing each tool call later.
+    if let Err(reason) = crate::input_schema::compile(&resolved.schema) {
         return Err(ToolRegistryError::InvalidSchema {
             worker_id: registration.worker_id,
             using: registration.using.clone(),
+            reason,
         });
     }
     if resolved.revision.trim().is_empty() {

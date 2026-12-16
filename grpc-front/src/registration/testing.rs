@@ -95,8 +95,10 @@ impl NodeRegistrationService for Recorder {
             tokio::time::sleep(delay).await;
         }
         self.check_token()?;
+        // Zero leaves the pace to the node's minimum heartbeat interval, which
+        // tests shorten.
         Ok(Response::new(RegisterNodeResponse {
-            heartbeat_interval_sec: 1,
+            heartbeat_interval_sec: 0,
         }))
     }
 

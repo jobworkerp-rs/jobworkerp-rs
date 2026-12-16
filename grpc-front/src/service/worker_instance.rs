@@ -241,6 +241,20 @@ mod tests {
     }
 
     #[test]
+    fn traced_request_leaves_out_the_auth_token() {
+        use crate::service::trace_capture::{TOKEN, request_attributes, request_in_trace};
+        const TRACE_ID: &str = "00000000000000000000000000000597";
+        TEST_RUNTIME.block_on(async {
+            let (service, _app_module) = standalone_service().await;
+            let _ = service.count(request_in_trace(Empty {}, TRACE_ID)).await;
+
+            let rendered = request_attributes(TRACE_ID);
+            assert_eq!(rendered.len(), 1, "{rendered:?}");
+            assert!(!rendered[0].contains(TOKEN), "{rendered:?}");
+        });
+    }
+
+    #[test]
     fn standalone_service_reports_the_registered_instance() {
         TEST_RUNTIME.block_on(async {
             let (service, app_module) = standalone_service().await;

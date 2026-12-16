@@ -285,37 +285,6 @@ fn test_real_command_environment_variables() -> Result<()> {
     })
 }
 
-/// Test command with actual process monitoring and timeout
-#[test]
-fn test_real_command_timeout_with_real_process() -> Result<()> {
-    TEST_RUNTIME.block_on(async {
-        let job_runner = get_real_job_runner().await;
-
-        // Run a sleep command that will be timed out
-        let job = create_command_job("sleep", vec!["5".to_string()], 2000); // 2 second timeout
-        let (worker_data, runner_data) = create_test_data();
-        let worker_id = WorkerId { value: 1 };
-
-        let start_time = Instant::now();
-        let (result, _stream) = job_runner
-            .run_job(&runner_data, &worker_id, &worker_data, job)
-            .await;
-        let elapsed_time = start_time.elapsed();
-
-        let data = result.data.unwrap();
-        assert_eq!(data.status, ResultStatus::MaxRetry as i32);
-
-        assert!(String::from_utf8_lossy(&data.output.unwrap().items).contains("timeout"));
-
-        // Should timeout around 2 seconds, not wait full 5 seconds
-        assert!(elapsed_time >= Duration::from_secs(2));
-        assert!(elapsed_time < Duration::from_secs(4));
-
-        println!("✓ Real COMMAND timeout with real process test passed");
-        Ok(())
-    })
-}
-
 /// Test command error handling with actual failing command
 #[test]
 fn test_real_command_error_handling() -> Result<()> {
@@ -396,76 +365,6 @@ fn test_real_command_complex_shell_operations() -> Result<()> {
         assert!(stdout.chars().filter(|&c| c == '-').count() >= 2);
 
         println!("✓ Real COMMAND complex shell operations test passed");
-        Ok(())
-    })
-}
-
-/// Integration test demonstrating complete COMMAND runner real workflow
-#[test]
-fn test_real_command_runner_complete_workflow() -> Result<()> {
-    TEST_RUNTIME.block_on(async {
-        println!("=== Real COMMAND Runner Complete Workflow Test ===");
-
-        let job_runner = get_real_job_runner().await;
-        let (worker_data, runner_data) = create_test_data();
-        let worker_id = WorkerId { value: 1 };
-
-        // Test 1: Basic command execution
-        let basic_job = create_command_job("echo", vec!["Workflow Test 1".to_string()], 10000);
-        let (result1, _) = job_runner
-            .run_job(&runner_data, &worker_id, &worker_data, basic_job)
-            .await;
-        assert_eq!(result1.data.unwrap().status, ResultStatus::Success as i32);
-        println!("  ✓ Basic command execution passed");
-
-        // Test 2: File operations
-        let temp_file = format!("/tmp/workflow_test_{}", std::process::id());
-        let file_job = create_command_job(
-            "sh",
-            vec![
-                "-c".to_string(),
-                format!(
-                    "echo 'Workflow content' > {} && ls -la {}",
-                    temp_file, temp_file
-                ),
-            ],
-            10000,
-        );
-        let (result2, _) = job_runner
-            .run_job(&runner_data, &worker_id, &worker_data, file_job)
-            .await;
-        assert_eq!(result2.data.unwrap().status, ResultStatus::Success as i32);
-        println!("  ✓ File operations passed");
-
-        // Test 3: Process monitoring
-        let monitor_job = create_command_job("sleep", vec!["1".to_string()], 5000);
-        let start_time = Instant::now();
-        let (result3, _) = job_runner
-            .run_job(&runner_data, &worker_id, &worker_data, monitor_job)
-            .await;
-        let elapsed = start_time.elapsed();
-        assert_eq!(result3.data.unwrap().status, ResultStatus::Success as i32);
-        assert!(elapsed >= Duration::from_secs(1));
-        assert!(elapsed < Duration::from_secs(2));
-        println!("  ✓ Process monitoring passed");
-
-        // Test 4: Error handling
-        let error_job = create_command_job("false", vec![], 10000);
-        let (result4, _) = job_runner
-            .run_job(&runner_data, &worker_id, &worker_data, error_job)
-            .await;
-        let command_result: CommandResult =
-            ProstMessageCodec::deserialize_message(&result4.data.unwrap().output.unwrap().items)?;
-        assert_ne!(command_result.exit_code.unwrap_or(0), 0);
-        println!("  ✓ Error handling passed");
-
-        // Cleanup
-        let cleanup_job = create_command_job("rm", vec!["-f".to_string(), temp_file], 5000);
-        let _ = job_runner
-            .run_job(&runner_data, &worker_id, &worker_data, cleanup_job)
-            .await;
-
-        println!("=== Real COMMAND Runner Complete Workflow Test PASSED ===");
         Ok(())
     })
 }

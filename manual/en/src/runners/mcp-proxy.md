@@ -61,6 +61,25 @@ $ ./target/release/jobworkerp-client job enqueue --worker "WebFetch" --using fet
 
 Responses from the MCP server can be retrieved as job results and processed directly or asynchronously according to the response_type setting.
 
+## Tool Argument Types
+
+A tool's arguments are received with a protobuf type generated from the tool's inputSchema (JSON Schema) and sent to the MCP server as the JSON that inputSchema describes.
+
+| JSON Schema | protobuf | JSON sent |
+|---|---|---|
+| `string` | `string` | string |
+| `integer` | `int64` | number (not a string) |
+| `number` | `double` | number |
+| `boolean` | `bool` | boolean |
+| `array` | `repeated` | array |
+| `object` with `properties` | nested message | object |
+| `object` without `properties` (including one with only `additionalProperties`) | `google.protobuf.Struct` | the JSON object as written |
+
+- For an object without `properties`, write the JSON object itself (for example `--args '{"arguments":{"command":"ls"},"timeoutSec":30}'`). Earlier versions typed such a field as a string, so a JSON string had to be written; a string is no longer accepted.
+- Numbers inside a `google.protobuf.Struct` are carried as double-precision floating point. Numbers without a fractional part are sent as integers, but integers beyond 2^53 in absolute value are not sent exactly.
+- Write field names as the inputSchema names them; they are sent with those names. Characters not allowed in protobuf field names (such as `-` and `.`) become `_` in the protobuf type, which keeps the original name as its JSON name (`json_name`).
+- `required` fields are sent even with their default value (`0`, `false`, `""`, `[]`). Other fields are sent only when written (an optional array is not sent when empty).
+
 > **Note**: Runners that take time to initialize, such as PYTHON_COMMAND or MCP server tools (stdio), can be reused without reinitializing the MCP server process for each tool execution by setting the `use_static` option to `true` when creating a worker. This increases memory usage but improves execution speed.
 
 For detailed MCP protocol specifications, refer to the [official documentation](https://modelcontextprotocol.io/).

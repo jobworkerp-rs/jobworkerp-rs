@@ -94,6 +94,41 @@ fn test_parse_job_args_valid_method() {
     );
 }
 
+/// An MCP tool's args with a free-form object, which imports a well-known type.
+const STRUCT_ARGS_PROTO: &str = r#"
+syntax = "proto3";
+import "google/protobuf/struct.proto";
+message ToolArgs {
+    google.protobuf.Struct arguments = 1;
+    int64 timeout_sec = 2;
+}
+"#;
+
+#[test]
+fn test_struct_args_keep_the_tool_message_primary() {
+    let methods = HashMap::from([(
+        "run".to_string(),
+        MethodSchema {
+            args_proto: STRUCT_ARGS_PROTO.to_string(),
+            ..Default::default()
+        },
+    )]);
+
+    let runner_data = create_test_runner_data_with_methods(methods.clone());
+    let descriptor = TestProtobufHelper::parse_job_args_schema_descriptor(&runner_data, "run")
+        .unwrap()
+        .unwrap();
+    assert_eq!(descriptor.full_name(), "ToolArgs");
+
+    let schemas = crate::jobworkerp::data::MethodJsonSchema::from_proto_map(methods);
+    let args_schema: serde_json::Value = serde_json::from_str(&schemas["run"].args_schema).unwrap();
+    assert_eq!(
+        args_schema["properties"]["arguments"],
+        serde_json::json!({"type": "object", "properties": {}, "additionalProperties": true})
+    );
+    assert_eq!(args_schema["properties"]["timeoutSec"]["type"], "integer");
+}
+
 #[test]
 fn test_parse_job_args_method_not_found() {
     // Method doesn't exist

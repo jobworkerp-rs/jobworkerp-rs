@@ -63,13 +63,13 @@ impl FakeSchemaResolver {
             );
     }
 
-    fn set_missing_schema(&self, worker_id: i64, using: &str) {
+    fn set_resolution_error(&self, worker_id: i64, using: &str, error: SchemaResolutionError) {
         self.workers
             .lock()
             .unwrap()
             .entry(worker_id)
             .or_default()
-            .insert(using.to_owned(), Err(SchemaResolutionError::SchemaNotFound));
+            .insert(using.to_owned(), Err(error));
     }
 
     fn pause_next_resolution(&self, worker_id: i64, using: &str) -> Arc<ResolutionPause> {
@@ -210,6 +210,79 @@ async fn registration_survives_restart_and_each_snapshot_projects_the_current_sc
 }
 
 #[tokio::test]
+async fn schemas_that_cannot_be_compiled_are_rejected_at_registration() {
+    let directory = TestDirectory::new();
+    let resolver = Arc::new(FakeSchemaResolver::default());
+    let registry = registry(&directory.file(), resolver.clone()).await;
+    resolver.add_worker(41);
+
+    for (using, schema) in [
+        ("boolean", json!(true)),
+        (
+            "bad_keyword",
+            json!({"type": "object", "minProperties": "two"}),
+        ),
+        (
+            "external_ref",
+            json!({"type": "object", "properties": {"a": {"$ref": "https://json-schema.invalid/a.json"}}}),
+        ),
+    ] {
+        resolver.set_schema(41, using, "revision-1", schema);
+
+        let error = registry
+            .register(registration(using, 41, using))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, ToolRegistryError::InvalidSchema { using: rejected, .. } if rejected == using),
+            "{using}: {error}"
+        );
+    }
+    assert!(registry.list().unwrap().is_empty());
+
+    resolver.set_schema(
+        41,
+        "mcp_keywords",
+        "revision-1",
+        json!({
+            "type": "object",
+            "properties": {
+                "mode": {"anyOf": [{"const": "a"}, {"const": "b"}]},
+                "note": {"type": ["string", "null"], "format": "uri"},
+                "options": {"type": "object"}
+            }
+        }),
+    );
+    registry
+        .register(registration("mcp_keywords", 41, "mcp_keywords"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn resolver_schema_errors_keep_their_reason() {
+    let directory = TestDirectory::new();
+    let resolver = Arc::new(FakeSchemaResolver::default());
+    let registry = registry(&directory.file(), resolver.clone()).await;
+    resolver.set_resolution_error(
+        41,
+        "broken",
+        SchemaResolutionError::InvalidSchema("arguments schema is not JSON".to_owned()),
+    );
+
+    let error = registry
+        .register(registration("broken", 41, "broken"))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, ToolRegistryError::InvalidSchema { reason, .. } if reason == "arguments schema is not JSON"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn duplicate_and_reserved_names_are_rejected_without_changing_the_registry() {
     let directory = TestDirectory::new();
     let resolver = Arc::new(FakeSchemaResolver::default());
@@ -290,7 +363,7 @@ async fn missing_worker_or_schema_prevents_registration() {
     let directory = TestDirectory::new();
     let resolver = Arc::new(FakeSchemaResolver::default());
     resolver.add_worker(52);
-    resolver.set_missing_schema(52, "run");
+    resolver.set_resolution_error(52, "run", SchemaResolutionError::SchemaNotFound);
     resolver.add_worker(53);
     let registry = registry(&directory.file(), resolver).await;
 

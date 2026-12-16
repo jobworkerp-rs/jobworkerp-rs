@@ -3,7 +3,7 @@
 # For local development with full build, use `Dockerfile.full` instead
 
 # Admin UI Build Stage
-FROM node:24-slim AS ui-builder
+FROM node:26-slim AS ui-builder
 
 WORKDIR /app
 

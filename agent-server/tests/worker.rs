@@ -21,7 +21,7 @@ use grpc::proto::jobworkerp::{
         JobId, JobResult, JobResultData, MethodProtoMap, MethodSchema, ResponseType, ResultOutput,
         ResultStatus, RunnerData, RunnerId, WorkerData, WorkerId,
     },
-    service::{CreateJobResponse, JobRequest, job_request},
+    service::{JobRequest, job_request},
 };
 use grpc::{JobworkerpRpc, ResultEnqueueResponse, ResultStream};
 use worker::GrpcWorkerExecutor;
@@ -97,10 +97,6 @@ impl JobworkerpRpc for FakeRpc {
         Ok(Some(self.runner.clone()))
     }
 
-    async fn enqueue(&self, _request: JobRequest) -> Result<CreateJobResponse, Status> {
-        Err(Status::unimplemented("unary enqueue is not used"))
-    }
-
     async fn enqueue_for_stream(
         &self,
         _request: JobRequest,
@@ -142,6 +138,15 @@ impl JobworkerpRpc for FakeRpc {
     async fn delete(&self, job_id: JobId) -> Result<(), Status> {
         self.calls.lock().unwrap().deleted.push(job_id.value);
         Ok(())
+    }
+
+    async fn find_function(
+        &self,
+        _function: grpc::proto::jobworkerp::function::data::FunctionUsing,
+    ) -> Result<Option<grpc::proto::jobworkerp::function::data::FunctionSpecs>, Status> {
+        Err(Status::unimplemented(
+            "the worker executor does not resolve schemas",
+        ))
     }
 }
 
@@ -245,6 +250,98 @@ async fn wait_decodes_one_success_result_and_rejects_a_second_wait() {
         serde_json::json!({ "answer": "done" })
     );
     assert!(executor.wait(&job.job_id).await.is_err());
+}
+
+const MCP_RESULT_PROTO: &str =
+    include_str!("../../runner/protobuf/jobworkerp/runner/mcp_server_result.proto");
+
+fn result_with(result_proto: &str, json: serde_json::Value) -> (FakeRpc, JobResult) {
+    let descriptor = command_utils::protobuf::ProtobufDescriptor::new(result_proto).unwrap();
+    let items = command_utils::protobuf::ProtobufDescriptor::json_to_message(
+        descriptor.get_messages().remove(0),
+        &json.to_string(),
+        false,
+    )
+    .unwrap();
+    let mut rpc = FakeRpc::new(None);
+    for schema in rpc
+        .runner
+        .method_proto_map
+        .as_mut()
+        .unwrap()
+        .schemas
+        .values_mut()
+    {
+        schema.result_proto = result_proto.to_owned();
+    }
+    let mut result = success_result(42, "unused");
+    result.data.as_mut().unwrap().output.as_mut().unwrap().items = items;
+    (rpc, result)
+}
+
+async fn wait_output(result_proto: &str, json: serde_json::Value) -> chat::WorkerOutput {
+    let (mut rpc, result) = result_with(result_proto, json);
+    rpc.results = Some(vec![result]);
+    let executor = executor(&rpc);
+    let job = executor
+        .start(&tool(), serde_json::json!({ "text": "hello" }))
+        .await
+        .unwrap();
+    executor.wait_with_ownership(&job.job_id).await.unwrap()
+}
+
+#[tokio::test]
+async fn mcp_tool_errors_are_flagged_and_keep_their_content() {
+    let output = wait_output(
+        MCP_RESULT_PROTO,
+        serde_json::json!({"content": [{"text": {"text": "server not found"}}], "isError": true}),
+    )
+    .await;
+
+    assert!(output.is_error);
+    assert_eq!(
+        output.content["content"][0]["text"]["text"],
+        "server not found"
+    );
+}
+
+#[tokio::test]
+async fn successful_mcp_results_are_not_flagged() {
+    let output = wait_output(
+        MCP_RESULT_PROTO,
+        serde_json::json!({"content": [{"text": {"text": "ok"}}], "isError": false}),
+    )
+    .await;
+
+    assert!(!output.is_error);
+}
+
+#[tokio::test]
+async fn an_is_error_field_of_another_result_type_is_ordinary_data() {
+    let output = wait_output(
+        "syntax = \"proto3\"; message Reply { bool is_error = 1; }",
+        serde_json::json!({"isError": true}),
+    )
+    .await;
+
+    assert!(!output.is_error);
+    assert_eq!(output.content, serde_json::json!({"isError": true}));
+}
+
+#[tokio::test]
+async fn a_detached_job_is_neither_awaited_nor_deleted() {
+    let rpc = FakeRpc::new(None);
+    let executor = executor(&rpc);
+    let job = executor
+        .start(&tool(), serde_json::json!({ "text": "hello" }))
+        .await
+        .unwrap();
+
+    executor.detach(&job.job_id);
+
+    assert!(executor.wait(&job.job_id).await.is_err());
+    assert!(executor.cancel(&job.job_id).await.is_err());
+    assert!(rpc.calls.lock().unwrap().deleted.is_empty());
 }
 
 #[tokio::test]

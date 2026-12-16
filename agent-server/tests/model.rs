@@ -58,30 +58,87 @@ impl ModelJobObserver for RecordingObserver {
     fn job_finished(&self, _job_id: i64) {}
 }
 
-fn stream_result(final_result: Value) -> ToolExecutionResult {
-    stream_result_for(31, final_result)
-}
-
-fn stream_result_for(worker_id: i64, final_result: Value) -> ToolExecutionResult {
+/// Result of a non-streaming `chat` job, as decoded from LLMChatResult.
+fn direct_result(worker_id: i64, result: Value) -> ToolExecutionResult {
     ToolExecutionResult {
         worker_id,
-        using: "run".to_owned(),
+        using: "chat".to_owned(),
         job_id: 77,
+        result: Some(result),
+        raw_result: Some(Vec::new()),
+        chunks: Vec::new(),
+    }
+}
+
+/// Result of a streaming `chat` job: EnqueueForStream delivers only DATA chunks.
+fn streamed_result(chunks: Vec<Value>) -> ToolExecutionResult {
+    ToolExecutionResult {
+        worker_id: 31,
+        using: "chat".to_owned(),
+        job_id: 79,
         result: None,
         raw_result: None,
-        chunks: vec![
-            OutputChunk {
+        chunks: chunks
+            .into_iter()
+            .map(|json| OutputChunk {
                 kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "partial"}, "done": false})),
-            },
-            OutputChunk {
-                kind: OutputKind::FinalCollected,
-                bytes: Vec::new(),
-                json: Some(final_result),
-            },
-        ],
+                json: Some(json),
+            })
+            .collect(),
     }
+}
+
+fn recording_callback() -> (ModelTextDeltaCallback, Arc<Mutex<Vec<String>>>) {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed_by_callback = observed.clone();
+    let callback: ModelTextDeltaCallback = Arc::new(move |text| {
+        observed_by_callback.lock().unwrap().push(text.to_owned());
+        Ok(())
+    });
+    (callback, observed)
+}
+
+async fn invoke_streamed(chunks: Vec<Value>) -> (Result<ModelResponse, String>, Vec<String>) {
+    let model = GrpcModelInvoker::new(
+        31,
+        Arc::new(FakeToolExecutor::with_result(streamed_result(chunks))),
+    );
+    let (callback, observed) = recording_callback();
+    let response = model
+        .invoke_with_text_delta(
+            invocation(vec![text_message(Role::User, "hello")]),
+            callback,
+        )
+        .await;
+    let observed = observed.lock().unwrap().clone();
+    (response, observed)
+}
+
+async fn invoke_direct(result: Value) -> Result<ModelResponse, String> {
+    let model = GrpcModelInvoker::new(
+        31,
+        Arc::new(FakeToolExecutor::with_result(direct_result(31, result))),
+    );
+    model
+        .invoke(invocation(vec![text_message(Role::User, "hello")]))
+        .await
+}
+
+fn pending_call(call_id: &str, term: &str) -> Value {
+    json!({
+        "callId": call_id,
+        "fnName": "lookup",
+        "fnArguments": format!(r#"{{"term":"{term}"}}"#)
+    })
+}
+
+/// The manual-mode tool call result of the LLM runner; `done` is false and therefore omitted.
+fn pending_calls_result(calls: Vec<Value>) -> Value {
+    json!({
+        "content": {"toolCalls": {"calls": calls.clone()}},
+        "pendingToolCalls": {"calls": calls},
+        "requiresToolExecution": true
+    })
 }
 
 fn invocation(history: Vec<ChatMessage>) -> ModelInvocation {
@@ -111,7 +168,7 @@ fn text_message(role: Role, text: &str) -> ChatMessage {
 
 #[tokio::test]
 async fn persisted_image_url_is_rejected_before_model_job_is_enqueued() {
-    let executor = Arc::new(FakeToolExecutor::with_result(stream_result_for(
+    let executor = Arc::new(FakeToolExecutor::with_result(direct_result(
         45,
         json!({"content": {"text": "unreachable"}, "done": true}),
     )));
@@ -136,9 +193,9 @@ async fn persisted_image_url_is_rejected_before_model_job_is_enqueued() {
 }
 
 #[tokio::test]
-async fn request_uses_manual_run_and_preserves_roles_images_and_tool_results() {
+async fn request_uses_manual_chat_method_and_preserves_roles_images_and_tool_results() {
     let result = json!({"content": {"text": "completed"}, "done": true});
-    let executor = Arc::new(FakeToolExecutor::with_result(stream_result_for(45, result)));
+    let executor = Arc::new(FakeToolExecutor::with_result(direct_result(45, result)));
     let model = GrpcModelInvoker::new(31, executor.clone());
     let call = ToolCall {
         call_id: "call-original".to_owned(),
@@ -205,8 +262,8 @@ async fn request_uses_manual_run_and_preserves_roles_images_and_tool_results() {
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
     assert_eq!(request.worker_id, 45);
-    assert_eq!(request.using.as_deref(), Some("run"));
-    assert!(request.stream);
+    assert_eq!(request.using.as_deref(), Some("chat"));
+    assert!(!request.stream, "a call without live text must not stream");
     assert_eq!(
         request.arguments["functionOptions"]["useFunctionCalling"],
         true
@@ -273,11 +330,40 @@ async fn request_uses_manual_run_and_preserves_roles_images_and_tool_results() {
 }
 
 #[tokio::test]
+async fn live_text_invocation_requests_a_streamed_chat_job() {
+    let executor = Arc::new(FakeToolExecutor::with_result(streamed_result(vec![
+        json!({"content": {"text": "hi"}, "done": true}),
+    ])));
+    let model = GrpcModelInvoker::new(31, executor.clone());
+    let (callback, _) = recording_callback();
+    model
+        .invoke_with_text_delta(invocation(vec![text_message(Role::User, "hi")]), callback)
+        .await
+        .unwrap();
+
+    let requests = executor.invocations();
+    assert_eq!(requests[0].using.as_deref(), Some("chat"));
+    assert!(requests[0].stream);
+}
+
+#[tokio::test]
+async fn result_from_another_method_is_rejected() {
+    let mut execution = direct_result(31, json!({"content": {"text": "x"}, "done": true}));
+    execution.using = "run".to_owned();
+    let model = GrpcModelInvoker::new(31, Arc::new(FakeToolExecutor::with_result(execution)));
+    let error = model
+        .invoke(invocation(vec![text_message(Role::User, "hello")]))
+        .await
+        .unwrap_err();
+    assert!(error.contains("expected `chat`"), "{error}");
+}
+
+#[tokio::test]
 async fn model_invoker_forwards_the_observer_to_its_tool_executor() {
-    let executor = Arc::new(FakeToolExecutor::with_result(stream_result(json!({
-        "content": {"text": "completed"},
-        "done": true
-    }))));
+    let executor = Arc::new(FakeToolExecutor::with_result(direct_result(
+        31,
+        json!({"content": {"text": "completed"}, "done": true}),
+    )));
     let model = GrpcModelInvoker::new(31, executor);
     let observer = Arc::new(RecordingObserver::default());
 
@@ -294,23 +380,28 @@ async fn model_invoker_forwards_the_observer_to_its_tool_executor() {
 }
 
 #[tokio::test]
-async fn pending_tool_calls_are_normalized_from_final_collected_result() {
-    let pending_call = json!({
-        "callId": "pending-1",
-        "fnName": "lookup",
-        "fnArguments": r#"{"term":"tin"}"#
-    });
-    let result = json!({
-        "content": {"toolCalls": {"calls": [pending_call.clone()]}},
-        "pendingToolCalls": {"calls": [pending_call]},
-        "requiresToolExecution": true,
-        "done": true
-    });
-    let executor = Arc::new(FakeToolExecutor::with_result(stream_result(result)));
-    let model = GrpcModelInvoker::new(31, executor);
+async fn direct_text_result_drops_reasoning_content_and_usage() {
+    let response = invoke_direct(json!({
+        "content": {"text": "answer"},
+        "reasoningContent": "private chain of thought",
+        "done": true,
+        "usage": {"model": "test-model", "promptTokens": 12, "completionTokens": 3}
+    }))
+    .await
+    .unwrap();
 
-    let response = model
-        .invoke(invocation(vec![text_message(Role::User, "search")]))
+    assert_eq!(
+        response,
+        ModelResponse {
+            content: json!("answer"),
+            tool_calls: Vec::new(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn direct_pending_tool_calls_are_accepted_without_done() {
+    let response = invoke_direct(pending_calls_result(vec![pending_call("pending-1", "tin")]))
         .await
         .unwrap();
 
@@ -326,220 +417,165 @@ async fn pending_tool_calls_are_normalized_from_final_collected_result() {
 }
 
 #[tokio::test]
+async fn direct_text_result_without_done_is_rejected_as_incomplete() {
+    let error = invoke_direct(json!({"content": {"text": "partial"}}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("incomplete"), "{error}");
+}
+
+#[tokio::test]
+async fn direct_result_with_empty_content_object_is_an_empty_answer() {
+    // prost-reflect omits a default oneof value, so an empty text can arrive as `content: {}`.
+    let response = invoke_direct(json!({"content": {}, "done": true}))
+        .await
+        .unwrap();
+    assert_eq!(response.content, json!(""));
+}
+
+#[tokio::test]
 async fn tool_call_envelopes_report_field_specific_errors_for_invalid_shapes() {
     let invalid_results = [
         (
             json!({"content": {"toolCalls": []}, "done": true}),
-            "LLM Worker FinalCollected result is invalid: LLMChatResult toolCalls must be an object",
+            "LLMChatResult toolCalls must be an object",
         ),
         (
             json!({"content": {"text": "answer"}, "pendingToolCalls": [], "done": true}),
-            "LLM Worker FinalCollected result is invalid: LLMChatResult pendingToolCalls must be an object",
+            "LLMChatResult pendingToolCalls must be an object",
         ),
         (
             json!({"content": {"toolCalls": {"calls": [], "extra": true}}, "done": true}),
-            "LLM Worker FinalCollected result is invalid: LLMChatResult toolCalls must contain only calls",
+            "LLMChatResult toolCalls must contain only calls",
         ),
         (
             json!({"content": {"text": "answer"}, "pendingToolCalls": {"calls": [], "extra": true}, "done": true}),
-            "LLM Worker FinalCollected result is invalid: LLMChatResult pendingToolCalls must contain only calls",
+            "LLMChatResult pendingToolCalls must contain only calls",
         ),
     ];
 
     for (result, expected_error) in invalid_results {
-        let executor = Arc::new(FakeToolExecutor::with_result(stream_result(result)));
-        let model = GrpcModelInvoker::new(31, executor);
-        let error = model
-            .invoke(invocation(vec![text_message(Role::User, "hello")]))
-            .await
-            .unwrap_err();
-
-        assert_eq!(error, expected_error);
+        let error = invoke_direct(result).await.unwrap_err();
+        assert_eq!(
+            error,
+            format!("LLM Worker result is invalid: {expected_error} (model job 77)")
+        );
     }
 }
 
 #[tokio::test]
-async fn streams_only_interim_text_and_checks_it_against_the_collected_final() {
-    let execution = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 79,
-        result: None,
-        raw_result: None,
-        chunks: vec![
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "Hello "}, "done": false})),
-            },
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "world"}, "done": false})),
-            },
-            OutputChunk {
-                kind: OutputKind::FinalCollected,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "Hello world"}, "done": true})),
-            },
-        ],
-    };
-    let executor = Arc::new(FakeToolExecutor::with_result(execution));
-    let model = GrpcModelInvoker::new(31, executor);
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let observed_by_callback = observed.clone();
-    let callback: ModelTextDeltaCallback = Arc::new(move |text| {
-        observed_by_callback.lock().unwrap().push(text.to_owned());
-        Ok(())
-    });
+async fn stream_terminal_snapshot_equal_to_the_deltas_is_not_duplicated() {
+    // Shape of the GenAI runner: deltas, a reasoning-only chunk, then the full text with done.
+    let (response, deltas) = invoke_streamed(vec![
+        json!({"content": {"text": "Hello "}}),
+        json!({"reasoningContent": "thinking"}),
+        json!({"content": {"text": "world"}}),
+        json!({
+            "content": {"text": "Hello world"},
+            "reasoningContent": "thinking",
+            "done": true,
+            "usage": {"model": "test-model", "completionTokens": 2}
+        }),
+    ])
+    .await;
 
-    let response = model
-        .invoke_with_text_delta(
-            invocation(vec![text_message(Role::User, "say hello")]),
-            callback,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.content, json!("Hello world"));
-    assert_eq!(observed.lock().unwrap().as_slice(), ["Hello ", "world"]);
+    assert_eq!(response.unwrap().content, json!("Hello world"));
+    assert_eq!(deltas, ["Hello ", "world"]);
 }
 
 #[tokio::test]
-async fn accepts_legacy_terminal_text_as_a_suffix_of_emitted_deltas() {
-    let execution = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 85,
-        result: None,
-        raw_result: None,
-        chunks: vec![
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "☕"}, "done": false})),
-            },
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                // Legacy runners can append an unequal terminal delta with done=true.
-                json: Some(json!({"content": {"text": "☕ is ready"}, "done": true})),
-            },
-            OutputChunk {
-                kind: OutputKind::FinalCollected,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "☕ is ready"}, "done": true})),
-            },
-        ],
-    };
-    let executor = Arc::new(FakeToolExecutor::with_result(execution));
-    let model = GrpcModelInvoker::new(31, executor);
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let observed_by_callback = observed.clone();
-    let callback: ModelTextDeltaCallback = Arc::new(move |text| {
-        observed_by_callback.lock().unwrap().push(text.to_owned());
-        Ok(())
-    });
+async fn stream_terminal_text_that_differs_is_appended_as_the_last_delta() {
+    let (response, deltas) = invoke_streamed(vec![
+        json!({"content": {"text": "☕"}}),
+        json!({"content": {"text": " is ready"}, "done": true}),
+    ])
+    .await;
 
-    let response = model
-        .invoke_with_text_delta(
-            invocation(vec![text_message(Role::User, "say hello")]),
-            callback,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.content, json!("☕ is ready"));
-    assert_eq!(observed.lock().unwrap().as_slice(), ["☕"]);
+    assert_eq!(response.unwrap().content, json!("☕ is ready"));
+    assert_eq!(deltas, ["☕"]);
 }
 
 #[tokio::test]
-async fn live_text_before_a_final_tool_call_is_ephemeral_commentary() {
-    let pending_call = json!({
-        "callId": "search-next",
-        "fnName": "lookup",
-        "fnArguments": r#"{"term":"tea"}"#
-    });
-    let execution = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 86,
-        result: None,
-        raw_result: None,
-        chunks: vec![
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({
-                    "content": {"text": "Searching the catalog..."},
-                    "done": false
-                })),
-            },
-            OutputChunk {
-                kind: OutputKind::FinalCollected,
-                bytes: Vec::new(),
-                json: Some(json!({
-                    "content": {"toolCalls": {"calls": [pending_call.clone()]}},
-                    "pendingToolCalls": {"calls": [pending_call]},
-                    "requiresToolExecution": true,
-                    "done": true
-                })),
-            },
-        ],
-    };
-    let model = GrpcModelInvoker::new(31, Arc::new(FakeToolExecutor::with_result(execution)));
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let observed_by_callback = observed.clone();
-    let callback: ModelTextDeltaCallback = Arc::new(move |text| {
-        observed_by_callback.lock().unwrap().push(text.to_owned());
-        Ok(())
-    });
+async fn stream_done_without_content_uses_the_joined_deltas() {
+    // Shape of the Ollama runner: the done chunk carries only usage.
+    let (response, deltas) = invoke_streamed(vec![
+        json!({"content": {"text": "Hello "}}),
+        json!({"content": {"text": "world"}}),
+        json!({"done": true, "usage": {"promptTokens": 4, "completionTokens": 2}}),
+    ])
+    .await;
 
-    let response = model
-        .invoke_with_text_delta(
-            invocation(vec![text_message(Role::User, "find tea")]),
-            callback,
-        )
-        .await
-        .unwrap();
+    assert_eq!(response.unwrap().content, json!("Hello world"));
+    assert_eq!(deltas, ["Hello ", "world"]);
+}
 
+#[tokio::test]
+async fn stream_with_only_reasoning_and_done_is_an_empty_answer() {
+    let (response, deltas) = invoke_streamed(vec![
+        json!({"reasoningContent": "thinking only"}),
+        json!({"done": true}),
+    ])
+    .await;
+
+    assert_eq!(response.unwrap().content, json!(""));
+    assert!(deltas.is_empty());
+}
+
+#[tokio::test]
+async fn stream_tool_call_before_done_text_returns_only_the_tool_calls() {
+    // GenAI streams commentary, then the tool call chunk (done=false), then the captured text.
+    let (response, deltas) = invoke_streamed(vec![
+        json!({"content": {"text": "Searching the catalog..."}}),
+        pending_calls_result(vec![pending_call("search-next", "tea")]),
+        json!({
+            "content": {"text": "Searching the catalog..."},
+            "reasoningContent": "need a lookup",
+            "done": true
+        }),
+    ])
+    .await;
+
+    let response = response.unwrap();
     assert_eq!(response.content, Value::Null);
+    assert_eq!(response.tool_calls.len(), 1);
     assert_eq!(response.tool_calls[0].call_id, "search-next");
+    assert_eq!(response.tool_calls[0].arguments, json!({"term": "tea"}));
+    assert_eq!(deltas, ["Searching the catalog..."]);
+}
+
+#[tokio::test]
+async fn stream_tool_call_followed_by_empty_done_returns_the_tool_calls() {
+    let (response, deltas) = invoke_streamed(vec![
+        pending_calls_result(vec![
+            pending_call("p-1", "zinc"),
+            pending_call("p-2", "tin"),
+        ]),
+        json!({"done": true}),
+    ])
+    .await;
+
+    let response = response.unwrap();
+    assert_eq!(response.content, Value::Null);
     assert_eq!(
-        observed.lock().unwrap().as_slice(),
-        ["Searching the catalog..."]
+        response
+            .tool_calls
+            .iter()
+            .map(|call| call.call_id.as_str())
+            .collect::<Vec<_>>(),
+        ["p-1", "p-2"]
     );
+    assert!(deltas.is_empty());
 }
 
 #[tokio::test]
 async fn text_delta_and_job_lifecycle_observers_can_be_used_together() {
-    let execution = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 84,
-        result: None,
-        raw_result: None,
-        chunks: vec![
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "answer"}, "done": false})),
-            },
-            OutputChunk {
-                kind: OutputKind::FinalCollected,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "answer"}, "done": true})),
-            },
-        ],
-    };
+    let execution = streamed_result(vec![
+        json!({"content": {"text": "answer"}}),
+        json!({"content": {"text": "answer"}, "done": true}),
+    ]);
     let model = GrpcModelInvoker::new(31, Arc::new(FakeToolExecutor::with_result(execution)));
     let lifecycle = Arc::new(RecordingObserver::default());
-    let deltas = Arc::new(Mutex::new(Vec::new()));
-    let deltas_by_callback = deltas.clone();
-    let callback: ModelTextDeltaCallback = Arc::new(move |text| {
-        deltas_by_callback.lock().unwrap().push(text.to_owned());
-        Ok(())
-    });
+    let (callback, deltas) = recording_callback();
 
     let response = model
         .invoke_with_observer_and_text_delta(
@@ -551,218 +587,96 @@ async fn text_delta_and_job_lifecycle_observers_can_be_used_together() {
         .unwrap();
 
     assert_eq!(response.content, json!("answer"));
-    assert_eq!(lifecycle.job_ids.lock().unwrap().as_slice(), [84]);
+    assert_eq!(lifecycle.job_ids.lock().unwrap().as_slice(), [79]);
     assert_eq!(deltas.lock().unwrap().as_slice(), ["answer"]);
 }
 
 #[tokio::test]
-async fn final_only_text_and_manual_tool_calls_do_not_emit_deltas() {
-    let final_only = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 80,
-        result: None,
-        raw_result: None,
-        chunks: vec![OutputChunk {
-            kind: OutputKind::FinalCollected,
-            bytes: Vec::new(),
-            json: Some(json!({"content": {"text": "final only"}, "done": true})),
-        }],
-    };
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let observed_by_callback = observed.clone();
-    let model = GrpcModelInvoker::new(31, Arc::new(FakeToolExecutor::with_result(final_only)));
-    let callback: ModelTextDeltaCallback = Arc::new(move |text| {
-        observed_by_callback.lock().unwrap().push(text.to_owned());
-        Ok(())
-    });
-    let response = model
-        .invoke_with_text_delta(
-            invocation(vec![text_message(Role::User, "say something")]),
-            callback,
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.content, json!("final only"));
-    assert!(observed.lock().unwrap().is_empty());
-
-    let pending_call = json!({
-        "callId": "pending-2",
-        "fnName": "lookup",
-        "fnArguments": r#"{"term":"zinc"}"#
-    });
-    let tool_result = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 81,
-        result: None,
-        raw_result: None,
-        chunks: vec![
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "captured but terminal"}, "done": true})),
-            },
-            OutputChunk {
-                kind: OutputKind::FinalCollected,
-                bytes: Vec::new(),
-                json: Some(json!({
-                    "content": {"toolCalls": {"calls": [pending_call.clone()]}},
-                    "pendingToolCalls": {"calls": [pending_call]},
-                    "requiresToolExecution": true,
-                    "done": true
-                })),
-            },
-        ],
-    };
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let observed_by_callback = observed.clone();
-    let model = GrpcModelInvoker::new(31, Arc::new(FakeToolExecutor::with_result(tool_result)));
-    let callback: ModelTextDeltaCallback = Arc::new(move |text| {
-        observed_by_callback.lock().unwrap().push(text.to_owned());
-        Ok(())
-    });
-    let response = model
-        .invoke_with_text_delta(
-            invocation(vec![text_message(Role::User, "search")]),
-            callback,
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.content, Value::Null);
-    assert_eq!(response.tool_calls[0].call_id, "pending-2");
-    assert!(observed.lock().unwrap().is_empty());
+async fn stream_without_a_done_chunk_is_an_error() {
+    let (response, _) = invoke_streamed(vec![json!({"content": {"text": "partial"}})]).await;
+    let error = response.unwrap_err();
+    assert!(error.contains("done=true"), "{error}");
 }
 
 #[tokio::test]
-async fn malformed_interim_chunks_and_final_mismatches_fail_closed() {
-    let malformed = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 82,
-        result: None,
-        raw_result: None,
-        chunks: vec![
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({
-                    "content": {"text": "must not escape"},
-                    "done": false,
-                    "futureField": true
-                })),
-            },
-            OutputChunk {
-                kind: OutputKind::FinalCollected,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "must not escape"}, "done": true})),
-            },
-        ],
-    };
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let observed_by_callback = observed.clone();
-    let model = GrpcModelInvoker::new(31, Arc::new(FakeToolExecutor::with_result(malformed)));
-    let callback: ModelTextDeltaCallback = Arc::new(move |text| {
-        observed_by_callback.lock().unwrap().push(text.to_owned());
-        Ok(())
-    });
-    let error = model
-        .invoke_with_text_delta(
-            invocation(vec![text_message(Role::User, "hello")]),
-            callback,
-        )
-        .await
-        .unwrap_err();
-    assert!(error.contains("unsupported field `futureField`"));
-    assert!(observed.lock().unwrap().is_empty());
+async fn stream_with_conflicting_terminal_texts_is_an_error() {
+    let (response, _) = invoke_streamed(vec![
+        json!({"content": {"text": "first"}, "done": true}),
+        json!({"content": {"text": "second"}, "done": true}),
+    ])
+    .await;
+    let error = response.unwrap_err();
+    assert!(error.contains("terminal text"), "{error}");
+}
 
-    let mismatch = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 83,
-        result: None,
-        raw_result: None,
-        chunks: vec![
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "partial"}, "done": false})),
-            },
-            OutputChunk {
-                kind: OutputKind::FinalCollected,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "different"}, "done": true})),
-            },
-        ],
-    };
-    let model = GrpcModelInvoker::new(31, Arc::new(FakeToolExecutor::with_result(mismatch)));
-    let callback: ModelTextDeltaCallback = Arc::new(|_| Ok(()));
+#[tokio::test]
+async fn stream_with_image_content_is_an_error() {
+    let (response, _) = invoke_streamed(vec![json!({
+        "content": {"image": {"contentType": "image/png", "source": {"base64": "aGVsbG8="}}},
+        "done": true
+    })])
+    .await;
+    let error = response.unwrap_err();
+    assert!(error.contains("image"), "{error}");
+}
+
+#[tokio::test]
+async fn stream_with_duplicate_tool_call_ids_across_chunks_is_an_error() {
+    let (response, _) = invoke_streamed(vec![
+        pending_calls_result(vec![pending_call("same", "a")]),
+        pending_calls_result(vec![pending_call("same", "b")]),
+        json!({"done": true}),
+    ])
+    .await;
+    let error = response.unwrap_err();
+    assert!(error.contains("duplicate tool call ID"), "{error}");
+}
+
+#[tokio::test]
+async fn stream_final_collected_chunk_is_rejected() {
+    let mut execution = streamed_result(vec![json!({"content": {"text": "a"}, "done": true})]);
+    execution.chunks[0].kind = OutputKind::FinalCollected;
+    let model = GrpcModelInvoker::new(31, Arc::new(FakeToolExecutor::with_result(execution)));
+    let (callback, _) = recording_callback();
     let error = model
-        .invoke_with_text_delta(
-            invocation(vec![text_message(Role::User, "hello")]),
-            callback,
-        )
+        .invoke_with_text_delta(invocation(vec![text_message(Role::User, "a")]), callback)
         .await
         .unwrap_err();
-    assert!(error.contains("do not match the FinalCollected text"));
+    assert!(error.contains("FinalCollected"), "{error}");
+}
+
+#[tokio::test]
+async fn malformed_interim_chunk_fails_closed_before_any_delta() {
+    let (response, deltas) = invoke_streamed(vec![
+        json!({"content": {"text": "must not escape"}, "futureField": true}),
+        json!({"content": {"text": "must not escape"}, "done": true}),
+    ])
+    .await;
+    let error = response.unwrap_err();
+    assert!(error.contains("unsupported field `futureField`"), "{error}");
+    assert!(deltas.is_empty());
 }
 
 #[tokio::test]
 async fn malformed_data_after_live_text_fails_without_completing_the_model_response() {
-    let execution = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 87,
-        result: None,
-        raw_result: None,
-        chunks: vec![
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "partial"}, "done": false})),
-            },
-            OutputChunk {
-                kind: OutputKind::Data,
-                bytes: Vec::new(),
-                json: Some(json!({
-                    "content": {"text": "must not complete"},
-                    "done": false,
-                    "futureField": true
-                })),
-            },
-            OutputChunk {
-                kind: OutputKind::FinalCollected,
-                bytes: Vec::new(),
-                json: Some(json!({"content": {"text": "must not complete"}, "done": true})),
-            },
-        ],
-    };
-    let model = GrpcModelInvoker::new(31, Arc::new(FakeToolExecutor::with_result(execution)));
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let observed_by_callback = observed.clone();
-    let callback: ModelTextDeltaCallback = Arc::new(move |text| {
-        observed_by_callback.lock().unwrap().push(text.to_owned());
-        Ok(())
-    });
+    let (response, deltas) = invoke_streamed(vec![
+        json!({"content": {"text": "partial"}}),
+        json!({"content": {"text": "must not complete"}, "futureField": true}),
+        json!({"content": {"text": "partial"}, "done": true}),
+    ])
+    .await;
 
-    let error = model
-        .invoke_with_text_delta(
-            invocation(vec![text_message(Role::User, "continue")]),
-            callback,
-        )
-        .await
-        .unwrap_err();
-
-    assert!(error.contains("unsupported field `futureField`"));
-    assert_eq!(observed.lock().unwrap().as_slice(), ["partial"]);
+    let error = response.unwrap_err();
+    assert!(error.contains("unsupported field `futureField`"), "{error}");
+    assert_eq!(deltas, ["partial"]);
 }
 
 #[tokio::test]
 async fn invalid_execution_directives_and_tool_arguments_fail_before_enqueue() {
-    let executor = Arc::new(FakeToolExecutor::with_result(stream_result(json!({
-        "content": {"text": "unused"},
-        "done": true
-    }))));
+    let executor = Arc::new(FakeToolExecutor::with_result(direct_result(
+        31,
+        json!({"content": {"text": "unused"}, "done": true}),
+    )));
     let model = GrpcModelInvoker::new(31, executor.clone());
 
     let mut directive = text_message(Role::User, "hello");
@@ -802,48 +716,26 @@ async fn invalid_execution_directives_and_tool_arguments_fail_before_enqueue() {
 }
 
 #[tokio::test]
-async fn malformed_pending_arguments_and_missing_final_stream_chunk_are_errors() {
-    let malformed_pending = json!({
-        "content": {"toolCalls": {"calls": [{
-            "callId": "bad-pending",
-            "fnName": "lookup",
-            "fnArguments": "{broken"
-        }]}},
-        "pendingToolCalls": {"calls": [{
-            "callId": "bad-pending",
-            "fnName": "lookup",
-            "fnArguments": "{broken"
-        }]},
-        "requiresToolExecution": true,
-        "done": true
+async fn malformed_pending_arguments_are_errors() {
+    let malformed = json!({
+        "callId": "bad-pending",
+        "fnName": "lookup",
+        "fnArguments": "{broken"
     });
-    let executor = Arc::new(FakeToolExecutor::with_result(stream_result(
-        malformed_pending,
-    )));
-    let model = GrpcModelInvoker::new(31, executor);
-    let error = model
-        .invoke(invocation(vec![text_message(Role::User, "search")]))
+    let error = invoke_direct(pending_calls_result(vec![malformed]))
         .await
         .unwrap_err();
-    assert!(error.contains("fnArguments"));
+    assert!(error.contains("fnArguments"), "{error}");
+}
 
-    let data_only = ToolExecutionResult {
-        worker_id: 31,
-        using: "run".to_owned(),
-        job_id: 78,
-        result: None,
-        raw_result: None,
-        chunks: vec![OutputChunk {
-            kind: OutputKind::Data,
-            bytes: Vec::new(),
-            json: Some(json!({"content": {"text": "partial"}, "done": false})),
-        }],
-    };
-    let executor = Arc::new(FakeToolExecutor::with_result(data_only));
-    let model = GrpcModelInvoker::new(31, executor);
-    let error = model
-        .invoke(invocation(vec![text_message(Role::User, "say something")]))
-        .await
-        .unwrap_err();
-    assert!(error.contains("FinalCollected"));
+#[tokio::test]
+async fn non_string_reasoning_content_is_rejected() {
+    let error = invoke_direct(json!({
+        "content": {"text": "answer"},
+        "reasoningContent": {"unexpected": true},
+        "done": true
+    }))
+    .await
+    .unwrap_err();
+    assert!(error.contains("reasoningContent"), "{error}");
 }

@@ -455,7 +455,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
         &self,
         request: tonic::Request<JobRequest>,
     ) -> Result<tonic::Response<CreateJobResponse>, tonic::Status> {
-        let _span = Self::trace_request("job", "create", &super::without_metadata(&request));
+        let _span = Self::trace_request("job", "create", &request);
         let (metadata, _extensions, req) = request.into_parts();
         let metadata = Arc::new(job_metadata(metadata));
         self.validate_create(&req)?;
@@ -570,11 +570,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
         &self,
         request: tonic::Request<JobRequest>,
     ) -> Result<tonic::Response<Self::EnqueueForResultStream>, tonic::Status> {
-        let _span = Self::trace_request(
-            "job",
-            "enqueue_for_result",
-            &super::without_metadata(&request),
-        );
+        let _span = Self::trace_request("job", "enqueue_for_result", &request);
         let (metadata, _, req) = request.into_parts();
         let metadata = Arc::new(job_metadata(metadata));
         self.validate_create(&req)?;
@@ -645,7 +641,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
         &self,
         request: tonic::Request<JobRequest>,
     ) -> Result<tonic::Response<Self::EnqueueForStreamStream>, tonic::Status> {
-        let _span = Self::trace_request("job", "create", &super::without_metadata(&request));
+        let _span = Self::trace_request("job", "create", &request);
         let (metadata, _, req) = request.into_parts();
         let metadata = Arc::new(job_metadata(metadata));
         self.validate_create(&req)?;
@@ -982,7 +978,7 @@ impl<T: JobGrpc + RequestValidator + Tracing + Send + Debug + Sync + 'static> Jo
         &self,
         request: tonic::Request<JobId>,
     ) -> Result<tonic::Response<SuccessResponse>, tonic::Status> {
-        let _s = Self::trace_request("job", "delete", &super::without_metadata(&request));
+        let _s = Self::trace_request("job", "delete", &request);
         let req = request.get_ref();
         match self.app().delete_job(req).await {
             Ok(r) => Ok(Response::new(SuccessResponse { is_success: r })),

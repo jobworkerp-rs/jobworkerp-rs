@@ -727,7 +727,7 @@ mod stream_settlement_tests {
         })
     }
 
-    const DELAY_MS: u64 = 300;
+    const DELAY_MS: u64 = 30;
 
     fn delayed(
         stream: BoxStream<'static, ResultOutputItem>,
@@ -740,9 +740,8 @@ mod stream_settlement_tests {
             .boxed()
     }
 
-    fn duration_of(stored: &Option<JobResultData>) -> i64 {
-        let data = stored.as_ref().expect("stored result");
-        data.end_time - data.start_time
+    fn end_time_of(stored: &Option<JobResultData>) -> i64 {
+        stored.as_ref().expect("stored result").end_time
     }
 
     #[test]
@@ -756,6 +755,7 @@ mod stream_settlement_tests {
                 (StreamingType::Internal, failing_stream),
             ];
             for (streaming_type, stream) in cases {
+                let before_stream = command_utils::util::datetime::now_millis();
                 let stored = process_and_wait(
                     app.clone(),
                     stream_started(streaming_type),
@@ -763,7 +763,7 @@ mod stream_settlement_tests {
                 )
                 .await?;
                 assert!(
-                    duration_of(&stored) >= DELAY_MS as i64,
+                    end_time_of(&stored) >= before_stream + DELAY_MS as i64,
                     "{streaming_type:?}: {stored:?}"
                 );
                 assert_eq!(stored.unwrap().start_time, 10);

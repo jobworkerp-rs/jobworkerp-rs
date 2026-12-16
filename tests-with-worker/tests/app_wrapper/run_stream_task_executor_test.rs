@@ -68,8 +68,8 @@ async fn create_command_worker_with_response_type(
 #[test]
 fn test_listen_stream_rejects_non_broadcast_worker() -> Result<()> {
     TEST_RUNTIME.block_on(async {
+        // No job runs, so no worker process is started.
         let app_module = Arc::new(app::module::test::create_hybrid_test_app().await?);
-        let worker_handle = start_test_worker(app_module.clone()).await?;
 
         // Create a worker with broadcast_results=false
         let worker_name = "test-non-broadcast-worker";
@@ -113,7 +113,6 @@ fn test_listen_stream_rejects_non_broadcast_worker() -> Result<()> {
         );
 
         eprintln!("test_listen_stream_rejects_non_broadcast_worker passed");
-        worker_handle.shutdown().await;
         Ok(())
     })
 }
@@ -138,10 +137,6 @@ fn test_listen_stream_receives_job_results() -> Result<()> {
             "Created worker '{}' with broadcast_results=true, response_type=NoResult: {:?}",
             worker_name, worker_id
         );
-
-        // Wait for worker to pick up the new worker definition
-        eprintln!("Waiting for worker registration to propagate (2s)...");
-        tokio::time::sleep(Duration::from_secs(2)).await;
 
         let job_executors = Arc::new(JobExecutorWrapper::new(app_module.clone()));
 
@@ -398,8 +393,8 @@ fn test_listen_stream_streaming_results() -> Result<()> {
 #[test]
 fn test_listen_stream_allows_broadcast_worker() -> Result<()> {
     TEST_RUNTIME.block_on(async {
+        // No job runs, so no worker process is started.
         let app_module = Arc::new(app::module::test::create_hybrid_test_app().await?);
-        let worker_handle = start_test_worker(app_module.clone()).await?;
 
         // Create a worker with broadcast_results=true
         let worker_name = "test-broadcast-worker";
@@ -419,7 +414,7 @@ fn test_listen_stream_allows_broadcast_worker() -> Result<()> {
                 &job_id,
                 Some(&worker_id),
                 None,
-                Some(500), // 500ms timeout
+                Some(100),
                 true,
                 DEFAULT_METHOD_NAME,
             )
@@ -445,7 +440,6 @@ fn test_listen_stream_allows_broadcast_worker() -> Result<()> {
         }
 
         eprintln!("test_listen_stream_allows_broadcast_worker passed");
-        worker_handle.shutdown().await;
         Ok(())
     })
 }

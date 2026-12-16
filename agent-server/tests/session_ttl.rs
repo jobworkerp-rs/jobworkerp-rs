@@ -16,7 +16,7 @@ use agent_server::{
     chat::{
         ChatConfig, ChatOrchestrator, ChatToolRegistry, ModelInvocation, ModelInvoker,
         ModelResponse, RegisteredTool, RegistryError, ToolCall, WorkerError, WorkerExecutor,
-        WorkerJob, WorkerWaitError,
+        WorkerJob, WorkerOutput, WorkerWaitError,
     },
     http::{
         ApprovalDecision, CancelRequest, ChatContent, ChatMessage, ChatRequest, ChatStatus,
@@ -177,13 +177,16 @@ impl WorkerExecutor for TestWorkers {
         Ok(json!({"published": true}))
     }
 
-    async fn wait_with_ownership(&self, job_id: &str) -> Result<Value, WorkerWaitError> {
+    async fn wait_with_ownership(&self, job_id: &str) -> Result<WorkerOutput, WorkerWaitError> {
         if self.uncertain_next_wait.swap(false, Ordering::SeqCst) {
             return Err(WorkerWaitError::Uncertain(WorkerError(
                 "result stream was interrupted".to_owned(),
             )));
         }
-        self.wait(job_id).await.map_err(WorkerWaitError::Terminal)
+        self.wait(job_id)
+            .await
+            .map(WorkerOutput::from)
+            .map_err(WorkerWaitError::Terminal)
     }
 
     async fn cancel(&self, job_id: &str) -> Result<(), WorkerError> {

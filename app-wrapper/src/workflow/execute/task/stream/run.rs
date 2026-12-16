@@ -216,6 +216,7 @@ impl StreamTaskExecutorTrait<'_> for RunStreamTaskExecutor {
                 &job_executor_wrapper,
                 &event_tx,
                 prep.running_job_guard,
+                job_timeout(prep.handle.timeout_sec),
             )
             .await;
 
@@ -680,7 +681,9 @@ async fn child_job_gate_error(
     )
 }
 
-/// Process stream: forward events to channel and collect output
+/// Process stream: forward events to channel and collect output.
+///
+/// `item_timeout` bounds the wait for each stream item; `None` waits forever.
 async fn process_stream(
     mut stream: ResultItemStream,
     job_id: i64,
@@ -690,6 +693,7 @@ async fn process_stream(
         Result<WorkflowStreamEvent, Box<workflow::Error>>,
     >,
     running_job_guard: RunningJobGuard,
+    item_timeout: Option<Duration>,
 ) -> Result<serde_json::Value> {
     use app::app::job::execute::UseJobExecutor;
     use futures::StreamExt;
@@ -699,12 +703,12 @@ async fn process_stream(
     let mut all_data_chunks: Vec<Vec<u8>> = Vec::new();
     let mut end_trailer = None;
 
-    // Bound the wait for each stream item by the job timeout, if any.
-    let item_timeout = job_timeout(handle.timeout_sec);
-
-    let stream_finished = loop {
+    // `Some(waited)` when the stream went idle for longer than `item_timeout`.
+    let idle_timeout = loop {
         let next = match item_timeout {
-            Some(item_timeout) => tokio::time::timeout(item_timeout, stream.next()).await,
+            Some(item_timeout) => tokio::time::timeout(item_timeout, stream.next())
+                .await
+                .map_err(|_| item_timeout),
             None => Ok(stream.next().await),
         };
         match next {
@@ -727,7 +731,7 @@ async fn process_stream(
                     Some(Item::End(trailer)) => {
                         tracing::debug!("Stream ended for job {}", job_id);
                         end_trailer = Some(trailer);
-                        break true;
+                        break None;
                     }
                     Some(Item::FinalCollected(data)) => {
                         // Use FinalCollected as the authoritative task output
@@ -739,26 +743,24 @@ async fn process_stream(
             Ok(None) => {
                 // Stream ended without End message
                 tracing::debug!("Stream closed without End message for job {}", job_id);
-                break true;
+                break None;
             }
-            Err(_) => {
-                // Timeout waiting for next item
+            Err(waited) => {
                 tracing::warn!(
-                    "Timeout waiting for stream item for job {} ({}s), ending stream processing",
+                    "Timeout waiting for stream item for job {} ({:?}), ending stream processing",
                     job_id,
-                    handle.timeout_sec
+                    waited
                 );
-                break false;
+                break Some(waited);
             }
         }
     };
 
     // Only a finished stream proves the job ended; after an idle timeout the
     // job may still be running, so leave it registered for cancellation.
-    if !stream_finished {
+    if let Some(waited) = idle_timeout {
         return Err(JobWorkerError::TimeoutError(format!(
-            "no stream item from job {job_id} within {}s",
-            handle.timeout_sec
+            "no stream item from job {job_id} within {waited:?}"
         )))
         .context(ChildJobStage::Wait);
     }
@@ -1069,9 +1071,18 @@ mod tests {
             // A stream that never yields stands for a child that stopped sending.
             let silent = futures::StreamExt::boxed(futures::stream::pending());
 
-            let error = process_stream(silent, 1, &handle, &job_executor_wrapper, &event_tx, guard)
-                .await
-                .unwrap_err();
+            let error = process_stream(
+                silent,
+                1,
+                &handle,
+                &job_executor_wrapper,
+                &event_tx,
+                guard,
+                Some(Duration::from_millis(50)),
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("within 50ms"), "{error:#}");
             let error =
                 child_job::to_workflow_error(error, StandardErrorType::Runtime, "failed", None);
             assert_eq!(error.type_.0, StandardErrorType::Timeout.uri(), "{error:?}");
@@ -1115,8 +1126,16 @@ mod tests {
                 proto::stream_error::normal_end_item(HashMap::new()),
             ]));
 
-            let result =
-                process_stream(stream, 2, &handle, &job_executor_wrapper, &event_tx, guard).await;
+            let result = process_stream(
+                stream,
+                2,
+                &handle,
+                &job_executor_wrapper,
+                &event_tx,
+                guard,
+                None,
+            )
+            .await;
             let error = result.expect_err("a failed collection must not become an empty output");
             assert!(
                 format!("{error:#}").contains("collect"),

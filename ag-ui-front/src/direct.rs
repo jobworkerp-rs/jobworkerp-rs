@@ -1183,7 +1183,7 @@ mod tests {
             );
             let mut concurrent = std::pin::pin!(runs.cancel(app.job_app.as_ref(), run_id));
             let waiting =
-                tokio::time::timeout(std::time::Duration::from_millis(300), concurrent.as_mut())
+                tokio::time::timeout(std::time::Duration::from_millis(100), concurrent.as_mut())
                     .await;
             assert!(
                 waiting.is_err(),

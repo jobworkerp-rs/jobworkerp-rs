@@ -34,7 +34,7 @@ const MIB: u64 = 1024 * 1024;
 /// Collects the static host description once, at registration.
 pub async fn collect_host_info(labels: &BTreeMap<String, String>) -> HostInfo {
     let (gpus, system_info) = tokio::join!(
-        detect_gpus("nvidia-smi"),
+        detect_gpus("nvidia-smi", NVIDIA_SMI_TIMEOUT),
         tokio::task::spawn_blocking(collect_system_info)
     );
     HostInfo {
@@ -197,21 +197,27 @@ enum NvidiaSmiOutcome {
     /// The tool ran and exited non-zero, as an old driver does for an
     /// unknown field.
     Failed,
-    /// The tool is missing or hung; asking again would fail the same way.
+    /// The tool is missing; asking again would fail the same way.
     Unavailable,
+    /// The tool hung, and the shared deadline has passed.
+    TimedOut,
 }
 
 /// Lists NVIDIA GPUs through `program` (nvidia-smi). Any failure means no
 /// GPU to report: most hosts have none, and the driver tool is optional.
-async fn detect_gpus(program: &str) -> Vec<GpuInfo> {
+async fn detect_gpus(program: &str, timeout: Duration) -> Vec<GpuInfo> {
     // One deadline for both queries keeps the registration delay bounded by
-    // NVIDIA_SMI_TIMEOUT even when the first query fails slowly.
-    let deadline = tokio::time::Instant::now() + NVIDIA_SMI_TIMEOUT;
+    // `timeout` even when the first query fails slowly.
+    let deadline = tokio::time::Instant::now() + timeout;
     for query in [GpuQuery::Current, GpuQuery::Legacy] {
         match query_nvidia_smi(program, query, deadline).await {
             NvidiaSmiOutcome::Output(output) => return parse_nvidia_smi(&output, query),
             NvidiaSmiOutcome::Failed => continue,
             NvidiaSmiOutcome::Unavailable => break,
+            NvidiaSmiOutcome::TimedOut => {
+                tracing::warn!("{program} did not answer within {timeout:?}");
+                break;
+            }
         }
     }
     Vec::new()
@@ -238,10 +244,7 @@ async fn query_nvidia_smi(
             tracing::debug!("{program} is not available: {e}");
             NvidiaSmiOutcome::Unavailable
         }
-        Err(_) => {
-            tracing::warn!("{program} did not answer within {NVIDIA_SMI_TIMEOUT:?}");
-            NvidiaSmiOutcome::Unavailable
-        }
+        Err(_) => NvidiaSmiOutcome::TimedOut,
     }
 }
 
@@ -439,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn no_gpu_is_reported_without_nvidia_smi() {
         assert!(
-            detect_gpus("jobworkerp-test-no-such-nvidia-smi")
+            detect_gpus("jobworkerp-test-no-such-nvidia-smi", NVIDIA_SMI_TIMEOUT)
                 .await
                 .is_empty()
         );
@@ -481,7 +484,7 @@ mod tests {
                 "echo '24564, 8.9, 570.86.15, NVIDIA GeForce RTX 4090'",
             );
             assert_eq!(
-                detect_gpus(&program).await,
+                detect_gpus(&program, NVIDIA_SMI_TIMEOUT).await,
                 vec![gpu(
                     "NVIDIA GeForce RTX 4090",
                     Some(24564),
@@ -503,7 +506,7 @@ mod tests {
                  echo '8192, NVIDIA GeForce GTX 1080'",
             );
             assert_eq!(
-                detect_gpus(&program).await,
+                detect_gpus(&program, NVIDIA_SMI_TIMEOUT).await,
                 vec![gpu("NVIDIA GeForce GTX 1080", Some(8192), None, None)]
             );
             assert_eq!(
@@ -515,19 +518,20 @@ mod tests {
         #[tokio::test]
         async fn the_fallback_query_gets_only_the_time_the_first_one_left() {
             let dir = tempfile::tempdir().expect("create temp dir");
-            // Each query alone fits in NVIDIA_SMI_TIMEOUT; both together do not.
+            let timeout = std::time::Duration::from_secs(1);
+            // Each query alone fits in the timeout; both together do not.
             let program = fake_nvidia_smi(
                 dir.path(),
-                "sleep 3\n\
+                "sleep 0.8\n\
                  case \"$1\" in *compute_cap*) exit 2;; esac\n\
                  echo '8192, NVIDIA GeForce GTX 1080'",
             );
             let started = std::time::Instant::now();
-            assert!(detect_gpus(&program).await.is_empty());
-            // Well under the 6 s two full queries would take, with room for
+            assert!(detect_gpus(&program, timeout).await.is_empty());
+            // Under the 1.6 s two full queries would take, with room for
             // process start-up and kill on a loaded machine.
             assert!(
-                started.elapsed() < NVIDIA_SMI_TIMEOUT + std::time::Duration::from_secs(1),
+                started.elapsed() < timeout + std::time::Duration::from_millis(400),
                 "took {:?}",
                 started.elapsed()
             );
@@ -537,7 +541,7 @@ mod tests {
         async fn no_gpu_is_reported_when_both_queries_fail() {
             let dir = tempfile::tempdir().expect("create temp dir");
             let program = fake_nvidia_smi(dir.path(), "exit 9");
-            assert!(detect_gpus(&program).await.is_empty());
+            assert!(detect_gpus(&program, NVIDIA_SMI_TIMEOUT).await.is_empty());
             assert_eq!(
                 recorded_queries(dir.path()),
                 [GpuQuery::Current.arg(), GpuQuery::Legacy.arg()]

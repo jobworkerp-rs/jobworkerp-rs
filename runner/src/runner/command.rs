@@ -237,6 +237,7 @@ pub struct CommandRunnerImpl {
     /// worker before `run_stream`.
     feed_receiver: Option<mpsc::Receiver<FeedData>>,
     default_stream_timeout_ms: Option<u64>,
+    session_timings: session::SessionTimings,
 }
 impl Default for CommandRunnerImpl {
     fn default() -> Self {
@@ -303,6 +304,7 @@ impl CommandRunnerImpl {
             cancel_helper: None, // Explicitly None
             feed_receiver: None,
             default_stream_timeout_ms: None,
+            session_timings: session::SessionTimings::default(),
         }
     }
 
@@ -314,7 +316,14 @@ impl CommandRunnerImpl {
             cancel_helper: Some(cancel_helper), // Explicitly Some
             feed_receiver: None,
             default_stream_timeout_ms: None,
+            session_timings: session::SessionTimings::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_session_timings(mut self, timings: session::SessionTimings) -> Self {
+        self.session_timings = timings;
+        self
     }
 
     /// Unified token acquisition method
@@ -1349,6 +1358,7 @@ impl CommandRunnerImpl {
             feed,
             cancel,
             timeout,
+            self.session_timings,
         )?;
         Ok(result::into_result_items(events, report, metadata))
     }
@@ -1889,7 +1899,7 @@ mod tests {
             command: "/bin/bash".to_string(),
             args: vec![
                 "-c".to_string(),
-                "echo 'Line 1'; sleep 0.5; echo 'Line 2'; sleep 0.5; echo 'Line 3'".to_string(),
+                "echo 'Line 1'; sleep 0.1; echo 'Line 2'; sleep 0.1; echo 'Line 3'".to_string(),
             ],
             with_memory_monitoring: true,
             treat_nonzero_as_error: false,
@@ -2028,7 +2038,8 @@ mod tests {
 
         let arg = CommandArgs {
             command: "/bin/sleep".to_string(),
-            args: vec!["2".to_string()], // Sleep for 2 seconds
+            // Still running when runner2 is cancelled below
+            args: vec!["0.3".to_string()],
             with_memory_monitoring: false,
             treat_nonzero_as_error: false,
             success_exit_codes: vec![],

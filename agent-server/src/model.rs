@@ -11,12 +11,13 @@ use crate::grpc::{
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
-const LLM_RUN_METHOD: &str = "run";
+/// The LLM runner method used for multi-turn chat with client-side (manual) tool calls.
+const LLM_CHAT_METHOD: &str = "chat";
 
 /// Receives one validated text delta synchronously; implementations should enqueue without waiting.
 pub type ModelTextDeltaCallback = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync + 'static>;
 
-/// Invokes the `run` method on one request-selected LLM Worker using manual tool mode.
+/// Invokes the `chat` method on one request-selected LLM Worker using manual tool mode.
 pub struct GrpcModelInvoker {
     executor: Arc<dyn ToolExecutor>,
 }
@@ -40,9 +41,10 @@ impl GrpcModelInvoker {
         let arguments = to_runner_arguments(&invocation)?;
         let tool_invocation = ToolInvocation {
             worker_id: invocation.llm_worker_id,
-            using: Some(LLM_RUN_METHOD.to_owned()),
+            using: Some(LLM_CHAT_METHOD.to_owned()),
             arguments,
-            stream: true,
+            // Streaming is only worth its per-chunk cost when someone consumes live text.
+            stream: text_delta_callback.is_some(),
         };
         let emitted_text = Arc::new(Mutex::new(String::new()));
         let chunk_observer: Option<StreamChunkObserver> =
@@ -69,7 +71,9 @@ impl GrpcModelInvoker {
             self.executor.execute(tool_invocation).await
         }
         .map_err(|error| format!("LLM Worker execution failed: {error:#}"))?;
-        let response = response_from_execution(execution, invocation.llm_worker_id)?;
+        let job_id = execution.job_id;
+        let response = response_from_execution(execution, invocation.llm_worker_id)
+            .map_err(|error| format!("{error} (model job {job_id})"))?;
         if text_delta_callback.is_some() {
             verify_emitted_text(&response, &emitted_text)?;
         }
@@ -456,7 +460,7 @@ fn text_delta_from_chunk(chunk: &OutputChunk) -> Result<Option<String>, String> 
         .json
         .as_ref()
         .ok_or_else(|| "LLM Worker DATA chunk did not decode to JSON".to_owned())?;
-    let parsed = parse_chat_result(data, false)?;
+    let parsed = parse_chat_result(data)?;
     if parsed.done || !parsed.response.tool_calls.is_empty() {
         return Ok(None);
     }
@@ -475,7 +479,7 @@ fn verify_emitted_text(
     let emitted_text = emitted_text
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A provider may only send a FinalCollected result. In that case there is nothing to compare.
+    // A provider may send its whole answer in the done chunk. Then there is nothing to compare.
     if emitted_text.is_empty() {
         return Ok(());
     }
@@ -483,11 +487,12 @@ fn verify_emitted_text(
     if !response.tool_calls.is_empty() {
         return Ok(());
     }
-    let final_text = response.content.as_str().ok_or_else(|| {
-        "streamed LLM text deltas do not match the FinalCollected text".to_owned()
-    })?;
+    let final_text = response
+        .content
+        .as_str()
+        .ok_or_else(|| "streamed LLM text deltas do not match the final text".to_owned())?;
     if !final_text.starts_with(emitted_text.as_str()) {
-        return Err("streamed LLM text deltas do not match the FinalCollected text".to_owned());
+        return Err("streamed LLM text deltas do not match the final text".to_owned());
     }
     Ok(())
 }
@@ -502,9 +507,9 @@ fn response_from_execution(
             execution.worker_id
         ));
     }
-    if execution.using != LLM_RUN_METHOD {
+    if execution.using != LLM_CHAT_METHOD {
         return Err(format!(
-            "LLM Worker result used method `{}`, expected `{LLM_RUN_METHOD}`",
+            "LLM Worker result used method `{}`, expected `{LLM_CHAT_METHOD}`",
             execution.using
         ));
     }
@@ -517,46 +522,103 @@ fn response_from_execution(
         if !execution.chunks.is_empty() {
             return Err("LLM Worker returned both a direct result and stream chunks".to_owned());
         }
-        return parse_chat_result(&result, true).map(|parsed| parsed.response);
+        return response_from_direct_result(&result);
     }
     if execution.raw_result.is_some() {
         return Err("LLM Worker returned raw result bytes without decoded JSON".to_owned());
     }
+    merge_stream_chunks(&execution.chunks)
+}
 
-    let mut final_result = None;
-    let mut saw_final_collected = false;
-    for (index, chunk) in execution.chunks.iter().enumerate() {
+fn response_from_direct_result(result: &Value) -> Result<ModelResponse, String> {
+    let parsed = parse_chat_result(result)
+        .map_err(|error| format!("LLM Worker result is invalid: {error}"))?;
+    // The runner hands manual tool calls back with done=false; any other result must be final.
+    if !parsed.done && parsed.response.tool_calls.is_empty() {
+        return Err("LLM Worker result is incomplete: done=false without tool calls".to_owned());
+    }
+    Ok(with_empty_text_answer(parsed.response))
+}
+
+/// Builds the final response from the DATA chunks of EnqueueForStream, which never sends a
+/// FinalCollected item. The rules follow the LLM runner's own stream collector: text from
+/// done=false chunks is joined; a done=true text equal to the joined text is a snapshot, any
+/// other done=true text is the last delta; tool calls take precedence over text.
+fn merge_stream_chunks(chunks: &[OutputChunk]) -> Result<ModelResponse, String> {
+    let mut joined_text = String::new();
+    let mut terminal_text: Option<String> = None;
+    let mut conflicting_terminal_text = false;
+    let mut saw_done = false;
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut seen_call_ids = std::collections::HashSet::new();
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        if chunk.kind != OutputKind::Data {
+            return Err(format!(
+                "LLM Worker stream chunk {index} is a FinalCollected item, which a chat stream does not send"
+            ));
+        }
         let data = chunk
             .json
             .as_ref()
             .ok_or_else(|| format!("LLM Worker stream chunk {index} did not decode to JSON"))?;
-        match &chunk.kind {
-            OutputKind::Data => {
-                if saw_final_collected {
-                    return Err(format!(
-                        "LLM Worker stream contained a DATA chunk after FinalCollected at chunk {index}"
-                    ));
-                }
-                parse_chat_result(data, false).map_err(|error| {
-                    format!("LLM Worker DATA chunk {index} is invalid: {error}")
-                })?;
-            }
-            OutputKind::FinalCollected => {
-                if saw_final_collected {
-                    return Err(
-                        "LLM Worker stream contained more than one FinalCollected chunk".to_owned(),
-                    );
-                }
-                saw_final_collected = true;
-                final_result = Some(parse_chat_result(data, true).map_err(|error| {
-                    format!("LLM Worker FinalCollected result is invalid: {error}")
-                })?);
+        let parsed = parse_chat_result(data)
+            .map_err(|error| format!("LLM Worker DATA chunk {index} is invalid: {error}"))?;
+        saw_done |= parsed.done;
+        match parsed.response.content {
+            Value::Null => {}
+            Value::String(text) if parsed.done => match &terminal_text {
+                Some(previous) => conflicting_terminal_text |= previous != &text,
+                None => terminal_text = Some(text),
+            },
+            Value::String(text) => joined_text.push_str(&text),
+            _ => {
+                return Err(format!(
+                    "LLM Worker stream chunk {index} contains image content, which cannot be merged"
+                ));
             }
         }
+        for call in parsed.response.tool_calls {
+            if !seen_call_ids.insert(call.call_id.clone()) {
+                return Err(format!(
+                    "LLM Worker stream contains duplicate tool call ID `{}`",
+                    call.call_id
+                ));
+            }
+            tool_calls.push(call);
+        }
     }
-    final_result
-        .map(|result| result.response)
-        .ok_or_else(|| "LLM Worker stream ended without a FinalCollected result".to_owned())
+
+    if !saw_done {
+        return Err("LLM Worker stream ended without a done=true chunk".to_owned());
+    }
+    if !tool_calls.is_empty() {
+        return Ok(ModelResponse {
+            content: Value::Null,
+            tool_calls,
+        });
+    }
+    if conflicting_terminal_text {
+        return Err("LLM Worker stream contains conflicting terminal text snapshots".to_owned());
+    }
+    let text = match terminal_text {
+        Some(terminal) if terminal == joined_text => terminal,
+        Some(terminal) => joined_text + &terminal,
+        None => joined_text,
+    };
+    Ok(ModelResponse {
+        content: Value::String(text),
+        tool_calls,
+    })
+}
+
+/// A finished answer without content (an empty text is omitted from the JSON) is an empty text,
+/// so callers never see a completed turn with neither text nor tool calls.
+fn with_empty_text_answer(mut response: ModelResponse) -> ModelResponse {
+    if response.content.is_null() && response.tool_calls.is_empty() {
+        response.content = Value::String(String::new());
+    }
+    response
 }
 
 struct ParsedChatResult {
@@ -570,7 +632,7 @@ enum ResultContent {
     ToolCalls(Vec<ToolCall>),
 }
 
-fn parse_chat_result(value: &Value, require_done: bool) -> Result<ParsedChatResult, String> {
+fn parse_chat_result(value: &Value) -> Result<ParsedChatResult, String> {
     let result = value
         .as_object()
         .ok_or_else(|| "LLMChatResult must be a JSON object".to_owned())?;
@@ -593,11 +655,12 @@ fn parse_chat_result(value: &Value, require_done: bool) -> Result<ParsedChatResu
         ));
     }
 
+    // Reasoning is not part of the conversation history and is dropped here.
     if let Some(reasoning) = result.get("reasoningContent")
         && !reasoning.is_null()
-        && !reasoning.as_str().is_some_and(str::is_empty)
+        && !reasoning.is_string()
     {
-        return Err("LLMChatResult contains unsupported reasoningContent".to_owned());
+        return Err("LLMChatResult reasoningContent must be a string".to_owned());
     }
     if let Some(usage) = result.get("usage") {
         validate_usage_metadata(usage)?;
@@ -623,13 +686,11 @@ fn parse_chat_result(value: &Value, require_done: bool) -> Result<ParsedChatResu
         })
         .transpose()?
         .unwrap_or(false);
-    if require_done && !done {
-        return Err("final LLMChatResult has done=false".to_owned());
-    }
 
+    // prost-reflect omits a default oneof value, so an empty text can arrive as `content: {}`.
     let content = result
         .get("content")
-        .filter(|content| !content.is_null())
+        .filter(|content| !content.is_null() && !content.as_object().is_some_and(Map::is_empty))
         .map(parse_result_content)
         .transpose()?;
     let pending_calls = result

@@ -11,42 +11,6 @@ pub mod validation;
 pub mod worker;
 pub mod worker_instance;
 
-/// Trace the request without ever passing authentication metadata to a Debug renderer.
-/// Keep only validated W3C parent context and a bounded route path so existing distributed
-/// tracing remains linked. The borrowed body avoids cloning potentially large Worker arguments.
-pub(crate) fn without_metadata<T>(request: &tonic::Request<T>) -> tonic::Request<&T> {
-    let mut view = tonic::Request::new(request.get_ref());
-    if let Some(parent) = request.metadata().get("traceparent")
-        && parent.to_str().is_ok_and(valid_traceparent)
-    {
-        view.metadata_mut().insert("traceparent", parent.clone());
-    }
-    if let Some(path) = request.metadata().get("path")
-        && path.to_str().is_ok_and(|path| {
-            path.len() <= 256
-                && path.starts_with('/')
-                && path
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_'))
-        })
-    {
-        view.metadata_mut().insert("path", path.clone());
-    }
-    view
-}
-
-fn valid_traceparent(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 55
-        && bytes[2] == b'-'
-        && bytes[35] == b'-'
-        && bytes[52] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| matches!(index, 2 | 35 | 52) || byte.is_ascii_hexdigit())
-}
-
 pub const JOB_RESULT_HEADER_NAME: &str = "x-job-result-bin";
 pub const JOB_ID_HEADER_NAME: &str = "x-job-id-bin";
 
@@ -160,29 +124,136 @@ mod auth_tests {
     }
 }
 
+/// Captures the spans of service tests to check what reaches a trace backend.
 #[cfg(test)]
-mod trace_safety_tests {
-    #[test]
-    fn tracing_view_cannot_render_the_jobworkerp_auth_header() {
-        let mut request = tonic::Request::new("public request body");
-        request.metadata_mut().insert(
-            "jobworkerp-auth",
-            "private-auth-token".parse().expect("metadata value"),
-        );
-        request.metadata_mut().insert(
+pub(crate) mod trace_capture {
+    use opentelemetry::global;
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use std::sync::LazyLock;
+
+    pub(crate) const TOKEN: &str = "private-auth-token";
+
+    /// Installed once and never replaced: `global::tracer(name)` reads the global provider
+    /// when a span starts, so tests running in parallel must share one provider. Each test
+    /// sends its own trace id and reads back only the spans of that trace.
+    static HARNESS: LazyLock<(InMemorySpanExporter, SdkTracerProvider)> = LazyLock::new(|| {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        global::set_tracer_provider(provider.clone());
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        (exporter, provider)
+    });
+
+    /// A request carrying the auth token and a sampled parent in the trace `trace_id`.
+    pub(crate) fn request_in_trace<T>(body: T, trace_id: &str) -> tonic::Request<T> {
+        LazyLock::force(&HARNESS);
+        let mut request = tonic::Request::new(body);
+        let metadata = request.metadata_mut();
+        metadata.insert(super::AUTH_HEADER_KEY, TOKEN.parse().unwrap());
+        metadata.insert(
             "traceparent",
-            "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+            format!("00-{trace_id}-0123456789abcdef-01")
                 .parse()
-                .expect("traceparent"),
+                .unwrap(),
         );
         request
-            .metadata_mut()
-            .insert("path", "/v1/jobs".parse().expect("path"));
-        let rendered = format!("{:?}", super::without_metadata(&request));
-        assert!(rendered.contains("public request body"));
-        assert!(rendered.contains("0123456789abcdef0123456789abcdef"));
-        assert!(rendered.contains("/v1/jobs"));
-        assert!(!rendered.contains("private-auth-token"));
-        assert!(!rendered.contains("jobworkerp-auth"));
+    }
+
+    /// The `request` attributes of the finished spans in the trace `trace_id`.
+    pub(crate) fn request_attributes(trace_id: &str) -> Vec<String> {
+        let (exporter, provider) = &*HARNESS;
+        provider.force_flush().unwrap();
+        exporter
+            .get_finished_spans()
+            .unwrap()
+            .iter()
+            .filter(|span| span.span_context.trace_id().to_string() == trace_id)
+            .flat_map(|span| &span.attributes)
+            .filter(|kv| kv.key.as_str() == "request")
+            .map(|kv| kv.value.to_string())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod instrument_tests {
+    use std::path::{Path, PathBuf};
+
+    /// The `.rs` files under `dir`, subdirectories included.
+    fn rust_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+
+    /// Whether the arguments of a `#[tracing::instrument(...)]` attribute keep `request` out.
+    fn skips_request(attribute: &str) -> bool {
+        attribute.contains("skip_all")
+            || attribute.split_once("skip(").is_some_and(|(_, rest)| {
+                rest.split(')')
+                    .next()
+                    .is_some_and(|list| list.split(',').any(|arg| arg.trim() == "request"))
+            })
+    }
+
+    /// `#[tracing::instrument]` records every argument it does not skip with `Debug`, and the
+    /// `Debug` of a `tonic::Request` includes its metadata, the `jobworkerp-auth` token among
+    /// it. The source is checked so that a newly added RPC cannot forget the skip.
+    #[test]
+    fn every_instrumented_rpc_skips_its_request() {
+        let service_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/service");
+        let mut checked = 0;
+        let mut leaking = Vec::new();
+        for path in rust_files(&service_dir) {
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (start, _) in source.match_indices("#[tracing::instrument") {
+                let rest = &source[start..];
+                let attribute = &rest[..rest.find(']').unwrap()];
+                let after = &rest[attribute.len()..];
+                let signature = &after[..after.find('{').unwrap()];
+                if !signature.contains("request:") {
+                    continue;
+                }
+                checked += 1;
+                if !skips_request(attribute) {
+                    let line = source[..start].matches('\n').count() + 1;
+                    leaking.push(format!("{}:{line}", path.display()));
+                }
+            }
+        }
+        assert!(
+            checked > 0,
+            "no instrumented RPC found under {service_dir:?}"
+        );
+        assert!(
+            leaking.is_empty(),
+            "instrumented without skipping request: {leaking:?}"
+        );
+    }
+
+    #[test]
+    fn skips_request_reads_the_skip_list() {
+        assert!(skips_request(
+            "#[tracing::instrument(name = \"a\", skip(self, request))"
+        ));
+        assert!(skips_request("#[tracing::instrument(skip_all)"));
+        assert!(!skips_request("#[tracing::instrument"));
+        assert!(!skips_request("#[tracing::instrument(skip(self))"));
+        assert!(!skips_request(
+            "#[tracing::instrument(skip(self, request_id))"
+        ));
     }
 }

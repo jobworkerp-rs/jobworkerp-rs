@@ -227,6 +227,24 @@ async fn collect_enqueued_output(
         .map_err(|_| anyhow::anyhow!("Stream collection timed out"))
 }
 
+/// Waits until the worker runs the job, so that input sent afterwards reaches
+/// a runner that is already waiting for it.
+async fn wait_until_running(
+    app_module: &app::module::AppModule,
+    job_id: &proto::jobworkerp::data::JobId,
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while app_module.job_app.find_job_status(job_id).await?
+            != Some(proto::jobworkerp::data::JobProcessingStatus::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the job did not start running"))?
+}
+
 /// The Redis repositories of a Scalable test app.
 fn redis_module(
     app_module: &app::module::AppModule,
@@ -259,10 +277,7 @@ async fn sub_test_normal_flow(
     let enqueue_handle = enqueue_feed_hello(app_module, worker_id, job_id);
 
     let feed_handle = async move {
-        // Brief delay to let enqueue proceed and dispatcher start processing.
-        // Redis List buffering ensures no data loss even if we publish before
-        // the feed bridge starts BLPOP.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_until_running(app_module, &feed_job_id).await?;
 
         // Send feed chunks
         feed_pub
@@ -395,7 +410,7 @@ async fn sub_test_empty_feed(
     let enqueue_handle = enqueue_feed_hello(app_module, worker_id, job_id);
 
     let feed_handle = async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_until_running(app_module, &feed_job_id).await?;
 
         // Send final immediately (no data chunks)
         feed_pub
@@ -723,6 +738,7 @@ async fn sub_test_command_run_with_client(app_module: &Arc<app::module::AppModul
     use prost::Message;
     use proto::jobworkerp::data::{RunnerId, RunnerType};
 
+    const JOB_TIMEOUT_MS: u64 = 600;
     for use_static in [false, true] {
         let job_app = &app_module.job_app;
         let worker_id = app_module
@@ -763,7 +779,7 @@ async fn sub_test_command_run_with_client(app_module: &Arc<app::module::AppModul
                     None,
                     0,
                     0,
-                    1000,
+                    JOB_TIMEOUT_MS,
                     job_id,
                     Some("run_with_client".to_string()),
                     None,
@@ -774,7 +790,8 @@ async fn sub_test_command_run_with_client(app_module: &Arc<app::module::AppModul
             let stream = stream
                 .ok_or_else(|| anyhow::anyhow!("a Direct streaming job returns its stream"))?;
 
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            wait_until_running(app_module, &job_id).await?;
+            tokio::time::sleep(Duration::from_millis(JOB_TIMEOUT_MS + 300)).await;
             let feed_pub = app_module.feed_publisher.clone();
             feed_pub
                 .publish_feed(&job_id, b"hello\n".to_vec(), false)

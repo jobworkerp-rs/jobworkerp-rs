@@ -11,12 +11,18 @@ proto = { path = "../proto" }
 command-utils = { path = "../modules/command-utils" }
 infra-utils = { path = "../modules/infra-utils" }
 memory-utils = { path = "../modules/memory-utils" }
-jobworkerp-base = { path = "../base" }
+jobworkerp-base = { path = "../base", features = ["test-utils"] }
 jobworkerp-runner = { path = "../runner" }
 infra = { path = "../infra", features = ["test-utils"] }
 app = { path = "../app", features = ["test-utils"] }
 app-wrapper = { path = "../app-wrapper", features = ["test-utils"] }
 worker-app = { path = "../worker-app" }
+# In-process gRPC front for clients that reach jobworkerp over gRPC (e.g. the Agent Server).
+grpc-front = { path = "../grpc-front" }
+grpc-utils = { path = "../modules/grpc-utils" }
+# Streamable HTTP MCP server for MCP_SERVER runner tests.
+axum = { version = "0.8" }
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 
 prost = { workspace = true }
 anyhow = { workspace = true }
@@ -34,6 +40,9 @@ tonic-prost = { workspace = true }
 tonic-reflection = { workspace = true }
 
 [dev-dependencies]
+agent-server = { path = "../agent-server" }
+tempfile = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 infra = { path = "../infra", features = ["stream-subscription-test-hook"] }
 jobworkerp-runner = { path = "../runner", features = ["test-utils"] }
 redis = { workspace = true }

@@ -620,30 +620,20 @@ mod test {
             metadata: HashMap::new(),
         };
         let mut jhv = Vec::with_capacity(10);
-        // 10 subscribers
+        // 10 subscribers; the stream is returned once SUBSCRIBE is confirmed
         for _i in 0..10 {
-            let app1 = app.clone();
-            let worker_id1 = worker_id;
+            let mut stream = app.subscribe_result_stream_by_worker(worker_id).await?;
             let jr1 = job_result.clone();
             let jh = tokio::spawn(async move {
-                let mut stream = app1
-                    .subscribe_result_stream_by_worker(worker_id1)
-                    .await
-                    .unwrap();
                 // listen stream 10 times
                 for _j in 0..10 {
                     let res = stream.next().await.unwrap().unwrap();
-                    // println!(
-                    //     "test_subscribe_result_stream_by_worker:{}, res: {:?}",
-                    //     _j, &res.id
-                    // );
                     assert_eq!(res.id, jr1.id);
                     assert_eq!(res.data, jr1.data);
                 }
             });
             jhv.push(jh);
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
         // publish 10 times
         for _i in 0..10 {
             app.publish_result(&job_result_id, &data, true).await?;

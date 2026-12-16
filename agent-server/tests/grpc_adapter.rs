@@ -9,6 +9,10 @@ use agent_server::grpc::proto::jobworkerp::{
         JobId, JobResult, JobResultData, MethodProtoMap, MethodSchema, ResultOutput,
         ResultOutputItem, RunnerData, RunnerId, WorkerData, WorkerId, result_output_item,
     },
+    function::data::{
+        FunctionSpecs, FunctionUsing, MethodSchema as FunctionMethodSchema, MethodSchemaMap,
+        function_id,
+    },
     service::{CreateJobResponse, JobRequest},
 };
 use agent_server::grpc::{
@@ -16,7 +20,7 @@ use agent_server::grpc::{
     StreamEnqueueResponse, ToolExecutor, ToolInvocation,
 };
 use agent_server::model::GrpcModelInvoker;
-use agent_server::tool_registry::WorkerSchemaResolver;
+use agent_server::tool_registry::{SchemaResolutionError, WorkerSchemaResolver};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt, stream};
 use prost::Message;
@@ -38,10 +42,17 @@ struct MockRpc {
     stream_items: Vec<Result<ResultOutputItem, Status>>,
     stream_delay: Option<(usize, Arc<tokio::sync::Notify>)>,
     pending_stream: bool,
+    /// When false, EnqueueForResult returns the JobResult without the request's metadata.
+    fill_result_metadata: bool,
     requests: Arc<Mutex<Vec<JobRequest>>>,
     deleted: Arc<Mutex<Vec<i64>>>,
     delete_failures_remaining: Arc<Mutex<usize>>,
     delete_gate: Option<Arc<DeleteGate>>,
+    /// FunctionService.Find answers by method name; an unknown name returns no data.
+    function_schemas: HashMap<String, String>,
+    function_runner_id: i64,
+    function_error: Option<tonic::Code>,
+    function_requests: Arc<Mutex<Vec<FunctionUsing>>>,
 }
 
 impl MockRpc {
@@ -62,6 +73,11 @@ impl MockRpc {
                 )
             })
             .collect::<HashMap<_, _>>();
+        // Runners without a JSON Schema of their own report the `{}` placeholder.
+        let function_schemas = schemas
+            .keys()
+            .map(|name| (name.clone(), "{}".to_owned()))
+            .collect();
 
         Self {
             worker: Some(WorkerData {
@@ -77,11 +93,22 @@ impl MockRpc {
             stream_items: Vec::new(),
             stream_delay: None,
             pending_stream: false,
+            fill_result_metadata: true,
             requests: Arc::new(Mutex::new(Vec::new())),
             deleted: Arc::new(Mutex::new(Vec::new())),
             delete_failures_remaining: Arc::new(Mutex::new(0)),
             delete_gate: None,
+            function_schemas,
+            function_runner_id: 2,
+            function_error: None,
+            function_requests: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn with_arguments_schema(mut self, using: &str, schema: &str) -> Self {
+        self.function_schemas
+            .insert(using.to_owned(), schema.to_owned());
+        self
     }
 
     fn with_stream_items(mut self, items: Vec<Result<ResultOutputItem, Status>>) -> Self {
@@ -89,7 +116,7 @@ impl MockRpc {
         self
     }
 
-    fn with_result_proto(mut self, result_proto: &str) -> Self {
+    fn schemas_mut(&mut self) -> impl Iterator<Item = &mut MethodSchema> {
         self.runner
             .as_mut()
             .unwrap()
@@ -97,23 +124,25 @@ impl MockRpc {
             .as_mut()
             .unwrap()
             .schemas
-            .get_mut("run")
-            .unwrap()
-            .result_proto = result_proto.to_owned();
+            .values_mut()
+    }
+
+    fn with_result_proto(mut self, result_proto: &str) -> Self {
+        for schema in self.schemas_mut() {
+            schema.result_proto = result_proto.to_owned();
+        }
         self
     }
 
     fn with_args_proto(mut self, args_proto: &str) -> Self {
-        self.runner
-            .as_mut()
-            .unwrap()
-            .method_proto_map
-            .as_mut()
-            .unwrap()
-            .schemas
-            .get_mut("run")
-            .unwrap()
-            .args_proto = args_proto.to_owned();
+        for schema in self.schemas_mut() {
+            schema.args_proto = args_proto.to_owned();
+        }
+        self
+    }
+
+    fn without_result_metadata(mut self) -> Self {
+        self.fill_result_metadata = false;
         self
     }
 
@@ -159,11 +188,6 @@ impl JobworkerpRpc for MockRpc {
         Ok(self.runner.clone())
     }
 
-    async fn enqueue(&self, request: JobRequest) -> Result<CreateJobResponse, Status> {
-        self.requests.lock().unwrap().push(request);
-        Ok(self.direct_response.clone())
-    }
-
     async fn enqueue_for_stream(
         &self,
         request: JobRequest,
@@ -198,10 +222,31 @@ impl JobworkerpRpc for MockRpc {
         &self,
         request: JobRequest,
     ) -> Result<ResultEnqueueResponse, Status> {
+        let job_id = self.direct_response.id.unwrap_or(JobId { value: 19 });
+        let mut result = self.direct_response.result.clone();
+        if self.fill_result_metadata
+            && let Some(data) = result.as_mut().and_then(|result| result.data.as_mut())
+        {
+            // jobworkerp reports the job, Worker and method of the request in its JobResult.
+            data.job_id = Some(job_id);
+            data.worker_id = match &request.worker {
+                Some(
+                    agent_server::grpc::proto::jobworkerp::service::job_request::Worker::WorkerId(
+                        id,
+                    ),
+                ) => Some(*id),
+                _ => None,
+            };
+            data.using = request.using.clone();
+        }
         self.requests.lock().unwrap().push(request);
-        let results: ResultStream = Box::pin(stream::empty::<Result<JobResult, Status>>());
+        let results: ResultStream = if self.pending_stream {
+            Box::pin(stream::pending())
+        } else {
+            Box::pin(stream::iter(result.map(Ok::<JobResult, Status>)))
+        };
         Ok(ResultEnqueueResponse {
-            job_id_header: Some(JobId { value: 19 }.encode_to_vec()),
+            job_id_header: Some(job_id.encode_to_vec()),
             results,
         })
     }
@@ -218,6 +263,38 @@ impl JobworkerpRpc for MockRpc {
             return Err(Status::failed_precondition("delete failed"));
         }
         Ok(())
+    }
+
+    async fn find_function(
+        &self,
+        function: FunctionUsing,
+    ) -> Result<Option<FunctionSpecs>, Status> {
+        self.function_requests
+            .lock()
+            .unwrap()
+            .push(function.clone());
+        if let Some(code) = self.function_error {
+            return Err(Status::new(code, "FunctionService.Find failed"));
+        }
+        let using = function.using.unwrap_or_default();
+        let Some(schema) = self.function_schemas.get(&using) else {
+            return Ok(None);
+        };
+        Ok(Some(FunctionSpecs {
+            runner_id: Some(RunnerId {
+                value: self.function_runner_id,
+            }),
+            methods: Some(MethodSchemaMap {
+                schemas: HashMap::from([(
+                    using,
+                    FunctionMethodSchema {
+                        arguments_schema: schema.clone(),
+                        ..Default::default()
+                    },
+                )]),
+            }),
+            ..Default::default()
+        }))
     }
 }
 
@@ -286,6 +363,17 @@ fn direct_response(job_id: i64, status: i32, output: Vec<u8>) -> CreateJobRespon
     }
 }
 
+/// The job arguments `bytes` decoded with `args_proto`, as protobuf JSON.
+fn decoded_args(args_proto: &str, bytes: &[u8]) -> serde_json::Value {
+    let descriptor = command_utils::protobuf::ProtobufDescriptor::new(args_proto).unwrap();
+    let message = command_utils::protobuf::ProtobufDescriptor::get_message_from_bytes(
+        descriptor.get_messages().remove(0),
+        bytes,
+    )
+    .unwrap();
+    command_utils::protobuf::ProtobufDescriptor::message_to_json_value(&message).unwrap()
+}
+
 fn encoded_reply(answer: &str) -> Vec<u8> {
     let descriptor = command_utils::protobuf::ProtobufDescriptor::new(
         "syntax = \"proto3\"; message Reply { string answer = 1; }",
@@ -325,7 +413,7 @@ async fn streaming_output_is_bounded_before_collecting_into_memory() {
         direct_response(11, 0, encoded_reply("unused")),
     )
     .with_stream_items(
-        (0..5000)
+        (0..70_000)
             .map(|_| {
                 Ok(ResultOutputItem {
                     item: Some(result_output_item::Item::Data(chunk.clone())),
@@ -348,7 +436,7 @@ async fn streaming_output_is_bounded_before_collecting_into_memory() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("stream output limit"));
-    assert!(observed.load(Ordering::Relaxed) < 5000);
+    assert!(observed.load(Ordering::Relaxed) < 70_000);
     assert!(observed.load(Ordering::Relaxed) > 0);
 }
 
@@ -442,7 +530,7 @@ async fn malformed_protobuf_stream_items_are_not_observed() {
 #[tokio::test]
 async fn llm_text_deltas_arrive_before_delayed_final_and_final_text_is_not_duplicated() {
     let release_final = Arc::new(tokio::sync::Notify::new());
-    let rpc = MockRpc::new(vec![("run", false)], CreateJobResponse::default())
+    let rpc = MockRpc::new(vec![("chat", false)], CreateJobResponse::default())
         .with_args_proto(LLM_CHAT_ARGS_PROTO)
         .with_result_proto(LLM_CHAT_RESULT_PROTO)
         .with_stream_items(vec![
@@ -456,17 +544,12 @@ async fn llm_text_deltas_arrive_before_delayed_final_and_final_text_is_not_dupli
                     "world", false,
                 ))),
             }),
-            // Some providers include a done=true Data item before the collected terminal result.
+            // The runner ends with a done=true snapshot of the whole text.
             Ok(ResultOutputItem {
                 item: Some(result_output_item::Item::Data(encoded_chat_result(
                     "Hello world",
                     true,
                 ))),
-            }),
-            Ok(ResultOutputItem {
-                item: Some(result_output_item::Item::FinalCollected(
-                    encoded_chat_result("Hello world", true),
-                )),
             }),
             Ok(ResultOutputItem {
                 item: Some(result_output_item::Item::End(Default::default())),
@@ -522,7 +605,7 @@ async fn llm_text_deltas_arrive_before_delayed_final_and_final_text_is_not_dupli
     assert_eq!(response.content, serde_json::json!("Hello world"));
     assert!(
         delta_rx.try_recv().is_err(),
-        "final collected text is not emitted again"
+        "the done snapshot is not emitted again"
     );
 }
 
@@ -538,6 +621,182 @@ async fn resolves_worker_method_input_schema_for_the_registry() {
     assert_eq!(resolved.schema["properties"]["text"]["type"], "string");
     assert!(!resolved.revision.is_empty());
     assert!(resolver.resolve_input_schema(7, "missing").await.is_err());
+}
+
+const MCP_INPUT_SCHEMA: &str = r#"{
+    "type": "object",
+    "properties": {
+        "server": {"type": "string", "description": "Registered server name"},
+        "mode": {"type": "string", "enum": ["wait", "enqueue"]},
+        "arguments": {"type": "object"}
+    },
+    "required": ["server"]
+}"#;
+
+#[tokio::test]
+async fn the_runner_json_schema_is_offered_with_the_args_proto_as_revision() {
+    let rpc = MockRpc::new(
+        vec![("execute", false)],
+        direct_response(11, 0, encoded_reply("unused")),
+    )
+    .with_arguments_schema("execute", MCP_INPUT_SCHEMA);
+    let function_requests = rpc.function_requests.clone();
+    let args_proto = rpc
+        .runner
+        .as_ref()
+        .unwrap()
+        .method_proto_map
+        .as_ref()
+        .unwrap()
+        .schemas["execute"]
+        .args_proto
+        .clone();
+    let resolver = executor(rpc);
+
+    let resolved = resolver.resolve_input_schema(7, "execute").await.unwrap();
+
+    assert_eq!(
+        resolved.schema,
+        serde_json::from_str::<serde_json::Value>(MCP_INPUT_SCHEMA).unwrap()
+    );
+    assert_eq!(resolved.revision, args_proto);
+    let requests = function_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].using.as_deref(), Some("execute"));
+    assert_eq!(
+        requests[0].function_id.as_ref().unwrap().id,
+        Some(function_id::Id::RunnerId(RunnerId { value: 2 }))
+    );
+}
+
+#[tokio::test]
+async fn runner_schemas_without_an_object_root_fall_back_to_the_args_proto_projection() {
+    for schema in [
+        "{}",
+        r##"{"$schema": "http://json-schema.org/draft-04/schema#", "$ref": "#/definitions/Args", "definitions": {"Args": {"type": "object"}}}"##,
+    ] {
+        let rpc = MockRpc::new(
+            vec![("run", false)],
+            direct_response(11, 0, encoded_reply("unused")),
+        )
+        .with_arguments_schema("run", schema);
+
+        let resolved = executor(rpc).resolve_input_schema(7, "run").await.unwrap();
+
+        assert_eq!(resolved.schema["type"], "object", "{schema}");
+        assert_eq!(
+            resolved.schema["properties"]["text"]["type"], "string",
+            "{schema}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn function_lookup_failures_map_to_registry_errors() {
+    let base = || {
+        MockRpc::new(
+            vec![("run", false)],
+            direct_response(11, 0, encoded_reply("unused")),
+        )
+    };
+    let mut not_found = base();
+    not_found.function_error = Some(tonic::Code::NotFound);
+    let mut unavailable = base();
+    unavailable.function_error = Some(tonic::Code::Unavailable);
+    let mut other_runner = base();
+    other_runner.function_runner_id = 3;
+    let mut no_method = base();
+    no_method.function_schemas.clear();
+    let broken = base().with_arguments_schema("run", "{not json");
+    let oversized = base().with_arguments_schema(
+        "run",
+        &format!(
+            r#"{{"type": "object", "description": "{}"}}"#,
+            "x".repeat(512 * 1024)
+        ),
+    );
+
+    let method_not_found: fn(&SchemaResolutionError) -> bool =
+        |error| *error == SchemaResolutionError::MethodNotFound;
+    let unavailable_error: fn(&SchemaResolutionError) -> bool =
+        |error| matches!(error, SchemaResolutionError::Unavailable(_));
+    let invalid_schema: fn(&SchemaResolutionError) -> bool =
+        |error| matches!(error, SchemaResolutionError::InvalidSchema(_));
+    for (case, rpc, expected) in [
+        ("not found", not_found, method_not_found),
+        ("unavailable", unavailable, unavailable_error),
+        ("other runner", other_runner, unavailable_error),
+        ("no method", no_method, method_not_found),
+        ("broken", broken, invalid_schema),
+        ("oversized", oversized, invalid_schema),
+    ] {
+        let error = executor(rpc)
+            .resolve_input_schema(7, "run")
+            .await
+            .unwrap_err();
+        assert!(expected(&error), "{case}: {error:?}");
+    }
+}
+
+#[tokio::test]
+async fn client_stream_methods_are_refused_before_the_function_lookup() {
+    let rpc = MockRpc::new(
+        vec![("feed", true)],
+        direct_response(11, 0, encoded_reply("unused")),
+    );
+    let function_requests = rpc.function_requests.clone();
+
+    let error = executor(rpc)
+        .resolve_input_schema(7, "feed")
+        .await
+        .unwrap_err();
+
+    assert_eq!(error, SchemaResolutionError::MethodNotFound);
+    assert!(function_requests.lock().unwrap().is_empty());
+}
+
+// MCP tools with free-form object arguments import google.protobuf.Struct.
+const STRUCT_ARGS_PROTO: &str = "syntax = \"proto3\";\n\
+     import \"google/protobuf/struct.proto\";\n\
+     message ToolArgs { google.protobuf.Struct arguments = 1; int64 timeout_sec = 2; }";
+
+#[tokio::test]
+async fn struct_arguments_resolve_and_encode_with_the_tool_message() {
+    let rpc = MockRpc::new(
+        vec![("run", false)],
+        direct_response(11, 0, encoded_reply("done")),
+    )
+    .with_args_proto(STRUCT_ARGS_PROTO);
+    let requests = rpc.requests.clone();
+    let executor = executor(rpc);
+
+    let resolved = executor.resolve_input_schema(7, "run").await.unwrap();
+    assert_eq!(
+        resolved.schema["properties"]["arguments"],
+        serde_json::json!({"type": "object", "properties": {}, "additionalProperties": true})
+    );
+    assert_eq!(
+        resolved.schema["properties"]["timeoutSec"]["type"],
+        "integer"
+    );
+
+    let arguments = serde_json::json!({
+        "arguments": {"command": "ls", "args": ["-l"]},
+        "timeout_sec": 30
+    });
+    executor
+        .execute(invocation(None, false, arguments))
+        .await
+        .unwrap();
+
+    let request = requests.lock().unwrap();
+    assert_eq!(
+        decoded_args(STRUCT_ARGS_PROTO, &request.first().unwrap().args),
+        serde_json::json!({
+            "arguments": {"command": "ls", "args": ["-l"]},
+            "timeoutSec": "30"
+        })
+    );
 }
 
 #[tokio::test]
@@ -625,15 +884,11 @@ async fn invokes_worker_by_id_and_decodes_direct_result() {
         )
     );
 
-    let args_proto = "syntax = \"proto3\"; message Args { string text = 1; }".to_owned();
-    let args_descriptor = command_utils::protobuf::ProtobufDescriptor::new(&args_proto).unwrap();
-    let decoded_args = command_utils::protobuf::ProtobufDescriptor::get_message_from_bytes(
-        args_descriptor.get_messages().remove(0),
-        &request.args,
-    )
-    .unwrap();
     assert_eq!(
-        command_utils::protobuf::ProtobufDescriptor::message_to_json_value(&decoded_args).unwrap(),
+        decoded_args(
+            "syntax = \"proto3\"; message Args { string text = 1; }",
+            &request.args
+        ),
         serde_json::json!({ "text": "hello" })
     );
 }
@@ -797,7 +1052,7 @@ async fn checks_direct_job_status_and_requires_result() {
         ))
         .await
         .unwrap_err();
-    assert!(no_result.to_string().contains("without a direct result"));
+    assert!(no_result.to_string().contains("without a JobResult"));
 }
 
 #[tokio::test]
@@ -1046,7 +1301,8 @@ async fn callback_failure_with_missing_end_retains_cancellable_ownership() {
     assert_eq!(deleted.lock().unwrap().as_slice(), [19]);
 }
 
-#[tokio::test]
+// Only mocks run, so the drain deadline passes in virtual time.
+#[tokio::test(start_paused = true)]
 async fn callback_failure_with_a_stalled_drain_is_bounded_and_cancellable() {
     let release = Arc::new(tokio::sync::Notify::new());
     let rpc = MockRpc::new(vec![("run", false)], CreateJobResponse::default())
@@ -1163,7 +1419,8 @@ async fn observer_failure_does_not_repeat_a_confirmed_successful_delete() {
     assert_eq!(observer.finished.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+// Only mocks run, so the cleanup timeout passes in virtual time.
+#[tokio::test(start_paused = true)]
 async fn observer_failure_cleanup_is_bounded_and_keeps_the_job_retryable() {
     let gate = Arc::new(DeleteGate::default());
     let rpc = MockRpc::new(vec![("run", false)], CreateJobResponse::default())
@@ -1256,4 +1513,140 @@ async fn concurrent_cancellations_delete_an_owned_stream_job_only_once() {
             .to_string()
             .contains("cancelled")
     );
+}
+
+#[tokio::test]
+async fn non_stream_job_reports_its_job_id_before_the_result_and_can_be_cancelled() {
+    let rpc =
+        MockRpc::new(vec![("run", false)], CreateJobResponse::default()).with_pending_stream();
+    let deleted = rpc.deleted.clone();
+    let executor = Arc::new(GrpcToolExecutor::with_rpc(Arc::new(rpc)));
+    let observer = Arc::new(RecordingObserver::default());
+    let started = observer.started.notified();
+    let task = {
+        let executor = executor.clone();
+        let observer = observer.clone();
+        tokio::spawn(async move {
+            executor
+                .execute_with_observer(
+                    invocation(Some("run"), false, serde_json::json!({"text": "hello"})),
+                    observer,
+                )
+                .await
+        })
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), started)
+        .await
+        .expect("the job ID should be observed while the result is pending");
+    assert_eq!(observer.job_ids.lock().unwrap().as_slice(), [19]);
+
+    executor.cancel_job("19").await.unwrap();
+    assert_eq!(deleted.lock().unwrap().as_slice(), [19]);
+    let error = task.await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error:#}");
+    assert!(executor.cancel_job("19").await.is_err());
+}
+
+#[tokio::test]
+async fn non_stream_job_rejected_by_its_observer_is_deleted() {
+    let rpc =
+        MockRpc::new(vec![("run", false)], CreateJobResponse::default()).with_pending_stream();
+    let deleted = rpc.deleted.clone();
+    let executor = executor(rpc);
+    let observer = Arc::new(RejectingObserver {
+        job_ids: Mutex::new(Vec::new()),
+    });
+
+    let error = executor
+        .execute_with_observer(
+            invocation(Some("run"), false, serde_json::json!({"text": "hello"})),
+            observer.clone(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("observer rejected"));
+    assert_eq!(deleted.lock().unwrap().as_slice(), [19]);
+    assert!(executor.cancel_job("19").await.is_err());
+}
+
+#[tokio::test]
+async fn non_stream_result_for_another_job_keeps_the_job_cancellable() {
+    let rpc = MockRpc::new(
+        vec![("run", false)],
+        direct_response(11, 0, encoded_reply("done")),
+    )
+    .without_result_metadata();
+    let deleted = rpc.deleted.clone();
+    let executor = executor(rpc);
+    let observer = Arc::new(RecordingObserver::default());
+
+    let error = executor
+        .execute_with_observer(
+            invocation(Some("run"), false, serde_json::json!({"text": "hello"})),
+            observer.clone(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("mismatched job metadata"),
+        "{error:#}"
+    );
+    assert!(error.to_string().contains("ownership was retained"));
+    assert_eq!(observer.finished.load(Ordering::Relaxed), 0);
+    executor.cancel_job("11").await.unwrap();
+    assert_eq!(deleted.lock().unwrap().as_slice(), [11]);
+}
+
+#[tokio::test]
+async fn non_stream_failed_status_settles_the_job() {
+    let rpc = MockRpc::new(
+        vec![("run", false)],
+        direct_response(12, 2, b"runner failed".to_vec()),
+    );
+    let executor = executor(rpc);
+    let observer = Arc::new(RecordingObserver::default());
+
+    let error = executor
+        .execute_with_observer(
+            invocation(Some("run"), false, serde_json::json!({"text": "hello"})),
+            observer.clone(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("status 2"), "{error:#}");
+    assert_eq!(observer.job_ids.lock().unwrap().as_slice(), [12]);
+    assert_eq!(observer.finished.load(Ordering::Relaxed), 1);
+    assert!(executor.cancel_job("12").await.is_err());
+}
+
+#[tokio::test]
+async fn a_long_token_by_token_stream_is_collected() {
+    let chunk = encoded_reply("t");
+    let mut items: Vec<Result<ResultOutputItem, Status>> = (0..10_000)
+        .map(|_| {
+            Ok(ResultOutputItem {
+                item: Some(result_output_item::Item::Data(chunk.clone())),
+            })
+        })
+        .collect();
+    items.push(Ok(ResultOutputItem {
+        item: Some(result_output_item::Item::End(Default::default())),
+    }));
+    let rpc =
+        MockRpc::new(vec![("run", false)], CreateJobResponse::default()).with_stream_items(items);
+
+    let result = executor(rpc)
+        .execute(invocation(
+            Some("run"),
+            true,
+            serde_json::json!({"text": "hello"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.chunks.len(), 10_000);
 }

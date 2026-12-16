@@ -14,7 +14,10 @@ use agent_server::{
         ToolExecutionResult, ToolExecutor, ToolInvocation,
         proto::jobworkerp::{
             data::{JobId, MethodProtoMap, MethodSchema, RunnerData, RunnerId, WorkerData},
-            service::{CreateJobResponse, JobRequest},
+            function::data::{
+                FunctionSpecs, FunctionUsing, MethodSchema as FunctionMethodSchema, MethodSchemaMap,
+            },
+            service::JobRequest,
         },
     },
     model::{GrpcModelInvoker, ModelTextDeltaCallback},
@@ -35,9 +38,7 @@ use tonic::{
 };
 use tower::ServiceExt;
 
-#[path = "../src/main.rs"]
-#[allow(dead_code)]
-mod executable;
+use agent_server::server as executable;
 
 struct StartupRpc;
 
@@ -68,10 +69,6 @@ impl JobworkerpRpc for StartupRpc {
         }))
     }
 
-    async fn enqueue(&self, _: JobRequest) -> Result<CreateJobResponse, Status> {
-        Err(Status::unimplemented("not used by this startup test"))
-    }
-
     async fn enqueue_for_stream(&self, _: JobRequest) -> Result<StreamEnqueueResponse, Status> {
         Err(Status::unimplemented("not used by this startup test"))
     }
@@ -82,6 +79,23 @@ impl JobworkerpRpc for StartupRpc {
 
     async fn delete(&self, _: JobId) -> Result<(), Status> {
         Err(Status::unimplemented("not used by this startup test"))
+    }
+
+    // A runner without a JSON Schema of its own: the registry falls back to args_proto.
+    async fn find_function(&self, _: FunctionUsing) -> Result<Option<FunctionSpecs>, Status> {
+        Ok(Some(FunctionSpecs {
+            runner_id: Some(RunnerId { value: 2 }),
+            methods: Some(MethodSchemaMap {
+                schemas: HashMap::from([(
+                    "publish".to_owned(),
+                    FunctionMethodSchema {
+                        arguments_schema: "{}".to_owned(),
+                        ..Default::default()
+                    },
+                )]),
+            }),
+            ..Default::default()
+        }))
     }
 }
 
@@ -151,6 +165,10 @@ macro_rules! protected_grpc_service {
 protected_grpc_service!(ProtectedWorkerService, "jobworkerp.service.WorkerService");
 protected_grpc_service!(ProtectedRunnerService, "jobworkerp.service.RunnerService");
 protected_grpc_service!(ProtectedJobService, "jobworkerp.service.JobService");
+protected_grpc_service!(
+    ProtectedFunctionService,
+    "jobworkerp.function.service.FunctionService"
+);
 
 #[async_trait]
 impl ToolExecutor for RecordingExecutor {
@@ -158,7 +176,7 @@ impl ToolExecutor for RecordingExecutor {
         self.worker_ids.lock().unwrap().push(invocation.worker_id);
         Ok(ToolExecutionResult {
             worker_id: invocation.worker_id,
-            using: "run".to_owned(),
+            using: "chat".to_owned(),
             job_id: 1,
             result: Some(json!({"content": {"text": "model answer"}, "done": true})),
             raw_result: None,
@@ -237,22 +255,17 @@ impl ToolExecutor for BlockingObserverExecutor {
         self.invocations.lock().unwrap().push(invocation.clone());
         Ok(ToolExecutionResult {
             worker_id: invocation.worker_id,
-            using: "run".to_owned(),
+            using: "chat".to_owned(),
             job_id: 91,
             result: None,
             raw_result: None,
             chunks: vec![
                 OutputChunk {
                     kind: OutputKind::Data,
-                    bytes: Vec::new(),
-                    json: Some(json!({
-                        "content": {"text": "streamed answer"},
-                        "done": false,
-                    })),
+                    json: Some(json!({"content": {"text": "streamed answer"}})),
                 },
                 OutputChunk {
-                    kind: OutputKind::FinalCollected,
-                    bytes: Vec::new(),
+                    kind: OutputKind::Data,
                     json: Some(json!({
                         "content": {"text": "streamed answer"},
                         "done": true,
@@ -688,7 +701,7 @@ async fn chat_cancellation_targets_the_selected_model_job_registered_by_its_obse
 }
 
 #[tokio::test]
-async fn grpc_auth_metadata_protects_every_worker_runner_and_job_rpc() {
+async fn grpc_auth_metadata_protects_every_worker_runner_job_and_function_rpc() {
     const AUTH_TOKEN: &str = "protected-jobworkerp-token";
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -710,7 +723,8 @@ async fn grpc_auth_metadata_protects_every_worker_runner_and_job_rpc() {
         Server::builder()
             .add_service(ProtectedWorkerService(server_state.clone()))
             .add_service(ProtectedRunnerService(server_state.clone()))
-            .add_service(ProtectedJobService(server_state))
+            .add_service(ProtectedJobService(server_state.clone()))
+            .add_service(ProtectedFunctionService(server_state))
             .serve_with_incoming(incoming)
             .await
             .expect("fake gRPC server serves requests");
@@ -737,10 +751,6 @@ async fn grpc_auth_metadata_protects_every_worker_runner_and_job_rpc() {
         tonic::Code::Unimplemented
     );
     assert_eq!(
-        rpc_status(authenticated.enqueue(JobRequest::default()).await).code(),
-        tonic::Code::Unimplemented
-    );
-    assert_eq!(
         rpc_status(
             authenticated
                 .enqueue_for_stream(JobRequest::default())
@@ -762,6 +772,10 @@ async fn grpc_auth_metadata_protects_every_worker_runner_and_job_rpc() {
         rpc_status(authenticated.delete(JobId { value: 31 }).await).code(),
         tonic::Code::Unimplemented
     );
+    assert_eq!(
+        rpc_status(authenticated.find_function(FunctionUsing::default()).await).code(),
+        tonic::Code::Unimplemented
+    );
 
     let calls = observed_calls.lock().unwrap();
     assert_eq!(calls.len(), 7);
@@ -771,10 +785,10 @@ async fn grpc_auth_metadata_protects_every_worker_runner_and_job_rpc() {
     let expected_paths = [
         "/jobworkerp.service.WorkerService/Find",
         "/jobworkerp.service.RunnerService/Find",
-        "/jobworkerp.service.JobService/Enqueue",
         "/jobworkerp.service.JobService/EnqueueForStream",
         "/jobworkerp.service.JobService/EnqueueForResult",
         "/jobworkerp.service.JobService/Delete",
+        "/jobworkerp.function.service.FunctionService/Find",
     ];
     for (call, expected_path) in calls[1..].iter().zip(expected_paths) {
         assert_eq!(call.0, expected_path);

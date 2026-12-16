@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod header;
+pub mod host_probe;
 #[cfg(test)]
 mod install_tests;
 pub(crate) mod layout;

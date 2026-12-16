@@ -149,6 +149,38 @@ fn approval_ttl_must_be_positive_and_bounded() {
 }
 
 #[test]
+fn chat_time_limit_defaults_to_a_minute_and_accepts_bounded_seconds() {
+    let env = loopback_no_token_env();
+    assert_eq!(
+        AgentServerConfig::parse(&env).unwrap().chat_time_limit,
+        std::time::Duration::from_secs(60)
+    );
+
+    for (value, expected) in [("1", 1), ("600", 600), ("86400", 86_400)] {
+        let mut env = loopback_no_token_env();
+        env.insert(
+            "AGENT_SERVER_CHAT_TIME_LIMIT_SECS".to_owned(),
+            value.to_owned(),
+        );
+        assert_eq!(
+            AgentServerConfig::parse(&env).unwrap().chat_time_limit,
+            std::time::Duration::from_secs(expected)
+        );
+    }
+    for value in ["0", "86401", "-1", "1.5", "", "999999999999999999999999"] {
+        let mut env = loopback_no_token_env();
+        env.insert(
+            "AGENT_SERVER_CHAT_TIME_LIMIT_SECS".to_owned(),
+            value.to_owned(),
+        );
+        assert!(
+            AgentServerConfig::parse(&env).is_err(),
+            "time limit {value:?} should be rejected"
+        );
+    }
+}
+
+#[test]
 fn external_mode_requires_and_preserves_explicit_host_and_origin_allowlists() {
     let env = external_env();
     let config = AgentServerConfig::parse(&env).expect("valid external config");

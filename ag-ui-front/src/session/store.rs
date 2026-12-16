@@ -367,38 +367,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_ttl_cleanup() {
-        // Create store with 1 second TTL
-        let store = InMemoryEventStore::new(100, 1);
+    async fn cleanup_removes_only_runs_idle_longer_than_the_ttl() {
+        let store = InMemoryEventStore::new(100, 60);
+        store.store_event("expired", 0, create_test_event(0)).await;
+        store.store_event("idle", 0, create_test_event(0)).await;
+        store.store_event("fresh", 0, create_test_event(0)).await;
 
-        // Store events
-        store.store_event("run_1", 0, create_test_event(0)).await;
-        store.store_event("run_1", 1, create_test_event(1)).await;
-
-        // Verify events exist
-        let events = store.get_all_events("run_1").await;
-        assert_eq!(events.len(), 2);
-
-        // Wait for TTL to expire plus cleanup interval margin
-        // Cleanup task runs every 60 seconds, so we manually verify expiration logic
-        // by checking the internal state after TTL expires
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-        // Manually trigger cleanup by accessing internal state
-        // The background task runs every 60s, which is too long for a test
-        // Instead, we verify the last_updated timestamp logic directly
+        // last_updated comes from the wall clock, so the runs are aged by
+        // moving it back instead of waiting.
         {
-            let events_map = store.inner.events.read().await;
-            if let Some(run_data) = events_map.get("run_1") {
-                let now = Utc::now();
-                let elapsed = now.signed_duration_since(run_data.last_updated);
-                // Verify that the entry is now older than TTL
-                assert!(
-                    elapsed > store.inner.ttl,
-                    "Entry should be older than TTL after waiting"
-                );
-            }
+            let mut events_map = store.inner.events.write().await;
+            let ttl = store.inner.ttl;
+            events_map.get_mut("expired").unwrap().last_updated -= ttl + Duration::seconds(1);
+            events_map.get_mut("idle").unwrap().last_updated -= ttl - Duration::seconds(1);
         }
+        store.inner.cleanup_expired_events().await;
+
+        assert!(store.get_all_events("expired").await.is_empty());
+        assert_eq!(store.get_all_events("idle").await.len(), 1);
+        assert_eq!(store.get_all_events("fresh").await.len(), 1);
     }
 
     #[tokio::test]
@@ -442,7 +429,7 @@ mod tests {
         store.store_event("run_1", 0, create_test_event(0)).await;
 
         // Wait a bit (but less than TTL)
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         // Store event for run_2 (this should have a newer last_updated)
         store.store_event("run_2", 0, create_test_event(0)).await;

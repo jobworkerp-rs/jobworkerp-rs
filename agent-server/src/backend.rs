@@ -1,7 +1,7 @@
 //! Production adapter between the HTTP contract and the model-independent orchestrator.
 
 use crate::chat::{
-    CapabilityIssuer, ChatMessage as DomainMessage, ChatOrchestrator, ChatProgress,
+    CapabilityIssuer, ChatError, ChatMessage as DomainMessage, ChatOrchestrator, ChatProgress,
     ChatRequest as DomainRequest, ChatStatus as DomainStatus, ModelOptions, OsCapabilityIssuer,
     ResumeRequest as DomainResumeRequest, Role, ToolCall as DomainToolCall,
     ToolResult as DomainToolResult,
@@ -11,7 +11,7 @@ use crate::http::{
     ChatContent, ChatMessage, ChatOptions, ChatRequest, ChatResponse, ChatStatus, ChatStreamEvent,
     HttpBackend, MessageRole, PendingCall, ResumeRequest, SkillDetail, SkillDiagnostic,
     SkillDiagnosticScope, SkillListResponse, SkillReloadResponse, SkillSummary, ToolDeleteResponse,
-    ToolListResponse, ToolRecord, ToolResult, ToolUpsertRequest,
+    ToolListResponse, ToolRecord, ToolResult, ToolUpsertRequest, UnfinishedCall,
 };
 use crate::skills::SkillCatalog;
 use crate::tool_registry::{ToolRegistration, ToolRegistry};
@@ -536,8 +536,10 @@ impl AgentBackend {
 #[async_trait]
 impl HttpBackend for AgentBackend {
     async fn start_chat(&self, request: ChatRequest) -> Result<ChatResponse, BackendError> {
-        let (chat_id, session, llm_worker_id, options, history) =
-            self.create_session(&request, false).await?;
+        let (chat_id, session, llm_worker_id, options, history) = self
+            .create_session(&request, false)
+            .await
+            .inspect_err(|error| log_backend_failure("start_chat", error))?;
         let mut execution_guard = SessionExecutionGuard::new(
             self.sessions.clone(),
             chat_id.clone(),
@@ -553,6 +555,9 @@ impl HttpBackend for AgentBackend {
                 history,
             })
             .await;
+        if let Err(error) = &result {
+            log_chat_failure("start_chat", &chat_id, error);
+        }
         let output = match result {
             Ok(response) => {
                 let status = response.status;
@@ -568,6 +573,7 @@ impl HttpBackend for AgentBackend {
                         Ok(mapped)
                     }
                     Err(error) => {
+                        log_backend_failure("start_chat", &error);
                         let recoverable = session.orchestrator.has_pending_jobs(&chat_id);
                         Self::finish_session(&self.sessions, &chat_id, &session);
                         if recoverable {
@@ -585,15 +591,16 @@ impl HttpBackend for AgentBackend {
             Err(error) => {
                 let recoverable = session.orchestrator.has_pending_jobs(&chat_id);
                 Self::finish_session(&self.sessions, &chat_id, &session);
-                if recoverable {
-                    Err(BackendError::with_chat_cancel(
+                let failure = if recoverable {
+                    BackendError::with_chat_cancel(
                         error.to_string(),
-                        chat_id,
+                        chat_id.clone(),
                         session.cancel_capability.clone(),
-                    ))
+                    )
                 } else {
-                    Err(BackendError::new(error.to_string()))
-                }
+                    BackendError::new(error.to_string())
+                };
+                Err(with_time_limit(failure, &error, &chat_id))
             }
         };
         execution_guard.disarm();
@@ -601,8 +608,10 @@ impl HttpBackend for AgentBackend {
     }
 
     async fn stream_chat(&self, request: ChatRequest) -> Result<BackendChatStream, BackendError> {
-        let (chat_id, session, llm_worker_id, options, history) =
-            self.create_session(&request, true).await?;
+        let (chat_id, session, llm_worker_id, options, history) = self
+            .create_session(&request, true)
+            .await
+            .inspect_err(|error| log_backend_failure("stream_chat", error))?;
         let input_message_count = history.len();
         let (sender, receiver) = mpsc::channel(16);
         let progress_sender = sender.clone();
@@ -640,11 +649,18 @@ impl HttpBackend for AgentBackend {
                     ChatProgress::ToolResult(result) => ChatStreamEvent::ToolResult {
                         call_id: result.call_id,
                         result: result.content,
+                        is_error: result.is_error,
                     },
                 };
                 let _ = progress_sender.try_send(Ok(event));
             }),
         ) {
+            tracing::error!(
+                operation = "stream_chat",
+                chat_id = %chat_id,
+                error = %error,
+                "Agent Server chat request failed"
+            );
             Self::remove_session(&self.sessions, &chat_id);
             return Err(BackendError::new(error.to_string()));
         }
@@ -682,23 +698,34 @@ impl HttpBackend for AgentBackend {
             || request.resume_capability.trim().is_empty()
             || request.decisions.len() != 1
         {
-            return Err(BackendError::new("the resume request is invalid"));
+            let error = BackendError::new("the resume request is invalid");
+            log_chat_refusal("resume_chat", &chat_id, &error);
+            return Err(error);
         }
-        let decision = request
-            .decisions
-            .into_iter()
-            .next()
-            .ok_or_else(|| BackendError::new("the resume request is invalid"))?;
+        let decision = request.decisions.into_iter().next().ok_or_else(|| {
+            let error = BackendError::new("the resume request is invalid");
+            log_chat_refusal("resume_chat", &chat_id, &error);
+            error
+        })?;
         if decision.call_id.trim().is_empty() {
-            return Err(BackendError::new("the resume request is invalid"));
+            let error = BackendError::new("the resume request is invalid");
+            log_chat_refusal("resume_chat", &chat_id, &error);
+            return Err(error);
         }
         self.ensure_session_sweeper();
-        let (session, active_use, restored) = match self.session_for_resume(&chat_id)? {
+        let (session, active_use, restored) = match self
+            .session_for_resume(&chat_id)
+            .inspect_err(|error| log_chat_refusal("resume_chat", &chat_id, error))?
+        {
             Some((session, active_use)) => (session, active_use, false),
             None => {
-                let restored_session = self.create_resume_session(&chat_id).await?;
-                let (session, active_use) =
-                    self.remember_session_for_resume(&chat_id, restored_session)?;
+                let restored_session = self
+                    .create_resume_session(&chat_id)
+                    .await
+                    .inspect_err(|error| log_backend_failure("resume_chat", error))?;
+                let (session, active_use) = self
+                    .remember_session_for_resume(&chat_id, restored_session)
+                    .inspect_err(|error| log_chat_refusal("resume_chat", &chat_id, error))?;
                 (session, active_use, true)
             }
         };
@@ -717,6 +744,9 @@ impl HttpBackend for AgentBackend {
                 approve: decision.decision == ApprovalDecision::Approve,
             })
             .await;
+        if let Err(error) = &result {
+            log_chat_failure("resume_chat", &chat_id, error);
+        }
         let output = match result {
             Ok(response) => {
                 let status = response.status;
@@ -732,21 +762,22 @@ impl HttpBackend for AgentBackend {
                         Ok(mapped)
                     }
                     Err(error) => {
+                        log_backend_failure("resume_chat", &error);
                         Self::finish_session(&self.sessions, &chat_id, &session);
                         Err(error)
                     }
                 }
             }
             Err(error) => {
-                if session.orchestrator.has_pending_jobs(&chat_id) {
+                let failure = if session.orchestrator.has_pending_jobs(&chat_id) {
                     Self::finish_session(&self.sessions, &chat_id, &session);
                     if restored {
-                        Err(BackendError::with_cancel_capability(
+                        BackendError::with_cancel_capability(
                             error.to_string(),
                             session.cancel_capability.clone(),
-                        ))
+                        )
                     } else {
-                        Err(BackendError::new(error.to_string()))
+                        BackendError::new(error.to_string())
                     }
                 } else {
                     if restored {
@@ -755,8 +786,9 @@ impl HttpBackend for AgentBackend {
                         // otherwise terminal resume has no live job to retain in that cache.
                         Self::remove_session_if_same(&self.sessions, &chat_id, &session);
                     }
-                    Err(BackendError::new(error.to_string()))
-                }
+                    BackendError::new(error.to_string())
+                };
+                Err(with_time_limit(failure, &error, &chat_id))
             }
         };
         execution_guard.disarm();
@@ -914,6 +946,68 @@ impl HttpBackend for AgentBackend {
     }
 }
 
+/// A chat stopped by its time limit is reported as such, with the tool jobs it left running.
+fn with_time_limit(failure: BackendError, error: &ChatError, chat_id: &str) -> BackendError {
+    match time_limit_calls(error) {
+        Some(unfinished_calls) => failure.with_time_limit(chat_id.to_owned(), unfinished_calls),
+        None => failure,
+    }
+}
+
+/// The tool jobs a chat left running, when it stopped at its time limit.
+fn time_limit_calls(error: &ChatError) -> Option<Vec<UnfinishedCall>> {
+    let ChatError::TimeLimitExceeded { unfinished_calls } = error else {
+        return None;
+    };
+    Some(
+        unfinished_calls
+            .iter()
+            .map(|call| UnfinishedCall {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                job_id: call.job_id.clone(),
+            })
+            .collect(),
+    )
+}
+
+// HTTP clients only get a generic error, so the backend keeps the reason in the log. Only
+// failures on the server side are errors; the rest are expected in normal use.
+fn log_chat_failure(operation: &'static str, chat_id: &str, error: &ChatError) {
+    match error {
+        ChatError::InvalidChatId
+        | ChatError::InvalidModelSelection
+        | ChatError::InvalidModelOptions
+        | ChatError::InvalidCallId
+        | ChatError::UnsafeHistory
+        | ChatError::EmptyHistory
+        | ChatError::ChatAlreadyActive
+        | ChatError::Cancelled
+        | ChatError::ApprovalNotFound => log_chat_refusal(operation, chat_id, error),
+        ChatError::TurnLimitExceeded
+        | ChatError::TimeLimitExceeded { .. }
+        | ChatError::OutputLimitExceeded
+        | ChatError::StaleApproval => {
+            tracing::warn!(operation, chat_id, error = %error, "Agent Server chat stopped at a limit");
+        }
+        _ => tracing::error!(operation, chat_id, error = %error, "Agent Server chat failed"),
+    }
+}
+
+fn log_chat_refusal(operation: &'static str, chat_id: &str, error: &dyn std::fmt::Display) {
+    tracing::info!(
+        operation,
+        chat_id,
+        error = %error,
+        "Agent Server chat was refused or cancelled"
+    );
+}
+
+/// For failures outside the chat loop: preparing the session or converting its result.
+fn log_backend_failure(operation: &'static str, error: &dyn std::fmt::Display) {
+    tracing::error!(operation, error = %error, "Agent Server chat request failed");
+}
+
 struct StreamExecution {
     orchestrator: Arc<ChatOrchestrator>,
     sessions: Arc<Mutex<HashMap<String, ChatSession>>>,
@@ -938,6 +1032,9 @@ async fn run_stream_execution(execution: StreamExecution) {
             history: execution.history,
         })
         .await;
+    if let Err(error) = &result {
+        log_chat_failure("stream_chat", &execution.chat_id, error);
+    }
     match result {
         Ok(response) => {
             let status = response.status;
@@ -966,11 +1063,9 @@ async fn run_stream_execution(execution: StreamExecution) {
                         &streamed_text_turns,
                     ) {
                         Ok(events) => send_events(&execution.sender, events).await,
-                        Err(_) => {
-                            let _ = execution.sender.send(Ok(ChatStreamEvent::Error {
-                                code: "unsupported_chat_output".to_owned(),
-                                message: "the orchestration result could not be represented by the HTTP contract".to_owned(),
-                            })).await;
+                        Err(error) => {
+                            log_backend_failure("stream_chat", &error);
+                            let _ = execution.sender.send(Ok(unsupported_chat_output())).await;
                             AgentBackend::finish_session(
                                 &execution.sessions,
                                 &execution.chat_id,
@@ -979,34 +1074,41 @@ async fn run_stream_execution(execution: StreamExecution) {
                         }
                     }
                 }
-                Err(_) => {
+                Err(error) => {
+                    log_backend_failure("stream_chat", &error);
                     AgentBackend::finish_session(
                         &execution.sessions,
                         &execution.chat_id,
                         &execution.session,
                     );
-                    let _ = execution.sender.send(Ok(ChatStreamEvent::Error {
-                        code: "unsupported_chat_output".to_owned(),
-                        message: "the orchestration result could not be represented by the HTTP contract".to_owned(),
-                    })).await;
+                    let _ = execution.sender.send(Ok(unsupported_chat_output())).await;
                 }
             }
         }
-        Err(_) => {
+        Err(error) => {
             AgentBackend::finish_session(
                 &execution.sessions,
                 &execution.chat_id,
                 &execution.session,
             );
-            let _ = execution
-                .sender
-                .send(Ok(ChatStreamEvent::Error {
-                    code: "orchestration_failed".to_owned(),
-                    message: "the Agent Server could not complete the chat".to_owned(),
-                }))
-                .await;
+            let event = time_limit_calls(&error)
+                .map(ChatStreamEvent::time_limit)
+                .unwrap_or_else(|| {
+                    ChatStreamEvent::failure(
+                        "orchestration_failed",
+                        "the Agent Server could not complete the chat",
+                    )
+                });
+            let _ = execution.sender.send(Ok(event)).await;
         }
     }
+}
+
+fn unsupported_chat_output() -> ChatStreamEvent {
+    ChatStreamEvent::failure(
+        "unsupported_chat_output",
+        "the orchestration result could not be represented by the HTTP contract",
+    )
 }
 
 async fn send_events(

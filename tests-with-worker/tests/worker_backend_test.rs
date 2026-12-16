@@ -486,7 +486,7 @@ async fn sub_test_load_periodic_worker_no_side_effect(
     assert!(loaded, "load_worker should succeed for periodic worker");
 
     // Give any (erroneous) periodic re-enqueue a chance to land.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let after = app_module.job_app.count().await?;
     assert_eq!(
         before, after,
@@ -508,9 +508,6 @@ fn test_worker_backend_e2e() -> Result<()> {
 
         let app_module = Arc::new(app::module::test::create_hybrid_test_app().await?);
         let worker_handle = start_test_worker(app_module.clone()).await?;
-
-        // Wait briefly for dispatcher to be ready
-        tokio::time::sleep(Duration::from_millis(500)).await;
 
         // Run all sub-tests sequentially, sharing the same worker.
         // Ordering matters: each sub-test creates a temp worker that may leave

@@ -14,12 +14,14 @@ use app_wrapper::modules::AppWrapperModule;
 use app_wrapper::workflow::definition::workflow::WorkflowSchema;
 use app_wrapper::workflow::execute::workflow::WorkflowExecutor;
 use futures::StreamExt;
-use infra::infra::job::status::JobProcessingStatusRepository;
 use infra_utils::infra::test::TEST_RUNTIME;
-use proto::jobworkerp::data::{JobId, JobProcessingStatus};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[path = "support/child_jobs.rs"]
+mod child_jobs;
+use child_jobs::{active_child_jobs, drive_until_a_child_is_enqueued};
 
 fn sleep_run(seconds: u32) -> serde_json::Value {
     serde_json::json!({
@@ -59,27 +61,6 @@ async fn executor_for_schema(schema: WorkflowSchema) -> (Arc<AppModule>, Workflo
     (app_module, executor)
 }
 
-async fn active_child_jobs(app_module: &AppModule) -> Vec<JobId> {
-    app_module
-        .repositories
-        .rdb_module
-        .as_ref()
-        .unwrap()
-        .memory_job_processing_status_repository
-        .find_status_all()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|(_, status)| {
-            matches!(
-                status,
-                JobProcessingStatus::Pending | JobProcessingStatus::Running
-            )
-        })
-        .map(|(id, _)| id)
-        .collect()
-}
-
 /// Drive the workflow for `budget`, then drop the stream. Returns the
 /// collected items (errors included) seen before the budget ran out.
 async fn run_for(executor: &WorkflowExecutor, budget: Duration) -> Vec<String> {
@@ -98,11 +79,18 @@ async fn run_for(executor: &WorkflowExecutor, budget: Duration) -> Vec<String> {
     seen
 }
 
+/// Drives the workflow until it has enqueued a child job, then drops the stream.
+async fn run_until_a_child_is_enqueued(app: &AppModule, executor: &WorkflowExecutor) {
+    let stream = executor.execute_workflow(Arc::new(opentelemetry::Context::current()));
+    futures::pin_mut!(stream);
+    drive_until_a_child_is_enqueued(app, async { while stream.next().await.is_some() {} }).await;
+}
+
 #[test]
 fn dropping_workflow_stream_keeps_child_then_explicit_cancel_removes_it() {
     TEST_RUNTIME.block_on(async {
         let (app, executor) = executor(serde_json::json!([{ "sleep": sleep_run(30) }])).await;
-        run_for(&executor, Duration::from_millis(500)).await;
+        run_until_a_child_is_enqueued(&app, &executor).await;
 
         assert_eq!(
             active_child_jobs(&app).await.len(),
@@ -246,7 +234,7 @@ fn streaming_child_survives_drop_and_is_cancelled_explicitly() {
         let mut streaming = sleep_run(30);
         streaming["useStreaming"] = serde_json::json!(true);
         let (app, executor) = executor(serde_json::json!([{ "stream": streaming }])).await;
-        run_for(&executor, Duration::from_millis(500)).await;
+        run_until_a_child_is_enqueued(&app, &executor).await;
 
         assert_eq!(active_child_jobs(&app).await.len(), 1);
 
@@ -275,7 +263,7 @@ fn script_child_is_cancelled_explicitly() {
             "code": "import time\ntime.sleep(30)"
         } } });
         let (app, executor) = executor(serde_json::json!([{ "script": script }])).await;
-        run_for(&executor, Duration::from_millis(500)).await;
+        run_until_a_child_is_enqueued(&app, &executor).await;
 
         assert_eq!(active_child_jobs(&app).await.len(), 1);
 

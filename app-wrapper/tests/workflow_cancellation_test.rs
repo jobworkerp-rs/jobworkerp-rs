@@ -33,6 +33,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/child_jobs.rs"]
+mod child_jobs;
+use child_jobs::{active_child_jobs, drive_until_a_child_is_enqueued, wait_until_no_active_child};
+
 /// Built-in COMMAND runner ID.
 const COMMAND_RUNNER_ID: i64 = 1;
 
@@ -157,6 +161,17 @@ async fn create_command_worker(app_module: &app::module::AppModule, name: &str) 
     Ok(())
 }
 
+/// The helper returns, without polling it again, when the workflow ends
+/// before any child job was enqueued.
+#[test]
+fn a_workflow_that_ends_before_enqueueing_a_child_is_not_polled_again() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let app_module = create_rdb_chan_test_app(false, false).await?;
+        drive_until_a_child_is_enqueued(&app_module, async {}).await;
+        Ok(())
+    })
+}
+
 /// A token already cancelled before `run` starts must short-circuit: the
 /// runner checks `token.is_cancelled()` up front and returns an error without
 /// ever launching the workflow. Needs no worker.
@@ -269,41 +284,6 @@ fn test_workflow_run_cancel_propagates_to_worker_name_child() -> Result<()> {
     })
 }
 
-/// Child jobs that are still Pending or Running. No worker runs in-process, so
-/// an enqueued child stays Pending until it is cancelled.
-async fn active_child_jobs(app_module: &app::module::AppModule) -> usize {
-    use infra::infra::job::status::JobProcessingStatusRepository;
-    use proto::jobworkerp::data::JobProcessingStatus;
-    app_module
-        .repositories
-        .rdb_module
-        .as_ref()
-        .unwrap()
-        .memory_job_processing_status_repository
-        .find_status_all()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|(_, status)| {
-            matches!(
-                status,
-                JobProcessingStatus::Pending | JobProcessingStatus::Running
-            )
-        })
-        .count()
-}
-
-async fn wait_until_no_active_child(app_module: &app::module::AppModule) -> usize {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        let active = active_child_jobs(app_module).await;
-        if active == 0 || tokio::time::Instant::now() >= deadline {
-            return active;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
-
 fn run_args() -> Vec<u8> {
     WorkflowRunArgs {
         workflow_source: None,
@@ -325,9 +305,8 @@ fn test_job_timeout_drop_then_request_cancellation_cancels_child() -> Result<()>
             .await?;
 
         let args = run_args();
-        let run = runner.run(&args, HashMap::new(), None);
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), run).await;
-        assert_eq!(active_child_jobs(&app).await, 1);
+        drive_until_a_child_is_enqueued(&app, runner.run(&args, HashMap::new(), None)).await;
+        assert_eq!(active_child_jobs(&app).await.len(), 1);
 
         runner.request_cancellation().await?;
         assert_eq!(wait_until_no_active_child(&app).await, 0);
@@ -368,8 +347,9 @@ fn test_run_stream_dropped_after_token_cancel_cancels_child() -> Result<()> {
             .await?;
 
         let mut stream = runner.run_stream(&run_args(), HashMap::new(), None).await?;
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await;
-        assert_eq!(active_child_jobs(&app).await, 1);
+        drive_until_a_child_is_enqueued(&app, async { while stream.next().await.is_some() {} })
+            .await;
+        assert_eq!(active_child_jobs(&app).await.len(), 1);
 
         token.cancel();
         drop(stream);
@@ -389,10 +369,12 @@ fn test_run_stream_plain_drop_keeps_child() -> Result<()> {
             .await?;
 
         let mut stream = runner.run_stream(&run_args(), HashMap::new(), None).await?;
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await;
+        drive_until_a_child_is_enqueued(&app, async { while stream.next().await.is_some() {} })
+            .await;
         drop(stream);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(active_child_jobs(&app).await, 1);
+        // Long enough for a cancellation started by the drop to show.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(active_child_jobs(&app).await.len(), 1);
         Ok(())
     })
 }

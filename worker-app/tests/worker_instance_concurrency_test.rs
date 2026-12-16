@@ -99,6 +99,16 @@ async fn test_concurrent_heartbeat_updates() {
         registrars.push(registrar);
     }
 
+    let initial_heartbeats: std::collections::HashMap<i64, i64> = repo
+        .find_all()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.id.unwrap().value, i.data.unwrap().last_heartbeat))
+        .collect();
+    // The first beat comes at once; a later millisecond makes it visible.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+
     // Start heartbeat loops concurrently
     let (shutdown_tx, _) = watch::channel(false);
     let mut heartbeat_handles = Vec::new();
@@ -111,15 +121,26 @@ async fn test_concurrent_heartbeat_updates() {
         }));
     }
 
-    // Let heartbeats run for a while
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-
-    // Verify all instances still exist and have updated heartbeats
-    let all = repo.find_all().await.unwrap();
-    assert_eq!(
-        all.len(),
-        instance_count as usize,
-        "All instances should still exist after heartbeats"
+    // Every instance gets its own heartbeat, and none is lost.
+    let all_updated = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let all = repo.find_all().await.unwrap();
+            if all.len() == instance_count as usize
+                && all.iter().all(|i| {
+                    i.data.as_ref().unwrap().last_heartbeat
+                        > initial_heartbeats[&i.id.unwrap().value]
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        all_updated.is_ok(),
+        "every instance should exist with an updated heartbeat: {:?}",
+        repo.find_all().await.unwrap()
     );
 
     // Shutdown heartbeat loops

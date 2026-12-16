@@ -26,6 +26,7 @@ chrono = { workspace = true }
 debug_stub_derive = { workspace = true }
 envy = { workspace = true }
 futures = { workspace = true }
+libloading = { workspace = true }
 moka = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 num_cpus = { workspace = true }

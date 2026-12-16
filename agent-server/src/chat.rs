@@ -1,6 +1,7 @@
 //! Model-independent chat orchestration and its injectable execution boundaries.
 
 use crate::approval::{PendingApproval, PendingApprovalStore};
+use crate::input_schema;
 use crate::model::ModelTextDeltaCallback;
 use crate::skills::{SkillCatalog, SkillSnapshot};
 use crate::tool_registry::ToolRegistry;
@@ -19,7 +20,7 @@ use tokio::time::{Instant as TokioInstant, timeout_at};
 mod validation;
 use validation::{
     sanitize_history, validate_exact_arguments, validate_model_parameters, validate_model_request,
-    validate_registered_tool, validate_tool_arguments, validate_tool_call_list,
+    validate_registered_tool, validate_tool_call_list,
 };
 
 const RESERVED_TOOL_NAMES: [&str; 3] = ["list_skills", "search_skills", "activate_skill"];
@@ -338,6 +339,24 @@ pub enum WorkerWaitError {
     Uncertain(WorkerError),
 }
 
+/// A Worker job's decoded result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerOutput {
+    pub content: Value,
+    /// The tool reported the call as failed although the job itself succeeded (an MCP tool's
+    /// `isError`). The model gets it as a failed tool result.
+    pub is_error: bool,
+}
+
+impl From<Value> for WorkerOutput {
+    fn from(content: Value) -> Self {
+        Self {
+            content,
+            is_error: false,
+        }
+    }
+}
+
 /// Enqueue by the registry-owned Worker ID and method, then observe or cancel only the returned
 /// job. The HTTP layer must never supply a Worker target directly.
 #[async_trait]
@@ -352,11 +371,18 @@ pub trait WorkerExecutor: Send + Sync {
 
     /// Legacy executors are assumed to return errors only for terminal jobs. Adapters that can
     /// fail before receiving a final result must override this and report `Uncertain`.
-    async fn wait_with_ownership(&self, job_id: &str) -> Result<Value, WorkerWaitError> {
-        self.wait(job_id).await.map_err(WorkerWaitError::Terminal)
+    async fn wait_with_ownership(&self, job_id: &str) -> Result<WorkerOutput, WorkerWaitError> {
+        self.wait(job_id)
+            .await
+            .map(WorkerOutput::from)
+            .map_err(WorkerWaitError::Terminal)
     }
 
     async fn cancel(&self, job_id: &str) -> Result<(), WorkerError>;
+
+    /// Stops owning a job without cancelling it, so it runs to completion on jobworkerp after the
+    /// chat stops waiting. Executors that keep nothing per job need not override this.
+    fn detach(&self, _job_id: &str) {}
 }
 
 #[derive(Debug, Clone)]
@@ -419,7 +445,10 @@ pub enum ChatError {
     #[error("model/worker loop reached its configured turn limit")]
     TurnLimitExceeded,
     #[error("chat exceeded its configured time limit")]
-    TimeLimitExceeded,
+    TimeLimitExceeded {
+        /// Tool jobs left running when the limit was reached; the caller, not the model, gets them.
+        unfinished_calls: Vec<UnfinishedToolCall>,
+    },
     #[error("chat output exceeded its configured size limit")]
     OutputLimitExceeded,
     #[error("chat bounds must be non-zero")]
@@ -428,6 +457,26 @@ pub enum ChatError {
     CapabilityGeneration(String),
     #[error("cancellation failed: {0}")]
     Cancellation(String),
+}
+
+/// A cancel that outlives its own limit is a failed cancellation, not the chat's time limit.
+const CANCELLATION_TIMED_OUT: &str = "cancellation exceeded its time limit";
+
+impl ChatError {
+    /// The time limit reached with no tool job left running.
+    pub(crate) fn time_limit_reached() -> Self {
+        Self::TimeLimitExceeded {
+            unfinished_calls: Vec::new(),
+        }
+    }
+}
+
+/// A tool call whose job was still running when the chat reached its time limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub job_id: String,
 }
 
 /// Produces bearer capabilities. Production uses OS randomness; deterministic issuers are useful
@@ -465,9 +514,45 @@ enum TrackedJobKind {
     Worker,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelState {
+    NotRequested,
+    /// A cancellation holds the job; only it decides what happens to the job.
+    InFlight,
+    /// A cancellation failed. The job stays owned so the cancel can be retried.
+    Failed,
+}
+
 struct TrackedJob {
     kind: TrackedJobKind,
-    cancelling: bool,
+    cancel: CancelState,
+}
+
+impl TrackedJob {
+    fn new(kind: TrackedJobKind, cancel_pending: bool) -> Self {
+        let cancel = if cancel_pending {
+            CancelState::InFlight
+        } else {
+            CancelState::NotRequested
+        };
+        Self { kind, cancel }
+    }
+
+    fn claim_cancel(&mut self) -> Option<TrackedJobKind> {
+        if self.cancel == CancelState::InFlight {
+            return None;
+        }
+        self.cancel = CancelState::InFlight;
+        Some(self.kind)
+    }
+
+    fn cancel_failed(&mut self) {
+        self.cancel = CancelState::Failed;
+    }
+
+    fn can_be_left_running(&self) -> bool {
+        self.cancel == CancelState::NotRequested
+    }
 }
 
 #[derive(Default)]
@@ -543,13 +628,9 @@ impl ExecutionTracker {
     fn add_job(&mut self, chat_id: &str, job_id: String, kind: TrackedJobKind) -> bool {
         if let Some(entry) = self.chats.get_mut(chat_id) {
             let cancel_requested = entry.cancel_requested;
-            entry.jobs.insert(
-                job_id,
-                TrackedJob {
-                    kind,
-                    cancelling: cancel_requested,
-                },
-            );
+            entry
+                .jobs
+                .insert(job_id, TrackedJob::new(kind, cancel_requested));
             return cancel_requested;
         }
         false
@@ -559,6 +640,22 @@ impl ExecutionTracker {
         if let Some(entry) = self.chats.get_mut(chat_id) {
             entry.jobs.remove(job_id);
         }
+    }
+
+    /// Stops tracking a job unless a cancellation was asked for it.
+    fn detach_job(&mut self, chat_id: &str, job_id: &str) -> bool {
+        let Some(entry) = self.chats.get_mut(chat_id) else {
+            return false;
+        };
+        if entry
+            .jobs
+            .get(job_id)
+            .is_some_and(TrackedJob::can_be_left_running)
+        {
+            entry.jobs.remove(job_id);
+            return true;
+        }
+        false
     }
 
     fn claim_cancel(
@@ -571,21 +668,15 @@ impl ExecutionTracker {
         if !constant_time_equal(entry.capability.as_bytes(), capability.as_bytes()) {
             return None;
         }
-        let job = entry.jobs.get_mut(job_id)?;
-        if job.cancelling {
-            return None;
-        }
-        job.cancelling = true;
-        Some(job.kind)
+        self.claim_internal_cancel(chat_id, job_id)
     }
 
     fn claim_internal_cancel(&mut self, chat_id: &str, job_id: &str) -> Option<TrackedJobKind> {
-        let job = self.chats.get_mut(chat_id)?.jobs.get_mut(job_id)?;
-        if job.cancelling {
-            return None;
-        }
-        job.cancelling = true;
-        Some(job.kind)
+        self.chats
+            .get_mut(chat_id)?
+            .jobs
+            .get_mut(job_id)?
+            .claim_cancel()
     }
 
     fn claim_all_cancels(
@@ -607,14 +698,7 @@ impl ExecutionTracker {
         let claimed_jobs = entry
             .jobs
             .iter_mut()
-            .filter_map(|(job_id, job)| {
-                if job.cancelling {
-                    None
-                } else {
-                    job.cancelling = true;
-                    Some((job_id.clone(), job.kind))
-                }
-            })
+            .filter_map(|(job_id, job)| job.claim_cancel().map(|kind| (job_id.clone(), kind)))
             .collect::<Vec<_>>();
         if !claimed_jobs.is_empty() || (!had_jobs && new_pending_request) {
             Some(claimed_jobs)
@@ -635,7 +719,7 @@ impl ExecutionTracker {
             .get_mut(chat_id)
             .and_then(|entry| entry.jobs.get_mut(job_id))
         {
-            job.cancelling = false;
+            job.cancel_failed();
         }
     }
 
@@ -1064,7 +1148,7 @@ impl ChatOrchestrator {
             }
             Err(_) => {
                 cancellation_claim.release();
-                Err(ChatError::TimeLimitExceeded)
+                Err(ChatError::Cancellation(CANCELLATION_TIMED_OUT.to_owned()))
             }
         }
     }
@@ -1115,7 +1199,7 @@ impl ChatOrchestrator {
                 Err(_) => {
                     cancellation_claim.release();
                     if first_error.is_none() {
-                        first_error = Some("cancellation exceeded its time limit".to_owned());
+                        first_error = Some(CANCELLATION_TIMED_OUT.to_owned());
                     }
                 }
             }
@@ -1181,7 +1265,7 @@ impl ChatOrchestrator {
         if request.approve {
             let tool =
                 match timeout_at(deadline, self.registry.current_tool(&pending.tool_name)).await {
-                    Err(_) => return Err(ChatError::TimeLimitExceeded),
+                    Err(_) => return Err(ChatError::time_limit_reached()),
                     Ok(Err(_)) | Ok(Ok(None)) => return Err(ChatError::StaleApproval),
                     Ok(Ok(Some(tool))) => tool,
                 };
@@ -1193,11 +1277,12 @@ impl ChatOrchestrator {
             if tool.worker_id != pending.worker_id
                 || tool.method != pending.method
                 || !same_target(offered, &tool)
-                || validate_tool_arguments(&pending.arguments, &offered.input_schema).is_err()
+                || input_schema::validate_arguments(&pending.arguments, &offered.input_schema)
+                    .is_err()
             {
                 return Err(ChatError::StaleApproval);
             }
-            validate_tool_arguments(&pending.arguments, &tool.input_schema)
+            input_schema::validate_arguments(&pending.arguments, &tool.input_schema)
                 .map_err(|_| ChatError::StaleApproval)?;
             let result = self
                 .execute_worker(
@@ -1312,7 +1397,7 @@ impl ChatOrchestrator {
                         .cancel_after_wait_timeout(&chat_id, &job_id, kind)
                         .await);
                 }
-                Err(None) => return Err(ChatError::TimeLimitExceeded),
+                Err(None) => return Err(ChatError::time_limit_reached()),
                 Ok(Err(error)) => {
                     if let Some(error) = observer.take_cancellation_error() {
                         return Err(ChatError::Cancellation(error));
@@ -1401,7 +1486,7 @@ impl ChatOrchestrator {
                     continue;
                 };
                 match timeout_at(deadline, self.registry.current_tool(&call.name)).await {
-                    Err(_) => return Err(ChatError::TimeLimitExceeded),
+                    Err(_) => return Err(ChatError::time_limit_reached()),
                     Ok(Err(error)) => {
                         self.append_result(
                             chat_id,
@@ -1436,7 +1521,7 @@ impl ChatOrchestrator {
                             continue;
                         }
                         if let Err(reason) =
-                            validate_tool_arguments(&call.arguments, &current.input_schema)
+                            input_schema::validate_arguments(&call.arguments, &current.input_schema)
                         {
                             self.append_result(
                                 chat_id,
@@ -1531,7 +1616,7 @@ impl ChatOrchestrator {
     ) -> Result<ToolResult, ChatError> {
         self.ensure_not_cancelled(chat_id)?;
         let job = match timeout_at(deadline, self.workers.start(tool, arguments)).await {
-            Err(_) => return Err(ChatError::TimeLimitExceeded),
+            Err(_) => return Err(ChatError::time_limit_reached()),
             Ok(Err(WorkerError::StaleSchema)) if stale_schema_is_approval_failure => {
                 return Err(ChatError::StaleApproval);
             }
@@ -1566,15 +1651,15 @@ impl ChatOrchestrator {
                 }
                 Err(_) => {
                     cancellation_claim.release();
-                    return Err(ChatError::TimeLimitExceeded);
+                    return Err(ChatError::Cancellation(
+                        "worker job cancellation exceeded its time limit".to_owned(),
+                    ));
                 }
             }
         }
         let result = timeout_at(deadline, self.workers.wait_with_ownership(&job.job_id)).await;
         match result {
-            Err(_) => Err(self
-                .cancel_after_wait_timeout(chat_id, &job.job_id, TrackedJobKind::Worker)
-                .await),
+            Err(_) => Err(self.leave_worker_running(chat_id, call_id, &tool.name, &job.job_id)),
             Ok(Err(WorkerWaitError::Terminal(error))) => {
                 self.executions
                     .lock()
@@ -1585,7 +1670,7 @@ impl ChatOrchestrator {
             Ok(Err(WorkerWaitError::Uncertain(error))) => {
                 Ok(tool_error(call_id, &tool.name, &error.to_string()))
             }
-            Ok(Ok(content)) => {
+            Ok(Ok(output)) => {
                 self.executions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1593,10 +1678,41 @@ impl ChatOrchestrator {
                 Ok(ToolResult {
                     call_id: call_id.to_owned(),
                     name: tool.name.clone(),
-                    content,
-                    is_error: false,
+                    content: output.content,
+                    is_error: output.is_error,
                 })
             }
+        }
+    }
+
+    /// At the time limit a tool job is left running instead of cancelled. Cancelling stops only
+    /// the jobworkerp side, not work the tool has already started elsewhere (an MCP server's own
+    /// operations), and a job left running keeps its result where the worker stores results. The
+    /// caller, not the model, gets the job ID.
+    ///
+    /// Nothing here awaits, so a dropped chat future cannot leave the job half detached.
+    fn leave_worker_running(
+        &self,
+        chat_id: &str,
+        call_id: &str,
+        name: &str,
+        job_id: &str,
+    ) -> ChatError {
+        let detached = self
+            .executions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detach_job(chat_id, job_id);
+        if !detached {
+            return ChatError::time_limit_reached();
+        }
+        self.workers.detach(job_id);
+        ChatError::TimeLimitExceeded {
+            unfinished_calls: vec![UnfinishedToolCall {
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                job_id: job_id.to_owned(),
+            }],
         }
     }
 
@@ -1612,7 +1728,7 @@ impl ChatOrchestrator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .claim_internal_cancel(chat_id, job_id);
         if claimed != Some(kind) {
-            return ChatError::TimeLimitExceeded;
+            return ChatError::time_limit_reached();
         }
         let mut cancellation_claim =
             CancellationClaimGuard::new(self.executions.clone(), chat_id, job_id);
@@ -1629,7 +1745,7 @@ impl ChatOrchestrator {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .forget_job(chat_id, job_id);
                 cancellation_claim.disarm();
-                ChatError::TimeLimitExceeded
+                ChatError::time_limit_reached()
             }
             Ok(Err(error)) => {
                 cancellation_claim.release();
@@ -1757,7 +1873,7 @@ impl ChatOrchestrator {
         };
         timeout_at(deadline, self.approvals.save(stored))
             .await
-            .map_err(|_| ChatError::TimeLimitExceeded)?
+            .map_err(|_| ChatError::time_limit_reached())?
             .map_err(|error| ChatError::ApprovalStore(error.to_string()))?;
         Ok(())
     }
@@ -1772,7 +1888,7 @@ impl ChatOrchestrator {
         let scoped_chat_id = scoped_approval_key(chat_id, call_id, capability);
         let stored = timeout_at(deadline, self.approvals.claim(&scoped_chat_id, call_id))
             .await
-            .map_err(|_| ChatError::TimeLimitExceeded)?
+            .map_err(|_| ChatError::time_limit_reached())?
             .map_err(|error| ChatError::ApprovalStore(error.to_string()))?
             .ok_or(ChatError::ApprovalNotFound)?;
         let Some(envelope) = stored.continuation_history.first() else {
@@ -1868,7 +1984,7 @@ impl ChatOrchestrator {
     ) -> Result<Vec<RegisteredTool>, ChatError> {
         let tools = timeout_at(deadline, self.registry.list_tools())
             .await
-            .map_err(|_| ChatError::TimeLimitExceeded)??;
+            .map_err(|_| ChatError::time_limit_reached())??;
         let mut by_name = BTreeMap::new();
         for tool in tools {
             validate_registered_tool(&tool)?;
@@ -2053,7 +2169,7 @@ fn scoped_approval_key(chat_id: &str, call_id: &str, capability: &str) -> String
 
 fn ensure_before_deadline(deadline: TokioInstant) -> Result<(), ChatError> {
     if TokioInstant::now() >= deadline {
-        Err(ChatError::TimeLimitExceeded)
+        Err(ChatError::time_limit_reached())
     } else {
         Ok(())
     }

@@ -344,7 +344,7 @@ mod tests {
             let runner = factory.get().await.unwrap();
             let name = runner.lock().await.name();
             assert_eq!(name, RunnerType::Command.as_str_name());
-            let res = factory.timeout_get(&Timeouts::wait_millis(1000)).await;
+            let res = factory.timeout_get(&Timeouts::wait_millis(100)).await;
             // timeout
             assert!(res.is_err());
             // release runner
@@ -436,7 +436,9 @@ mod tests {
             );
 
             drop(_g);
-            let _ = run_handle.await;
+            // The detached run() ends on its own, as after a real timeout; the
+            // test does not wait for it.
+            drop(run_handle);
         });
         Ok(())
     }

@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod process_deque_job_cleanup_tests {
+    use crate::app::job::indexing_test_support::wait_for_indexed_status;
     use crate::module::test::create_rdb_chan_test_app;
     use anyhow::Result;
     use infra::infra::job::status::JobProcessingStatusRepository;
@@ -400,17 +401,8 @@ mod process_deque_job_cleanup_tests {
                 )
                 .await?;
 
-            // Wait for async indexing
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-            // Verify RDB index was created
             let rdb_pool = index_repo.db_pool();
-            let query = "SELECT job_id FROM job_processing_status WHERE job_id = ?";
-            let row: Option<(i64,)> = sqlx::query_as(query)
-                .bind(job_id.value)
-                .fetch_optional(rdb_pool)
-                .await?;
-            assert!(row.is_some(), "RDB index should exist after enqueue");
+            wait_for_indexed_status(rdb_pool, &job_id, JobProcessingStatus::Pending).await?;
 
             // Simulate permanent error and cleanup
             status_repo.delete_status(&job_id).await?;

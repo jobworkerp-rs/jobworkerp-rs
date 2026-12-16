@@ -1,9 +1,9 @@
 use agent_server::approval::MemoryPendingApprovalStore;
 use agent_server::chat::{
-    ChatConfig, ChatError, ChatMessage, ChatOrchestrator, ChatProgress, ChatRequest, ChatStatus,
-    ChatToolRegistry, ModelInvocation, ModelInvoker, ModelJobObserver, ModelOptions, ModelResponse,
-    RegisteredTool, RegistryError, ResumeRequest, Role, ToolCall, WorkerError, WorkerExecutor,
-    WorkerJob, WorkerWaitError,
+    ChatConfig, ChatError, ChatMessage, ChatOrchestrator, ChatProgress, ChatRequest, ChatResponse,
+    ChatStatus, ChatToolRegistry, ModelInvocation, ModelInvoker, ModelJobObserver, ModelOptions,
+    ModelResponse, RegisteredTool, RegistryError, ResumeRequest, Role, ToolCall,
+    UnfinishedToolCall, WorkerError, WorkerExecutor, WorkerJob, WorkerOutput, WorkerWaitError,
 };
 use agent_server::model::ModelTextDeltaCallback;
 use agent_server::skills::SkillCatalog;
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Notify;
 
@@ -288,7 +288,8 @@ struct CancellationGate {
     attempts: Mutex<Vec<String>>,
     started: Notify,
     release_first: Notify,
-    block_first: std::sync::atomic::AtomicBool,
+    block_first: AtomicBool,
+    fail_next: AtomicBool,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
 }
@@ -296,6 +297,10 @@ struct CancellationGate {
 impl CancellationGate {
     fn block_first(&self) {
         self.block_first.store(true, Ordering::Relaxed);
+    }
+
+    fn fail_next(&self) {
+        self.fail_next.store(true, Ordering::Relaxed);
     }
 
     async fn delete(&self, job_id: &str) -> Result<(), String> {
@@ -306,6 +311,9 @@ impl CancellationGate {
         self.started.notify_one();
         if self.block_first.swap(false, Ordering::Relaxed) {
             self.release_first.notified().await;
+        }
+        if self.fail_next.swap(false, Ordering::Relaxed) {
+            return Err("delete failed".to_owned());
         }
         Ok(())
     }
@@ -325,6 +333,7 @@ impl Drop for InFlightDelete<'_> {
 struct GatedDeleteWorkers {
     gate: CancellationGate,
     waiting: Notify,
+    detached: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -346,6 +355,10 @@ impl WorkerExecutor for GatedDeleteWorkers {
 
     async fn cancel(&self, job_id: &str) -> Result<(), WorkerError> {
         self.gate.delete(job_id).await.map_err(WorkerError)
+    }
+
+    fn detach(&self, job_id: &str) {
+        self.detached.lock().unwrap().push(job_id.to_owned());
     }
 }
 
@@ -406,18 +419,11 @@ impl ModelInvoker for MultiJobModel {
     }
 }
 
+/// A tool whose job never finishes, recording what the orchestrator does with it.
+#[derive(Default)]
 struct TimeoutWorkers {
     cancellation_attempts: Mutex<Vec<String>>,
-    fail_next_cancellation: std::sync::atomic::AtomicBool,
-}
-
-impl TimeoutWorkers {
-    fn new(fail_first_cancellation: bool) -> Self {
-        Self {
-            cancellation_attempts: Mutex::new(Vec::new()),
-            fail_next_cancellation: std::sync::atomic::AtomicBool::new(fail_first_cancellation),
-        }
-    }
+    detached: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -441,11 +447,42 @@ impl WorkerExecutor for TimeoutWorkers {
             .lock()
             .unwrap()
             .push(job_id.to_owned());
-        if self.fail_next_cancellation.swap(false, Ordering::Relaxed) {
-            Err(WorkerError("delete failed".to_owned()))
-        } else {
-            Ok(())
-        }
+        Ok(())
+    }
+
+    fn detach(&self, job_id: &str) {
+        self.detached.lock().unwrap().push(job_id.to_owned());
+    }
+}
+
+/// A tool whose job succeeds but whose result the tool itself marks as failed.
+struct ToolErrorWorkers;
+
+#[async_trait]
+impl WorkerExecutor for ToolErrorWorkers {
+    async fn start(
+        &self,
+        _tool: &RegisteredTool,
+        _arguments: Value,
+    ) -> Result<WorkerJob, WorkerError> {
+        Ok(WorkerJob {
+            job_id: "tool-error-job".to_owned(),
+        })
+    }
+
+    async fn wait(&self, _job_id: &str) -> Result<Value, WorkerError> {
+        unreachable!("the orchestrator waits with ownership")
+    }
+
+    async fn wait_with_ownership(&self, _job_id: &str) -> Result<WorkerOutput, WorkerWaitError> {
+        Ok(WorkerOutput {
+            content: json!({"content": [{"text": {"text": "server not found"}}], "isError": true}),
+            is_error: true,
+        })
+    }
+
+    async fn cancel(&self, _job_id: &str) -> Result<(), WorkerError> {
+        Ok(())
     }
 }
 
@@ -470,7 +507,7 @@ impl WorkerExecutor for UncertainWorkers {
         Err(WorkerError("result stream transport failed".to_owned()))
     }
 
-    async fn wait_with_ownership(&self, _job_id: &str) -> Result<Value, WorkerWaitError> {
+    async fn wait_with_ownership(&self, _job_id: &str) -> Result<WorkerOutput, WorkerWaitError> {
         Err(WorkerWaitError::Uncertain(WorkerError(
             "result stream transport failed".to_owned(),
         )))
@@ -1735,7 +1772,7 @@ async fn model_turn_time_and_output_limits_stop_the_loop() {
                 vec![user_message("Respond")],
             ))
             .await,
-        Err(ChatError::TimeLimitExceeded)
+        Err(ChatError::TimeLimitExceeded { .. })
     ));
 }
 
@@ -1888,6 +1925,84 @@ async fn dropping_single_cancel_releases_the_claim_for_retry_without_parallel_de
     let _ = chat.await;
 }
 
+/// A chat whose one tool call waits on `GatedDeleteWorkers` until the chat ends.
+struct GatedToolChat {
+    _directory: TestDirectory,
+    service: Arc<ChatOrchestrator>,
+    workers: Arc<GatedDeleteWorkers>,
+    capability: String,
+    chat: tokio::task::JoinHandle<Result<ChatResponse, ChatError>>,
+}
+
+/// Returns once the tool call is waiting. The Delete gate is set by the caller afterwards, since
+/// only a cancel reaches it.
+async fn start_gated_tool_chat(chat_id: &'static str, max_elapsed_ms: u64) -> GatedToolChat {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([ModelResponse {
+        content: Value::Null,
+        tool_calls: vec![call("gated-call", "catalog_lookup", json!({"query": "q"}))],
+    }]));
+    let workers = Arc::new(GatedDeleteWorkers::default());
+    let service = Arc::new(orchestrator_with_invoker(
+        model,
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        workers.clone(),
+        ChatConfig {
+            max_elapsed: std::time::Duration::from_millis(max_elapsed_ms),
+            ..ChatConfig::default()
+        },
+    ));
+    let capability = service.prepare_chat_execution(chat_id).unwrap();
+    let waiting = workers.waiting.notified();
+    let chat_service = service.clone();
+    let chat = tokio::spawn(async move {
+        chat_service
+            .chat(chat_request(
+                chat_id,
+                vec![user_message("run the long tool")],
+            ))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+        .await
+        .unwrap();
+    GatedToolChat {
+        _directory: directory,
+        service,
+        workers,
+        capability,
+        chat,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_single_cancel_is_a_cancellation_failure_not_a_time_limit() {
+    let chat_id = "chat-slow-single-cancel";
+    let GatedToolChat {
+        _directory,
+        service,
+        workers,
+        capability,
+        chat,
+    } = start_gated_tool_chat(chat_id, 300).await;
+    workers.gate.block_first();
+
+    let cancelled = service.cancel(chat_id, &capability, "gated-job").await;
+
+    assert!(
+        matches!(cancelled, Err(ChatError::Cancellation(_))),
+        "{cancelled:?}"
+    );
+    let _ = chat.await;
+    assert!(service.has_pending_jobs(chat_id));
+}
+
 #[tokio::test]
 async fn dropping_cancel_all_releases_every_claim_including_unattempted_jobs() {
     let directory = TestDirectory::new();
@@ -1961,6 +2076,59 @@ async fn dropping_cancel_all_releases_every_claim_including_unattempted_jobs() {
     assert_eq!(model.gate.max_in_flight.load(Ordering::Relaxed), 1);
     chat.abort();
     let _ = chat.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_cancel_of_a_just_started_tool_job_is_a_cancellation_failure_not_a_time_limit() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([ModelResponse {
+        content: Value::Null,
+        tool_calls: vec![call("slow-cancel", "catalog_lookup", json!({"query": "q"}))],
+    }]));
+    let workers = Arc::new(StartGateWorkers::default());
+    workers.gate.block_first();
+    let service = Arc::new(orchestrator_with_invoker(
+        model,
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        workers.clone(),
+        ChatConfig {
+            max_elapsed: std::time::Duration::from_millis(300),
+            ..ChatConfig::default()
+        },
+    ));
+    let chat_id = "chat-slow-start-cancel";
+    let capability = service.prepare_chat_execution(chat_id).unwrap();
+    let start_started = workers.started.notified();
+    let chat_service = service.clone();
+    let chat = tokio::spawn(async move {
+        chat_service
+            .chat(chat_request(chat_id, vec![user_message("start the tool")]))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), start_started)
+        .await
+        .unwrap();
+    assert!(service.cancel_all_jobs(chat_id, &capability).await.unwrap());
+    workers.release_start.notify_one();
+
+    let result = chat.await.unwrap();
+
+    assert!(
+        matches!(result, Err(ChatError::Cancellation(_))),
+        "{result:?}"
+    );
+    assert!(service.has_pending_jobs(chat_id));
+    assert!(service.cancel_all_jobs(chat_id, &capability).await.unwrap());
+    assert_eq!(
+        workers.gate.attempts.lock().unwrap().as_slice(),
+        ["late-gated-job", "late-gated-job"]
+    );
 }
 
 #[tokio::test]
@@ -2043,28 +2211,15 @@ async fn dropping_cancelled_worker_start_releases_its_job_claim_for_retry() {
 }
 
 #[tokio::test]
-async fn dropping_timeout_cleanup_releases_its_claim_for_cancel_all_retry() {
+async fn dropping_model_timeout_cleanup_releases_its_claim_for_cancel_all_retry() {
     let directory = TestDirectory::new();
-    let model = Arc::new(FakeModel::with_responses([ModelResponse {
-        content: Value::Null,
-        tool_calls: vec![call(
-            "timeout-cancel",
-            "catalog_lookup",
-            json!({"query": "q"}),
-        )],
-    }]));
-    let workers = Arc::new(GatedDeleteWorkers::default());
-    workers.gate.block_first();
+    let model = Arc::new(ObservableModel::new(507, false, false));
+    model.block_next_cancellation();
     let service = Arc::new(orchestrator_with_invoker(
-        model,
+        model.clone(),
         directory.skill_catalog(),
-        Arc::new(FakeRegistry::with_tools([worker_tool(
-            "catalog_lookup",
-            77,
-            "lookup",
-            false,
-        )])),
-        workers.clone(),
+        Arc::new(FakeRegistry::default()),
+        Arc::new(FakeWorkers::default()),
         ChatConfig {
             max_elapsed: std::time::Duration::from_millis(100),
             ..ChatConfig::default()
@@ -2073,21 +2228,17 @@ async fn dropping_timeout_cleanup_releases_its_claim_for_cancel_all_retry() {
     let capability = service
         .prepare_chat_execution("chat-timeout-abort")
         .unwrap();
-    let waiting = workers.waiting.notified();
+    let cancel_started = model.cancel_started.notified();
     let chat_service = service.clone();
     let chat = tokio::spawn(async move {
         chat_service
             .chat(chat_request(
                 "chat-timeout-abort",
-                vec![user_message("run the long tool")],
+                vec![user_message("wait for the slow model")],
             ))
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
-        .await
-        .unwrap();
-    let delete_started = workers.gate.started.notified();
-    tokio::time::timeout(std::time::Duration::from_secs(2), delete_started)
+    tokio::time::timeout(std::time::Duration::from_secs(2), cancel_started)
         .await
         .unwrap();
 
@@ -2110,10 +2261,50 @@ async fn dropping_timeout_cleanup_releases_its_claim_for_cancel_all_retry() {
         .unwrap()
     );
     assert_eq!(
-        workers.gate.attempts.lock().unwrap().as_slice(),
-        ["gated-job", "gated-job"]
+        model.cancellation_attempts.lock().unwrap().as_slice(),
+        [507, 507]
     );
-    assert_eq!(workers.gate.max_in_flight.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tool_job_claimed_by_a_user_cancel_is_left_to_that_cancel_at_the_time_limit() {
+    let GatedToolChat {
+        _directory,
+        service,
+        workers,
+        capability,
+        chat,
+    } = start_gated_tool_chat("chat-cancel-race", 300).await;
+    workers.gate.block_first();
+    // The cancel has its own limit of the same length as the chat's. Starting it halfway through
+    // the chat (on the paused clock) leaves it time to finish after the chat reaches its limit.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let delete_started = workers.gate.started.notified();
+    let cancel_service = service.clone();
+    let cancel_capability = capability.clone();
+    let cancel = tokio::spawn(async move {
+        cancel_service
+            .cancel_all_jobs("chat-cancel-race", &cancel_capability)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), delete_started)
+        .await
+        .unwrap();
+
+    let result = chat.await.unwrap();
+
+    assert!(
+        matches!(&result, Err(ChatError::TimeLimitExceeded { unfinished_calls }) if unfinished_calls.is_empty()),
+        "{result:?}"
+    );
+    assert!(workers.detached.lock().unwrap().is_empty());
+    workers.gate.release_first.notify_one();
+    assert!(cancel.await.unwrap().unwrap());
+    assert_eq!(
+        workers.gate.attempts.lock().unwrap().as_slice(),
+        ["gated-job"]
+    );
+    assert!(!service.has_pending_jobs("chat-cancel-race"));
 }
 
 #[tokio::test]
@@ -2322,7 +2513,7 @@ async fn cancellation_requested_during_llm_enqueue_is_applied_as_soon_as_the_job
 }
 
 #[tokio::test]
-async fn tool_wait_timeout_attempts_cancel_and_retains_failed_cleanup_for_retry() {
+async fn tool_wait_timeout_leaves_the_job_running_and_reports_it_to_the_caller() {
     let directory = TestDirectory::new();
     let model = Arc::new(FakeModel::with_responses([ModelResponse {
         content: Value::Null,
@@ -2332,9 +2523,9 @@ async fn tool_wait_timeout_attempts_cancel_and_retains_failed_cleanup_for_retry(
             json!({"query": "q"}),
         )],
     }]));
-    let workers = Arc::new(TimeoutWorkers::new(true));
+    let workers = Arc::new(TimeoutWorkers::default());
     let service = Arc::new(orchestrator_with_invoker(
-        model,
+        model.clone(),
         directory.skill_catalog(),
         Arc::new(FakeRegistry::with_tools([worker_tool(
             "catalog_lookup",
@@ -2356,40 +2547,98 @@ async fn tool_wait_timeout_attempts_cancel_and_retains_failed_cleanup_for_retry(
             vec![user_message("run the long tool")],
         ))
         .await;
-    assert!(matches!(result, Err(ChatError::Cancellation(_))));
-    assert_eq!(
-        workers.cancellation_attempts.lock().unwrap().as_slice(),
-        ["timeout-job"]
-    );
-    assert!(service.has_pending_jobs("chat-tool-timeout"));
 
+    match result {
+        Err(ChatError::TimeLimitExceeded { unfinished_calls }) => assert_eq!(
+            unfinished_calls,
+            [UnfinishedToolCall {
+                call_id: "timeout-call".to_owned(),
+                name: "catalog_lookup".to_owned(),
+                job_id: "timeout-job".to_owned(),
+            }]
+        ),
+        other => panic!("expected the time limit, got {other:?}"),
+    }
+    assert!(workers.cancellation_attempts.lock().unwrap().is_empty());
+    assert_eq!(workers.detached.lock().unwrap().as_slice(), ["timeout-job"]);
+    assert!(!service.has_pending_jobs("chat-tool-timeout"));
+    // The model never sees the unfinished call: the chat ends before another turn.
+    assert_eq!(model.invocations.lock().unwrap().len(), 1);
     assert!(
-        service
+        !service
             .cancel_all_jobs("chat-tool-timeout", &capability)
             .await
             .unwrap()
     );
-    assert_eq!(
-        workers.cancellation_attempts.lock().unwrap().as_slice(),
-        ["timeout-job", "timeout-job"]
+    assert!(workers.cancellation_attempts.lock().unwrap().is_empty());
+}
+
+#[derive(Clone, Copy)]
+enum UserCancel {
+    AllJobs,
+    OneJob,
+}
+
+/// A user asked to cancel the tool job and the Delete failed before the time limit. The job must
+/// stay owned so the caller can retry the cancel, instead of being left running.
+async fn assert_a_failed_user_cancel_keeps_the_tool_job_at_the_time_limit(route: UserCancel) {
+    let chat_id = "chat-failed-user-cancel";
+    let GatedToolChat {
+        _directory,
+        service,
+        workers,
+        capability,
+        chat,
+    } = start_gated_tool_chat(chat_id, 300).await;
+    workers.gate.fail_next();
+
+    let cancelled = match route {
+        UserCancel::AllJobs => service.cancel_all_jobs(chat_id, &capability).await,
+        UserCancel::OneJob => service.cancel(chat_id, &capability, "gated-job").await,
+    };
+    assert!(
+        matches!(cancelled, Err(ChatError::Cancellation(_))),
+        "{cancelled:?}"
     );
-    assert!(!service.has_pending_jobs("chat-tool-timeout"));
+
+    let result = chat.await.unwrap();
+
+    assert!(
+        matches!(&result, Err(ChatError::TimeLimitExceeded { unfinished_calls }) if unfinished_calls.is_empty()),
+        "{result:?}"
+    );
+    assert!(workers.detached.lock().unwrap().is_empty());
+    assert!(service.has_pending_jobs(chat_id));
+    assert!(service.cancel_all_jobs(chat_id, &capability).await.unwrap());
+    assert_eq!(
+        workers.gate.attempts.lock().unwrap().as_slice(),
+        ["gated-job", "gated-job"]
+    );
+    assert!(!service.has_pending_jobs(chat_id));
 }
 
 #[tokio::test]
-async fn tool_wait_timeout_with_successful_cleanup_reports_timeout_without_pending_jobs() {
+async fn a_tool_job_whose_cancel_all_failed_stays_owned_at_the_time_limit() {
+    assert_a_failed_user_cancel_keeps_the_tool_job_at_the_time_limit(UserCancel::AllJobs).await;
+}
+
+#[tokio::test]
+async fn a_tool_job_whose_single_cancel_failed_stays_owned_at_the_time_limit() {
+    assert_a_failed_user_cancel_keeps_the_tool_job_at_the_time_limit(UserCancel::OneJob).await;
+}
+
+#[tokio::test]
+async fn a_failed_tool_result_reaches_the_model_and_the_progress_as_an_error() {
     let directory = TestDirectory::new();
-    let model = Arc::new(FakeModel::with_responses([ModelResponse {
-        content: Value::Null,
-        tool_calls: vec![call(
-            "timeout-call",
-            "catalog_lookup",
-            json!({"query": "q"}),
-        )],
-    }]));
-    let workers = Arc::new(TimeoutWorkers::new(false));
+    let model = Arc::new(FakeModel::with_responses([
+        ModelResponse {
+            content: Value::Null,
+            tool_calls: vec![call("mcp-call", "catalog_lookup", json!({"query": "q"}))],
+        },
+        final_response("the server was not found"),
+    ]));
     let service = orchestrator_with_invoker(
-        model,
+        model.clone(),
         directory.skill_catalog(),
         Arc::new(FakeRegistry::with_tools([worker_tool(
             "catalog_lookup",
@@ -2397,27 +2646,42 @@ async fn tool_wait_timeout_with_successful_cleanup_reports_timeout_without_pendi
             "lookup",
             false,
         )])),
-        workers.clone(),
-        ChatConfig {
-            max_elapsed: std::time::Duration::from_millis(100),
-            ..ChatConfig::default()
-        },
+        Arc::new(ToolErrorWorkers),
+        ChatConfig::default(),
     );
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let progress_sink = progress.clone();
+    service
+        .set_progress_callback(
+            "chat-tool-error",
+            Arc::new(move |event| progress_sink.lock().unwrap().push(event)),
+        )
+        .unwrap();
 
-    assert!(matches!(
-        service
-            .chat(chat_request(
-                "chat-tool-timeout-clean",
-                vec![user_message("run the long tool")],
-            ))
-            .await,
-        Err(ChatError::TimeLimitExceeded)
-    ));
+    let response = service
+        .chat(chat_request(
+            "chat-tool-error",
+            vec![user_message("look up q")],
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status, ChatStatus::Completed);
+    let invocations = model.invocations.lock().unwrap();
+    let tool_message = invocations[1]
+        .history
+        .iter()
+        .find(|message| message.role == Role::Tool)
+        .unwrap();
+    assert!(tool_message.tool_results[0].is_error);
     assert_eq!(
-        workers.cancellation_attempts.lock().unwrap().as_slice(),
-        ["timeout-job"]
+        tool_message.tool_results[0].content["content"][0]["text"]["text"],
+        "server not found"
     );
-    assert!(!service.has_pending_jobs("chat-tool-timeout-clean"));
+    assert!(progress.lock().unwrap().iter().any(|event| matches!(
+        event,
+        ChatProgress::ToolResult(result) if result.call_id == "mcp-call" && result.is_error
+    )));
 }
 
 #[tokio::test]

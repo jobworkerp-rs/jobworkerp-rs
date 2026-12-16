@@ -116,6 +116,9 @@ pub async fn start_server_with_shutdown(
     // reflection
     let reflection = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(FILE_DESCRIPTOR_SET)
+        // The google.rpc types, so that clients such as grpcurl can decode the
+        // ErrorInfo details of PluginService errors.
+        .register_encoded_file_descriptor_set(tonic_types::pb::FILE_DESCRIPTOR_SET)
         .build_v1()
         .unwrap();
     // Plain gRPC only, in both branches: installing a plugin runs its code,

@@ -7,6 +7,7 @@ use app::app::plugin_install::error::{
     PluginInstallError, PluginInstallErrorClass, PluginInstallErrorReason,
 };
 use app::app::plugin_install::header::InstallHeader;
+use app::app::plugin_install::host_probe;
 use app::app::plugin_install::receive::stalled;
 use app::app::plugin_install::{PluginInstallApp, PluginInstallContext};
 use command_utils::trace::Tracing;
@@ -14,7 +15,8 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use jobworkerp_runner::runner::plugins::ffi::{PLUGIN_V2_ABI_MAJOR, PLUGIN_V2_ABI_MINOR};
 use proto::jobworkerp::data::{
-    InstalledPlugin, PluginAbiVersion, PluginInstallCapabilities, PluginInstallUnavailableReason,
+    CudaLibraries, InstalledPlugin, PluginAbiVersion, PluginInstallCapabilities,
+    PluginInstallUnavailableReason,
 };
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -44,9 +46,19 @@ pub trait PluginGrpc {
     fn context(&self) -> &PluginInstallContext;
 }
 
-fn capabilities(context: &PluginInstallContext) -> PluginInstallCapabilities {
+async fn capabilities(context: &PluginInstallContext) -> PluginInstallCapabilities {
+    let enabled = context.app().is_some();
+    // Probing loads the CUDA libraries; it is worth it only where a plugin can
+    // be installed (in Scalable, this process is not the one running plugins).
+    let cuda_libraries = if enabled {
+        host_probe::cuda_libraries()
+            .await
+            .map(|loadable| CudaLibraries { loadable })
+    } else {
+        None
+    };
     PluginInstallCapabilities {
-        enabled: context.app().is_some(),
+        enabled,
         unavailable_reason: context.unavailable_reason().map(|reason| reason as i32),
         target: env!("JOBWORKERP_BUILD_TARGET").to_string(),
         abi: Some(PluginAbiVersion {
@@ -55,6 +67,8 @@ fn capabilities(context: &PluginInstallContext) -> PluginInstallCapabilities {
         }),
         max_file_bytes: context.config().max_bytes,
         free_bytes: context.app().and_then(|app| app.free_bytes()),
+        x86_64_level: host_probe::x86_64_level(),
+        cuda_libraries,
     }
 }
 
@@ -144,12 +158,10 @@ async fn first_header(
     }
 }
 
-/// Starts the span of an RPC without the request's metadata, which holds the
-/// `jobworkerp-auth` token that guards plugin installs. The span ends when
-/// the returned value is dropped.
+/// Starts the span of an RPC. The span ends when the returned value is dropped.
 #[must_use]
 fn trace<S: Tracing, R: Debug>(rpc: &'static str, request: &Request<R>) -> impl Sized + use<S, R> {
-    S::trace_request("plugin", rpc, &super::without_metadata(request))
+    S::trace_request("plugin", rpc, request)
 }
 
 #[tonic::async_trait]
@@ -164,7 +176,7 @@ impl<T: PluginGrpc + Tracing + Send + Debug + Sync + 'static> PluginService for 
         request: Request<GetPluginInstallCapabilitiesRequest>,
     ) -> Result<Response<PluginInstallCapabilities>, Status> {
         let _s = trace::<Self, _>("get_capabilities", &request);
-        Ok(Response::new(capabilities(self.context())))
+        Ok(Response::new(capabilities(self.context()).await))
     }
 
     #[tracing::instrument(level = "info", skip(self, request), fields(method = "install"))]
@@ -257,58 +269,40 @@ impl Tracing for PluginGrpcImpl {}
 mod tests {
     use super::*;
     use crate::proto::jobworkerp::service::plugin_service_server::PluginService;
+    use crate::service::trace_capture::{TOKEN, request_attributes, request_in_trace};
     use jobworkerp_base::plugin_install_config::PluginInstallConfig;
-    use opentelemetry::global;
-    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
-
-    const TOKEN: &str = "private-auth-token";
-
-    fn with_token<T>(body: T) -> Request<T> {
-        let mut request = Request::new(body);
-        request
-            .metadata_mut()
-            .insert("jobworkerp-auth", TOKEN.parse().unwrap());
-        request
-    }
 
     #[tokio::test]
     async fn the_traced_request_leaves_out_the_auth_token() {
-        let exporter = InMemorySpanExporter::default();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let previous = global::tracer_provider();
-        global::set_tracer_provider(provider.clone());
-
+        const TRACE_ID: &str = "00000000000000000000000000000590";
         let service = PluginGrpcImpl::new(PluginInstallContext::new(
             PluginInstallConfig::default(),
             Err(PluginInstallUnavailableReason::Disabled),
         ));
         let _ = service
-            .get_capabilities(with_token(GetPluginInstallCapabilitiesRequest {}))
+            .get_capabilities(request_in_trace(
+                GetPluginInstallCapabilitiesRequest {},
+                TRACE_ID,
+            ))
             .await;
         let _ = service
-            .uninstall(with_token(UninstallPluginRequest {
-                plugin_id: "traced-plugin".to_string(),
-                force: false,
-            }))
+            .uninstall(request_in_trace(
+                UninstallPluginRequest {
+                    plugin_id: "traced-plugin".to_string(),
+                    force: false,
+                },
+                TRACE_ID,
+            ))
             .await;
         let _ = service
-            .find_installed_list(with_token(FindInstalledPluginListRequest {}))
+            .find_installed_list(request_in_trace(
+                FindInstalledPluginListRequest {},
+                TRACE_ID,
+            ))
             .await;
 
-        provider.force_flush().unwrap();
-        let spans = exporter.get_finished_spans().unwrap();
-        global::set_tracer_provider(previous);
-
-        let rendered: Vec<String> = spans
-            .iter()
-            .filter(|span| span.instrumentation_scope.name() == "plugin")
-            .flat_map(|span| &span.attributes)
-            .filter(|kv| kv.key.as_str() == "request")
-            .map(|kv| kv.value.to_string())
-            .collect();
-        assert_eq!(rendered.len(), 3, "{spans:?}");
+        let rendered = request_attributes(TRACE_ID);
+        assert_eq!(rendered.len(), 3, "{rendered:?}");
         assert!(rendered.iter().any(|r| r.contains("traced-plugin")));
         for request in &rendered {
             assert!(!request.contains(TOKEN), "{request}");

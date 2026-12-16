@@ -34,6 +34,10 @@ pub enum PluginFileRejection {
     Unreadable(String),
     #[error("not a shared library format of this host ({expected})")]
     UnsupportedFormat { expected: &'static str },
+    #[error(
+        "universal (fat) Mach-O binaries are not supported; send a single-architecture library"
+    )]
+    UniversalBinary,
     #[error("malformed plugin file: {0}")]
     Malformed(String),
     #[error("not a shared library")]
@@ -60,15 +64,17 @@ pub fn check_v2_plugin_file(path: &Path) -> Result<(), PluginFileRejection> {
 /// Blocking: reads the file. Only the parts the check needs are read, so a
 /// large library is not held in memory as a whole.
 pub fn check_v2_plugin<R: Read + Seek>(reader: R) -> Result<(), PluginFileRejection> {
-    let (format_name, host_kinds) = HOST_LIBRARY_FORMAT;
-    let unsupported = || PluginFileRejection::UnsupportedFormat {
-        expected: format_name,
-    };
+    check_plugin_as(reader, &HOST_LIBRARY_FORMAT)
+}
+
+/// [`check_v2_plugin`] on a host whose loader opens `format`.
+fn check_plugin_as<R: Read + Seek>(
+    reader: R,
+    format: &LibraryFormat,
+) -> Result<(), PluginFileRejection> {
     let cache = ReadCache::new(reader);
-    let kind = FileKind::parse(&cache).map_err(|_| unsupported())?;
-    if !host_kinds.contains(&kind) {
-        return Err(unsupported());
-    }
+    let kind = FileKind::parse(&cache).map_err(|_| format.unsupported())?;
+    format.check_kind(kind)?;
     // The format is known from here on, so a parse failure means a broken
     // file, which is rejected rather than handed to dlopen.
     let file = object::File::parse(&cache).map_err(malformed)?;
@@ -94,16 +100,59 @@ pub fn check_v2_plugin<R: Read + Seek>(reader: R) -> Result<(), PluginFileReject
     entry_points.verdict()
 }
 
-/// The library format this host's loader opens: its name and the file
-/// kinds that have it. Universal (fat) Mach-O binaries are left out: the
-/// loader would pick a slice that this check did not look at.
-const HOST_LIBRARY_FORMAT: (&str, &[FileKind]) = if cfg!(target_os = "macos") {
-    ("Mach-O", &[FileKind::MachO32, FileKind::MachO64])
-} else if cfg!(target_os = "linux") {
-    ("ELF", &[FileKind::Elf32, FileKind::Elf64])
-} else {
-    ("none supported", &[])
+/// A library format a host's loader opens.
+struct LibraryFormat {
+    name: &'static str,
+    /// The single-architecture file kinds accepted.
+    kinds: &'static [FileKind],
+    /// Universal binaries of the format, refused with their own reason:
+    /// the loader would pick a slice that this check did not look at.
+    universal_kinds: &'static [FileKind],
+}
+
+const ELF: LibraryFormat = LibraryFormat {
+    name: "ELF",
+    kinds: &[FileKind::Elf32, FileKind::Elf64],
+    universal_kinds: &[],
 };
+
+const MACH_O: LibraryFormat = LibraryFormat {
+    name: "Mach-O",
+    kinds: &[FileKind::MachO32, FileKind::MachO64],
+    universal_kinds: &[FileKind::MachOFat32, FileKind::MachOFat64],
+};
+
+const NO_LIBRARY_FORMAT: LibraryFormat = LibraryFormat {
+    name: "none supported",
+    kinds: &[],
+    universal_kinds: &[],
+};
+
+const HOST_LIBRARY_FORMAT: LibraryFormat = if cfg!(target_os = "macos") {
+    MACH_O
+} else if cfg!(target_os = "linux") {
+    ELF
+} else {
+    NO_LIBRARY_FORMAT
+};
+
+impl LibraryFormat {
+    fn check_kind(&self, kind: FileKind) -> Result<(), PluginFileRejection> {
+        if self.kinds.contains(&kind) {
+            Ok(())
+        } else if self.universal_kinds.contains(&kind) {
+            Err(PluginFileRejection::UniversalBinary)
+        } else {
+            Err(self.unsupported())
+        }
+    }
+
+    fn unsupported(&self) -> PluginFileRejection {
+        PluginFileRejection::UnsupportedFormat {
+            expected: self.name,
+        }
+    }
+}
 
 /// Which loader entry points a library exports.
 #[derive(Default)]
@@ -308,6 +357,46 @@ mod tests {
             check_v2_plugin(std::io::Cursor::new(b"not a library".to_vec())),
             Err(PluginFileRejection::UnsupportedFormat { .. })
         ));
+    }
+
+    /// The start of a universal (fat) Mach-O file: its magic and no
+    /// architectures, padded to the 16 bytes `FileKind` reads.
+    fn fat_header(magic: u32) -> std::io::Cursor<Vec<u8>> {
+        let mut header = magic.to_be_bytes().to_vec();
+        header.resize(16, 0);
+        std::io::Cursor::new(header)
+    }
+
+    #[test]
+    fn universal_binaries_are_rejected_by_their_own_reason_on_mach_o_hosts_only() {
+        use object::macho::{FAT_MAGIC, FAT_MAGIC_64};
+        for magic in [FAT_MAGIC, FAT_MAGIC_64] {
+            assert_eq!(
+                check_plugin_as(fat_header(magic), &MACH_O),
+                Err(PluginFileRejection::UniversalBinary),
+                "{magic:x}"
+            );
+            assert_eq!(
+                check_plugin_as(fat_header(magic), &ELF),
+                Err(ELF.unsupported()),
+                "{magic:x}"
+            );
+        }
+        assert_eq!(MACH_O.check_kind(FileKind::MachO64), Ok(()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn this_host_rejects_universal_binaries() {
+        let expected = if cfg!(target_os = "macos") {
+            PluginFileRejection::UniversalBinary
+        } else {
+            ELF.unsupported()
+        };
+        assert_eq!(
+            check_v2_plugin(fat_header(object::macho::FAT_MAGIC)),
+            Err(expected)
+        );
     }
 
     #[cfg(all(

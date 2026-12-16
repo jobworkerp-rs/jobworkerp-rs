@@ -76,50 +76,85 @@ impl PythonCommandRunner {
         Ok(())
     }
 
-    /// Kill a process with graceful shutdown attempt (SIGTERM first, then SIGKILL)
-    async fn graceful_kill_process_by_pid(pid: u32) -> Result<()> {
+    /// How long a cancelled process gets to exit on SIGTERM before SIGKILL.
+    const GRACEFUL_KILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// How often a cancelled process is checked for having exited.
+    const EXIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// Kill a process with graceful shutdown attempt (SIGTERM first, then
+    /// SIGKILL once `grace` has passed without the process exiting)
+    async fn graceful_kill_process_by_pid(pid: u32, grace: std::time::Duration) -> Result<()> {
         #[cfg(unix)]
         {
+            use nix::errno::Errno;
             use nix::sys::signal::{Signal, kill};
             use nix::unistd::Pid;
 
-            // First try SIGTERM for graceful shutdown
-            if let Err(e) = kill(Pid::from_raw(pid as i32), Signal::SIGTERM) {
-                tracing::warn!("Failed to send SIGTERM to process {}: {}", pid, e);
-            } else {
-                tracing::debug!("Sent SIGTERM to process {}", pid);
+            match kill(Pid::from_raw(pid as i32), Signal::SIGTERM) {
+                Ok(()) => tracing::debug!("Sent SIGTERM to process {}", pid),
+                Err(Errno::ESRCH) => {
+                    tracing::debug!("Process {} already terminated", pid);
+                    return Ok(());
+                }
+                Err(e) => tracing::warn!("Failed to send SIGTERM to process {}: {}", pid, e),
             }
 
-            // Wait for graceful shutdown with 5 second timeout
-            let timeout_duration = std::time::Duration::from_secs(5);
-            tokio::time::sleep(timeout_duration).await;
-
-            // Try not to send signal but to check if process still exists
-            match kill(Pid::from_raw(pid as i32), None) {
-                Ok(_) => {
-                    // Process still exists, force kill with SIGKILL
+            let deadline = tokio::time::Instant::now() + grace;
+            while Self::process_is_alive(pid) {
+                if tokio::time::Instant::now() >= deadline {
                     tracing::warn!(
                         "Process {} did not terminate gracefully, force killing",
                         pid
                     );
                     Self::kill_process_by_pid(pid)?;
                     tracing::debug!("Sent SIGKILL to process {}", pid);
+                    return Ok(());
                 }
-                Err(_) => {
-                    // Process no longer exists (terminated gracefully)
-                    tracing::debug!("Process {} terminated gracefully", pid);
-                }
+                tokio::time::sleep(Self::EXIT_POLL_INTERVAL).await;
             }
+            tracing::debug!("Process {} terminated gracefully", pid);
         }
 
         #[cfg(windows)]
         {
             // Windows doesn't have SIGTERM, so we directly terminate
+            let _ = grace;
             Self::kill_process_by_pid(pid)?;
             tracing::debug!("Terminated process {}", pid);
         }
 
         Ok(())
+    }
+
+    /// Whether the process still runs. Only ESRCH means it is gone (EPERM
+    /// means it exists), and an exited process that no one has reaped yet
+    /// is a zombie, which still accepts signals.
+    #[cfg(unix)]
+    fn process_is_alive(pid: u32) -> bool {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+
+        match kill(Pid::from_raw(pid as i32), None) {
+            Err(Errno::ESRCH) => false,
+            _ => !Self::is_zombie(pid),
+        }
+    }
+
+    #[cfg(unix)]
+    fn is_zombie(pid: u32) -> bool {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+
+        let pid = Pid::from_u32(pid);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        system
+            .process(pid)
+            .is_some_and(|process| process.status() == ProcessStatus::Zombie)
     }
 
     /// Constructor with cancellation monitoring to enable proper resource cleanup
@@ -500,9 +535,11 @@ impl CancelMonitoring for PythonCommandRunner {
         let mut cancel_flag = self.process_cancel.lock().await;
         *cancel_flag = true;
 
-        match *self.current_process_id.lock().await {
+        // Forgotten once killed: the pid may later belong to another process.
+        let process_id = self.current_process_id.lock().await.take();
+        match process_id {
             Some(pid) => {
-                let _ = Self::graceful_kill_process_by_pid(pid)
+                let _ = Self::graceful_kill_process_by_pid(pid, Self::GRACEFUL_KILL_TIMEOUT)
                     .await
                     .map_err(|e| tracing::error!("Failed to kill Python process {}: {}", pid, e));
                 tracing::info!("PythonCommandRunner: cancelled process by PID: {}", pid);
@@ -555,6 +592,99 @@ impl CancelMonitoring for PythonCommandRunner {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod graceful_kill {
+        use super::*;
+        use std::io::BufRead;
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        /// A shell that ignores SIGTERM, returned once the trap is installed.
+        fn spawn_sigterm_ignoring() -> std::process::Child {
+            let mut child = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "trap '' TERM; echo ready; while :; do sleep 0.05; done",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.as_mut().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "ready");
+            child
+        }
+
+        #[tokio::test]
+        async fn returns_as_soon_as_the_process_ends_on_sigterm() {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let started = Instant::now();
+            PythonCommandRunner::graceful_kill_process_by_pid(child.id(), Duration::from_secs(5))
+                .await
+                .unwrap();
+            // Not reaped yet, so the process is a zombie while this waits.
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                child.wait().unwrap().signal(),
+                Some(nix::sys::signal::Signal::SIGTERM as i32)
+            );
+        }
+
+        #[tokio::test]
+        async fn kills_a_process_that_ignores_sigterm_after_the_grace_period() {
+            let mut child = spawn_sigterm_ignoring();
+            let grace = Duration::from_millis(200);
+            let started = Instant::now();
+            PythonCommandRunner::graceful_kill_process_by_pid(child.id(), grace)
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert!(elapsed >= grace, "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+            assert_eq!(
+                child.wait().unwrap().signal(),
+                Some(nix::sys::signal::Signal::SIGKILL as i32)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_process_that_already_ended_is_not_an_error() {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            let started = Instant::now();
+            PythonCommandRunner::graceful_kill_process_by_pid(pid, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+
+        #[tokio::test]
+        async fn cancellation_forgets_the_killed_process() {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let mut runner = PythonCommandRunner::new();
+            *runner.current_process_id.lock().await = Some(child.id());
+            runner.request_cancellation().await.unwrap();
+            assert_eq!(*runner.current_process_id.lock().await, None);
+            assert_eq!(
+                child.wait().unwrap().signal(),
+                Some(nix::sys::signal::Signal::SIGTERM as i32)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_python_runner() {

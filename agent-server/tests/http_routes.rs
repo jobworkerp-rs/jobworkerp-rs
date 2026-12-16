@@ -7,7 +7,7 @@ use agent_server::http::{
     BackendChatStream, BackendError, CancelRequest, CancelResponse, ChatRequest, ChatResponse,
     ChatStatus, ChatStreamEvent, HttpBackend, HttpConfig, ResumeRequest, SkillDetail,
     SkillDiagnostic, SkillDiagnosticScope, SkillListResponse, SkillReloadResponse,
-    ToolDeleteResponse, ToolListResponse, ToolRecord, ToolUpsertRequest, router,
+    ToolDeleteResponse, ToolListResponse, ToolRecord, ToolUpsertRequest, UnfinishedCall, router,
 };
 use async_trait::async_trait;
 use axum::{
@@ -17,6 +17,9 @@ use axum::{
 use futures_util::stream;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+#[path = "support/log_capture.rs"]
+mod log_capture;
 
 #[derive(Default)]
 struct TestBackend {
@@ -170,6 +173,129 @@ async fn recoverable_nonstream_chat_error_returns_chat_id_and_private_cancel_bea
     assert_eq!(body["cancelCapability"], "owned-cancel-capability");
     assert_eq!(body["error"]["code"], "backend_error");
     assert!(!body.to_string().contains("secret internal failure"));
+}
+
+/// Fails every chat at the time limit with one tool job left running.
+struct TimeLimitBackend {
+    still_owns_a_job: bool,
+}
+
+impl TimeLimitBackend {
+    fn failure(&self) -> BackendError {
+        let failure = if self.still_owns_a_job {
+            BackendError::with_chat_cancel(
+                "secret internal failure",
+                "limited-chat".to_owned(),
+                "owned-cancel-capability".to_owned(),
+            )
+        } else {
+            BackendError::new("secret internal failure")
+        };
+        failure.with_time_limit(
+            "limited-chat".to_owned(),
+            vec![UnfinishedCall {
+                call_id: "call-1".to_owned(),
+                name: "execute_function".to_owned(),
+                job_id: "7212345678901234567".to_owned(),
+            }],
+        )
+    }
+}
+
+#[async_trait]
+impl HttpBackend for TimeLimitBackend {
+    async fn start_chat(&self, _request: ChatRequest) -> Result<ChatResponse, BackendError> {
+        Err(self.failure())
+    }
+
+    async fn resume_chat(
+        &self,
+        _chat_id: String,
+        _request: ResumeRequest,
+    ) -> Result<ChatResponse, BackendError> {
+        Err(self.failure())
+    }
+}
+
+#[tokio::test]
+async fn time_limit_returns_504_with_the_tool_jobs_left_running() {
+    for (path, payload) in [
+        ("/v1/chats", sample_chat()),
+        (
+            "/v1/chats/limited-chat/resume",
+            json!({
+                "resumeCapability": "resume-capability",
+                "decisions": [{"callId": "call-1", "decision": "approve"}]
+            }),
+        ),
+    ] {
+        let app = router(
+            local_config(),
+            Arc::new(TimeLimitBackend {
+                still_owns_a_job: false,
+            }),
+        )
+        .unwrap();
+        let response = app
+            .oneshot(request("POST", path, None, payload))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT, "{path}");
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "time_limit_exceeded", "{path}");
+        assert_eq!(body["chatId"], "limited-chat");
+        assert_eq!(
+            body["unfinishedCalls"],
+            json!([{"callId": "call-1", "name": "execute_function", "jobId": "7212345678901234567"}])
+        );
+        assert!(body.get("cancelCapability").is_none(), "{body}");
+        assert!(!body.to_string().contains("secret internal failure"));
+    }
+}
+
+#[tokio::test]
+async fn time_limit_keeps_the_cancel_capability_while_a_job_is_still_owned() {
+    let app = router(
+        local_config(),
+        Arc::new(TimeLimitBackend {
+            still_owns_a_job: true,
+        }),
+    )
+    .unwrap();
+    let response = app
+        .oneshot(request("POST", "/v1/chats", None, sample_chat()))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["cancelCapability"], "owned-cancel-capability");
+    assert_eq!(body["unfinishedCalls"][0]["callId"], "call-1");
+}
+
+#[tokio::test]
+async fn backend_failures_of_other_routes_are_logged_with_their_route() {
+    let (logs, _guard) = log_capture::capture_logs();
+    let app = router(local_config(), Arc::new(RecoverableChatErrorBackend)).unwrap();
+    let response = app
+        .oneshot(request("GET", "/v1/tools", None, Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("not implemented"));
+
+    let logs = logs.contents();
+    assert!(logs.contains("ERROR"), "{logs}");
+    assert!(logs.contains("list_tools"), "{logs}");
+    assert!(
+        logs.contains("the route is not implemented by the backend"),
+        "{logs}"
+    );
 }
 
 #[async_trait]
@@ -730,6 +856,8 @@ async fn stream_synthesizes_an_error_terminal_if_backend_ends_early() {
     assert_eq!(text.matches("event: error\n").count(), 1);
     assert_eq!(text.matches("event: completed\n").count(), 0);
     assert!(text.contains("stream_failed"));
+    // Only the time limit reports unfinished calls.
+    assert!(!text.contains("unfinished_calls"));
     assert!(text.contains("id: 3\n"));
 }
 

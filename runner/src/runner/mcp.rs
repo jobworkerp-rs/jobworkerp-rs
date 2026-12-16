@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+mod arguments;
 pub mod config;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod integration_tests;
@@ -342,8 +343,7 @@ impl McpServerRunnerImpl {
     /// MCP runner receives Protobuf-encoded arguments from workflow execution.
     /// This function decodes them using the tool's dynamically generated schema.
     ///
-    /// Note: Uses proto field names (snake_case) instead of JSON field names (camelCase)
-    /// because MCP tools expect the original JSON Schema field names.
+    /// The JSON follows the tool's inputSchema (see [`arguments::decode_tool_arguments`]).
     fn decode_args_to_json(&self, tool_name: &str, args: &[u8]) -> Result<serde_json::Value> {
         let tool_info = self
             .get_tool_info(tool_name)
@@ -361,9 +361,7 @@ impl McpServerRunnerImpl {
                         tool_name
                     )
                 })?;
-            let dynamic_msg = ProtobufDescriptor::get_message_from_bytes(message_desc, args)?;
-            // Use proto field names (snake_case) to preserve original MCP JSON Schema field names
-            ProtobufDescriptor::message_to_json_value_with_proto_names(&dynamic_msg)
+            arguments::decode_tool_arguments(message_desc, &tool_info.input_schema, args)
         } else {
             // Fallback: try to interpret as JSON string (backward compatibility)
             let arg_json = String::from_utf8(args.to_vec())?;

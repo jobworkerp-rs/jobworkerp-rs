@@ -52,6 +52,29 @@ message PluginInstallCapabilities {
   // # Free Bytes
   // Free space of the plugin install directory; set when enabled is true
   optional uint64 free_bytes = 6;
+
+  // # x86-64 Level
+  // x86-64 psABI microarchitecture level (1 to 4, for x86-64-v1 to v4) of
+  // the CPU this server runs on, as detected from its instruction set; unset
+  // on other architectures. A plugin built for a higher level crashes the
+  // server with an illegal instruction.
+  optional uint32 x86_64_level = 7;
+
+  // # CUDA Libraries
+  // CUDA Toolkit libraries this server can load; set when enabled is true on
+  // Linux. Unset means not probed, an empty list means none was found.
+  optional CudaLibraries cuda_libraries = 8;
+}
+
+// # CUDA Libraries
+// CUDA Toolkit libraries a server can load, probed with the dynamic loader
+// the way plugins are loaded
+message CudaLibraries {
+  // # Loadable
+  // Sonames that loaded, from a fixed list of libcudart, libcublas,
+  // libcublasLt and libnvrtc for a range of Toolkit major versions
+  // (e.g. "libcudart.so.13")
+  repeated string loadable = 1;
 }
 
 // # Plugin Artifact

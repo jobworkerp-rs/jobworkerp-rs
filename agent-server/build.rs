@@ -7,6 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proto_root.join("jobworkerp/service/runner.proto"),
         proto_root.join("jobworkerp/service/worker.proto"),
         proto_root.join("jobworkerp/service/job.proto"),
+        proto_root.join("jobworkerp/function/service/function.proto"),
     ];
 
     for file in &files {

@@ -381,14 +381,34 @@ mod tests {
         Ok(())
     }
 
+    // Redis removes the keys at their expiry; waiting for it would only test
+    // Redis, so the expiry set on both keys is checked instead.
     #[tokio::test]
     async fn a_stale_cached_worker_ends_by_its_expiry() -> Result<()> {
-        let repo = repo(Some(1)).await?;
+        let repo = repo(Some(10)).await?;
         let id = WorkerId { value: 9_100_021 };
         repo.cache(&worker(id.value, "redis_test_stale")?).await?;
         assert!(repo.find_cached(&id).await?.is_some());
-        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
-        assert_eq!(repo.find_cached(&id).await?, None);
+        for key in [
+            RedisWorkerRepositoryImpl::by_id_key(&id),
+            RedisWorkerRepositoryImpl::by_name_key("redis_test_stale"),
+        ] {
+            let remaining = pttl(&repo, key.clone()).await?;
+            assert!((1..=10_000).contains(&remaining), "{key}: pttl={remaining}");
+        }
+        repo.uncache(&[id], &["redis_test_stale"]).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_workers_without_an_expiry_are_kept() -> Result<()> {
+        let repo = repo(None).await?;
+        let id = WorkerId { value: 9_100_022 };
+        repo.cache(&worker(id.value, "redis_test_no_expiry")?)
+            .await?;
+        let remaining = pttl(&repo, RedisWorkerRepositoryImpl::by_id_key(&id)).await;
+        repo.uncache(&[id], &["redis_test_no_expiry"]).await?;
+        assert_eq!(remaining?, -1, "no expiry");
         Ok(())
     }
 

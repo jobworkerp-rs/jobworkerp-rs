@@ -354,6 +354,16 @@ async fn redis_individual_ttl_test() -> Result<()> {
         overrides: None,
     };
 
+    let job_key = format!(
+        "{}{}",
+        RedisJobRepositoryImpl::INDIVIDUAL_JOB_KEY_PREFIX,
+        id.value
+    );
+    let pttl = || async {
+        let ms: i64 = repo.redis_pool().get().await?.pttl(&job_key).await?;
+        anyhow::Ok(ms)
+    };
+
     // Test create_with_expire and find
     let ttl = Some(Duration::from_secs(10)); // 10 seconds TTL
     repo.create_with_expire(&id, job, ttl).await?;
@@ -363,10 +373,16 @@ async fn redis_individual_ttl_test() -> Result<()> {
     assert!(found_job.is_some());
     assert_eq!(found_job.unwrap().data.as_ref(), Some(job));
 
-    // Wait for TTL to expire and test again
-    tokio::time::sleep(Duration::from_secs(11)).await;
-    let expired_result = repo.find(&id).await?;
-    assert!(expired_result.is_none());
+    // Redis removes the key at its expiry; waiting for it would only test
+    // Redis, so the expiry set on the key is checked instead.
+    let remaining = pttl().await?;
+    assert!((1..=10_000).contains(&remaining), "pttl={remaining}");
+
+    // Without a TTL the key is kept.
+    repo.create_with_expire(&id, job, None).await?;
+    let remaining = pttl().await?;
+    assert!(repo.delete(&id).await?);
+    assert_eq!(remaining, -1, "no expiry");
 
     tracing::info!("Individual TTL test completed successfully");
     Ok(())

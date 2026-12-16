@@ -13,6 +13,8 @@ const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8181";
 const DEFAULT_TOOL_REGISTRY_PATH: &str = "tool-registry.json";
 const DEFAULT_APPROVAL_TTL_SECS: u64 = 15 * 60;
 const MAX_APPROVAL_TTL_SECS: u64 = 24 * 60 * 60;
+const DEFAULT_CHAT_TIME_LIMIT_SECS: u64 = 60;
+const MAX_CHAT_TIME_LIMIT_SECS: u64 = 24 * 60 * 60;
 const MAX_SKILL_ROOTS: usize = 16;
 const MAX_ALLOWLIST_ENTRIES: usize = 64;
 const MAX_PATH_BYTES: usize = 4096;
@@ -62,6 +64,8 @@ pub struct AgentServerConfig {
     pub tool_registry_path: PathBuf,
     pub storage: AgentServerStorage,
     pub approval_ttl: Duration,
+    /// How long one chat request (a start or a resume) may run.
+    pub chat_time_limit: Duration,
     http: HttpConfig,
 }
 
@@ -104,7 +108,26 @@ impl AgentServerConfig {
             "AGENT_SERVER_TOOL_REGISTRY_PATH",
             DEFAULT_TOOL_REGISTRY_PATH,
         )?;
-        let approval_ttl = parse_approval_ttl(environment)?;
+        let approval_ttl = parse_seconds(
+            environment,
+            BoundedSeconds {
+                key: "AGENT_SERVER_APPROVAL_TTL_SECS",
+                default: DEFAULT_APPROVAL_TTL_SECS,
+                max: MAX_APPROVAL_TTL_SECS,
+                not_a_number: "AGENT_SERVER_APPROVAL_TTL_SECS must be a positive integer",
+                out_of_range: "AGENT_SERVER_APPROVAL_TTL_SECS must be between 1 second and 24 hours",
+            },
+        )?;
+        let chat_time_limit = parse_seconds(
+            environment,
+            BoundedSeconds {
+                key: "AGENT_SERVER_CHAT_TIME_LIMIT_SECS",
+                default: DEFAULT_CHAT_TIME_LIMIT_SECS,
+                max: MAX_CHAT_TIME_LIMIT_SECS,
+                not_a_number: "AGENT_SERVER_CHAT_TIME_LIMIT_SECS must be a positive integer",
+                out_of_range: "AGENT_SERVER_CHAT_TIME_LIMIT_SECS must be between 1 second and 24 hours",
+            },
+        )?;
         let storage = parse_storage(environment)?;
         let http = parse_http_config(environment, bind_addr)?;
 
@@ -115,6 +138,7 @@ impl AgentServerConfig {
             tool_registry_path,
             storage,
             approval_ttl,
+            chat_time_limit,
             http,
         })
     }
@@ -201,19 +225,28 @@ fn parse_path(
     Ok(PathBuf::from(value))
 }
 
-fn parse_approval_ttl(
+/// A whole-second setting between 1 and `max`. The messages are fixed per setting because
+/// configuration errors never echo the supplied value.
+struct BoundedSeconds {
+    key: &'static str,
+    default: u64,
+    max: u64,
+    not_a_number: &'static str,
+    out_of_range: &'static str,
+}
+
+fn parse_seconds(
     environment: &HashMap<String, String>,
+    setting: BoundedSeconds,
 ) -> Result<Duration, AgentServerConfigError> {
-    let seconds = match optional_value(environment, "AGENT_SERVER_APPROVAL_TTL_SECS", 20)? {
-        Some(value) => value.parse::<u64>().map_err(|_| {
-            AgentServerConfigError::new("AGENT_SERVER_APPROVAL_TTL_SECS must be a positive integer")
-        })?,
-        None => DEFAULT_APPROVAL_TTL_SECS,
+    let seconds = match optional_value(environment, setting.key, 20)? {
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| AgentServerConfigError::new(setting.not_a_number))?,
+        None => setting.default,
     };
-    if !(1..=MAX_APPROVAL_TTL_SECS).contains(&seconds) {
-        return Err(AgentServerConfigError::new(
-            "AGENT_SERVER_APPROVAL_TTL_SECS must be between 1 second and 24 hours",
-        ));
+    if !(1..=setting.max).contains(&seconds) {
+        return Err(AgentServerConfigError::new(setting.out_of_range));
     }
     Ok(Duration::from_secs(seconds))
 }

@@ -13,6 +13,7 @@
 //! | boolean | bool | |
 //! | array | repeated T | items required |
 //! | object | nested message | Recursive conversion |
+//! | object without properties | google.protobuf.Struct | Any JSON object |
 //! | null | ERROR | Not supported |
 //! | anyOf/oneOf/allOf | ERROR | Not supported |
 
@@ -46,7 +47,10 @@ fn to_pascal_case(s: &str) -> String {
 }
 
 /// Sanitize a name for use in Protobuf (replace invalid characters)
-fn sanitize_name(s: &str) -> String {
+///
+/// Decoding maps protobuf field names back to schema names with this function
+/// (see `arguments.rs`), so a change here changes both directions.
+pub(super) fn sanitize_name(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {
@@ -118,6 +122,8 @@ struct ProtoGenContext {
     nested_messages: Vec<String>,
     /// Indent level for nested messages (consistent for all nested messages)
     nested_indent: String,
+    /// Whether a field uses google.protobuf.Struct, which needs its import
+    uses_struct: bool,
 }
 
 impl ProtoGenContext {
@@ -126,6 +132,7 @@ impl ProtoGenContext {
             nested_messages: Vec::new(),
             // All nested messages are placed inside the top-level message, so use single indent
             nested_indent: "  ".to_string(),
+            uses_struct: false,
         }
     }
 }
@@ -180,8 +187,14 @@ pub fn json_schema_to_protobuf(
         format!("{}\n", ctx.nested_messages.join("\n"))
     };
 
+    let import = if ctx.uses_struct {
+        "import \"google/protobuf/struct.proto\";\n\n"
+    } else {
+        ""
+    };
     let proto_schema = format!(
-        "syntax = \"proto3\";\n\nmessage {} {{\n{}{}\n}}",
+        "syntax = \"proto3\";\n\n{}message {} {{\n{}{}\n}}",
+        import,
         message_name,
         nested_messages_str,
         fields.join("\n")
@@ -258,16 +271,26 @@ fn extract_fields_from_schema(
             "optional "
         };
 
-        // Sanitize field name for Protobuf
         let sanitized_field_name = sanitize_name(field_name);
+        // A renamed field keeps the tool's own name as its JSON name, so JSON
+        // written with that name is accepted.
+        let json_name = if sanitized_field_name == *field_name {
+            String::new()
+        } else {
+            format!(
+                " [json_name = \"{}\"]",
+                field_name.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        };
 
         fields.push(format!(
-            "{}{}{} {} = {};",
+            "{}{}{} {} = {}{};",
             base_indent,
             optional_prefix,
             field_type,
             sanitized_field_name,
-            i + 1
+            i + 1,
+            json_name
         ));
     }
 
@@ -332,6 +355,17 @@ fn json_type_to_proto_type(
     })
 }
 
+/// Whether an object schema declares no properties, so its keys are not known
+/// in advance (a map or any JSON object). It becomes google.protobuf.Struct,
+/// which keeps the value a JSON object both when the job is enqueued and when
+/// it is sent to the MCP server.
+pub(super) fn is_free_form_object(schema: &Value) -> bool {
+    !schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| !properties.is_empty())
+}
+
 /// Generate a nested message definition for an object type
 ///
 /// Returns the message type name and adds the message definition to the context
@@ -356,16 +390,9 @@ fn generate_nested_message(
         ));
     }
 
-    // Check if object has properties - if not, fallback to string (JSON serialized)
-    let has_properties = schema
-        .get("properties")
-        .and_then(|p| p.as_object())
-        .map(|p| !p.is_empty())
-        .unwrap_or(false);
-
-    if !has_properties {
-        // Empty object or additionalProperties only - serialize as JSON string
-        return Ok("string".to_string());
+    if is_free_form_object(schema) {
+        ctx.uses_struct = true;
+        return Ok("google.protobuf.Struct".to_string());
     }
 
     // Generate message name from field name with parent path prefix to ensure uniqueness
@@ -585,7 +612,7 @@ mod tests {
         assert!(result.contains("optional double value = 3;"));
         assert!(result.contains("optional bool enabled = 4;"));
         assert!(result.contains("repeated string tags = 5;"));
-        assert!(result.contains("optional string metadata = 6;"));
+        assert!(result.contains("optional google.protobuf.Struct metadata = 6;"));
         // repeated fields don't need "optional" prefix in proto3
         assert!(!result.contains("optional repeated")); // verify no "optional repeated"
     }
@@ -804,26 +831,94 @@ mod tests {
     }
 
     #[test]
-    fn test_json_schema_to_protobuf_empty_nested_object() {
-        // Nested object without properties should fallback to string
+    fn test_json_schema_to_protobuf_object_without_properties_is_struct() {
         let schema = json!({
             "type": "object",
             "properties": {
-                "metadata": {
-                    "type": "object"
+                "metadata": {"type": "object"},
+                "name": {"type": "string"},
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"}
                 },
-                "name": {"type": "string"}
+                "payloads": {
+                    "type": "array",
+                    "items": {"type": "object", "properties": {}}
+                }
             },
-            "required": ["name"]
+            "required": ["name", "metadata"]
         });
 
         let result = json_schema_to_protobuf(&schema, "api", "create").unwrap();
 
-        // Empty object should be serialized as string
-        assert!(result.contains("optional string metadata = 1;"));
+        assert!(result.contains("import \"google/protobuf/struct.proto\";"));
+        assert!(result.contains("google.protobuf.Struct metadata = 1;"));
+        assert!(!result.contains("optional google.protobuf.Struct metadata"));
         assert!(result.contains("string name = 2;"));
-        // Should NOT contain nested message for empty object
+        assert!(result.contains("optional google.protobuf.Struct headers = 3;"));
+        assert!(result.contains("repeated google.protobuf.Struct payloads = 4;"));
         assert!(!result.contains("message Metadata"));
+
+        // The tool's message stays the primary one despite the import.
+        let descriptor = command_utils::protobuf::ProtobufDescriptor::new(&result).unwrap();
+        assert_eq!(descriptor.get_messages()[0].full_name(), "ApiCreateArgs");
+    }
+
+    #[test]
+    fn test_json_schema_to_protobuf_keeps_schema_names_as_json_names() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "required-tags": {"type": "array", "items": {"type": "string"}},
+                "plain_name": {"type": "string"},
+                "odd \"name\"": {"type": "string"}
+            }
+        });
+
+        let result = json_schema_to_protobuf(&schema, "api", "names").unwrap();
+
+        let descriptor = command_utils::protobuf::ProtobufDescriptor::new(&result).unwrap();
+        let message = descriptor.get_messages().remove(0);
+        let json_names: Vec<String> = message
+            .fields()
+            .map(|field| field.json_name().to_string())
+            .collect();
+        assert_eq!(json_names, ["required-tags", "plainName", "odd \"name\""]);
+    }
+
+    #[test]
+    fn test_json_schema_to_protobuf_without_free_form_objects_has_no_import() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "user": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}}
+                }
+            }
+        });
+
+        let result = json_schema_to_protobuf(&schema, "api", "create").unwrap();
+
+        assert!(!result.contains("import"));
+    }
+
+    #[test]
+    fn test_json_schema_to_protobuf_nested_free_form_object_is_struct() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "request": {
+                    "type": "object",
+                    "properties": {"body": {"type": "object"}}
+                }
+            }
+        });
+
+        let result = json_schema_to_protobuf(&schema, "api", "send").unwrap();
+
+        assert!(result.contains("optional google.protobuf.Struct body = 1;"));
+        assert!(command_utils::protobuf::ProtobufDescriptor::new(&result).is_ok());
     }
 
     #[test]

@@ -63,13 +63,13 @@ grpc-front と all-in-one は、runner をロードする前の起動時にこ�
 
 サーバーは、ロードする前にファイルのシンボルの表を読み、次のものだけを受け付けます。
 
-- ホストの形式の共有ライブラリ（Linux は ELF、macOS は Mach-O。universal の Mach-O は断る）で、ホストのライブラリの拡張子（`.so`、`.dylib`）を持つ。
+- ホストの形式の共有ライブラリ（Linux は ELF、macOS は Mach-O。universal の Mach-O は断るので、単一アーキテクチャのビルドを送る）で、ホストのライブラリの拡張子（`.so`、`.dylib`）を持つ。
 - ホストのアーキテクチャ向けにビルドされている（違えば `ARCH_MISMATCH`）。
 - V2 のエントリーポイント（`load_multi_method_plugin_v2`）を持ち、V1 と legacy のエントリーポイントを持たない（そうでなければ `NOT_V2_PLUGIN`）。`register_plugin_v2!` でビルドしたプラグインは、これを満たします。
 
 この検査を通っても、ロードの時点で `LOAD_FAILED` になるものがあります。互換性のないプラグイン ABI の版でビルドしたもの（[ABI バージョンポリシー早見表](plugin-development-v2.md#abi-バージョンポリシー早見表)を参照）や、ホストにない共有ライブラリや C ライブラリ（glibc や musl の版）を必要とするものです。
 
-先に `GetCapabilities` を呼んで、サーバーが受け付けるものを確かめてください。target triple（`x86_64-unknown-linux-gnu` など）、プラグイン ABI の版、大きさの上限、専用ディレクトリの空き容量が分かります。
+先に `GetCapabilities` を呼んで、サーバーが受け付けるものを確かめてください。target triple（`x86_64-unknown-linux-gnu` など）、プラグイン ABI の版、大きさの上限、専用ディレクトリの空き容量、CPU の x86-64 の level、ロードできる CUDA のライブラリが分かります。
 
 インストールではプラグインをロードするので、そのコンストラクタが動きます。そこで panic やクラッシュをするプラグインは、[運用](operations.md)に書いたとおり、サーバー全体を落とします。版の更新でこうして落ちた場合、サーバーは前の版で戻ります。runner を新しいファイルに切り替える前に、新しいファイルをロードするためです。
 
@@ -89,6 +89,8 @@ RPC はすべて `jobworkerp.service.PluginService` にあります。サーバ�
 | `abi` | プラグイン ABI の版（`major`、`minor`）。major が同じで、minor がこれ以下のプラグインをロードできる |
 | `max_file_bytes` | `PLUGIN_INSTALL_MAX_BYTES` |
 | `free_bytes` | 専用ディレクトリの空き容量（分かるとき） |
+| `x86_64_level` | サーバーの CPU の x86-64 の microarchitecture level。x86-64-v1〜v4 を 1〜4 で表す（`3` なら AVX2、FMA、BMI2 などが使える）。x86_64 以外では設定しない。これより高い level でビルドしたプラグイン（`-Ctarget-cpu=x86-64-v3` など）は、不正な命令でサーバーを落とす |
+| `cuda_libraries` | Linux でインストールが使えるときに設定する。`loadable` は、サーバーがロードできる CUDA Toolkit のライブラリの一覧。プラグインと同じ探し方（`LD_LIBRARY_PATH` と loader の cache）で調べる。調べるのは `libcudart`、`libcublas`、`libcublasLt`、`libnvrtc` の `.so.12`〜`.so.15` だけ（例：`libcudart.so.13`）。空の一覧は、1 つも見つからなかったことを表す。結果は 60 秒のあいだ使い回す |
 
 ### Install
 
@@ -139,7 +141,7 @@ grpcurl -plaintext "${AUTH_HEADER[@]}" -d '{"plugin_id":"my-plugin"}' \
   localhost:9000 "$SERVICE/Uninstall"
 ```
 
-`Install` は、複数の JSON のメッセージを標準入力（`-d @`）から流します。chunk は base64 にします。GNU coreutils と jq を使う例です。
+`Install` は、複数の JSON のメッセージを標準入力（`-d @`）から流します。chunk は base64 にします。GNU coreutils と jq を使う例です。macOS に付属のコマンドには、この例の option がないものがあります。macOS では Homebrew で coreutils を入れ、その GNU のコマンドを `PATH` の先頭に置いてください（`export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"`）。`LIB` には `.dylib` のファイルを指定します。
 
 ```bash
 LIB=target/release/libmy_plugin.so
@@ -170,7 +172,7 @@ runner の settings や引数のスキーマを変える版では、既存の wo
 
 ## エラー
 
-`PluginService` のエラーは、domain が `jobworkerp.plugin_install` の `google.rpc.ErrorInfo` と、次のいずれかの reason を持ちます。
+`PluginService` のエラーは、domain が `jobworkerp.plugin_install` の `google.rpc.ErrorInfo` と、次のいずれかの reason を持ちます。grpcurl は、この `ErrorInfo`（reason、domain、metadata）を `Details` に表示します。
 
 | コード | reason | 意味 |
 |--------|--------|------|

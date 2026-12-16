@@ -113,7 +113,6 @@ fn command_stream_end_reports_success_and_failure() -> Result<()> {
         let worker_id = create_command_worker(&app, false).await?;
 
         let handle = start_test_worker(app.clone()).await?;
-        tokio::time::sleep(Duration::from_millis(500)).await;
         let result = async {
             let (_, success) = command_stream_end(&app, &worker_id, "echo ok").await?;
             ensure!(success.error.is_none(), "unexpected failure: {success:?}");
@@ -146,7 +145,6 @@ fn command_stream_failure_settles_the_stored_result() -> Result<()> {
         let worker_id = create_command_worker(&app, true).await?;
 
         let handle = start_test_worker(app.clone()).await?;
-        tokio::time::sleep(Duration::from_millis(500)).await;
         let result = async {
             let (job_id, _) = command_stream_end(&app, &worker_id, "echo failing; exit 3").await?;
             let failure = stored_result(&app, &job_id, ResultStatus::MaxRetry).await?;

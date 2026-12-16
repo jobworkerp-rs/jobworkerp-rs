@@ -779,7 +779,8 @@ pub mod test {
 
     /// A standalone test app built as the production one is where plugin
     /// install depends on it: the worker side uses the repository's runner
-    /// factory (so a runner installed through the app runs on the worker),
+    /// factory (so a runner installed or registered through the app, such as
+    /// a plugin or an MCP server, runs on the worker),
     /// the caches keep entries as long as in production (so a test of
     /// clearing them does not pass by expiry), and the runner app knows the
     /// install directory.

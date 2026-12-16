@@ -7,6 +7,7 @@
 #[path = "support/test_server.rs"]
 mod test_server;
 
+use app::app::plugin_install::host_probe::{cuda_sonames, x86_64_level};
 use app::app::plugin_install::{PluginInstallContext, PreparedPluginInstallContext};
 use grpc_front::proto::jobworkerp::service::plugin_service_client::PluginServiceClient;
 use grpc_front::proto::jobworkerp::service::{
@@ -21,9 +22,13 @@ use proto::jobworkerp::data::{
     PluginAbiVersion, PluginInstallCapabilities, PluginInstallUnavailableReason, StorageType,
 };
 use std::path::Path;
-use test_server::{NO_PLUGINS_RUNNER_DIR, TestServer, WEB_ORIGIN, raw_http, reflected_services};
+use test_server::{
+    NO_PLUGINS_RUNNER_DIR, TestServer, WEB_ORIGIN, raw_http, reflect, reflected_services,
+};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
+use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
+use tonic_reflection::pb::v1::server_reflection_response::MessageResponse;
 use tonic_types::StatusExt;
 
 const GET_CAPABILITIES: &str = "/jobworkerp.service.PluginService/GetCapabilities";
@@ -115,6 +120,13 @@ fn a_server_with_install_disabled_reports_why_and_refuses_the_rest() {
             PluginInstallConfig::DEFAULT_MAX_BYTES
         );
         assert_eq!(capabilities.free_bytes, None);
+        // The CPU is reported either way; the CUDA libraries only when installing.
+        assert_eq!(capabilities.x86_64_level, x86_64_level());
+        assert_eq!(
+            capabilities.x86_64_level.is_some(),
+            cfg!(target_arch = "x86_64")
+        );
+        assert_eq!(capabilities.cuda_libraries, None);
 
         for (rpc, code, reason) in other_rpc_errors(&channel).await {
             assert_eq!(code, Code::FailedPrecondition, "{rpc}");
@@ -139,10 +151,12 @@ fn a_scalable_server_reports_scalable() {
         let server = TestServer::start_with(false, scalable).await;
         let channel = server.channel().await;
 
+        let capabilities = capabilities(&channel).await;
         assert_eq!(
-            capabilities(&channel).await.unavailable_reason,
+            capabilities.unavailable_reason,
             Some(PluginInstallUnavailableReason::Scalable as i32)
         );
+        assert_eq!(capabilities.cuda_libraries, None);
         for (rpc, code, reason) in other_rpc_errors(&channel).await {
             assert_eq!(code, Code::FailedPrecondition, "{rpc}");
             assert_eq!(reason.as_deref(), Some("SCALABLE"), "{rpc}");
@@ -171,6 +185,16 @@ fn a_server_with_install_enabled_reports_free_space() {
         assert!(capabilities.enabled);
         assert_eq!(capabilities.unavailable_reason, None);
         assert!(capabilities.free_bytes.is_some_and(|bytes| bytes > 0));
+        assert_eq!(capabilities.x86_64_level, x86_64_level());
+        let cuda = capabilities.cuda_libraries;
+        assert_eq!(cuda.is_some(), cfg!(target_os = "linux"), "{cuda:?}");
+        let known = cuda_sonames();
+        assert!(
+            cuda.iter()
+                .flat_map(|c| &c.loadable)
+                .all(|s| known.contains(s)),
+            "{cuda:?}"
+        );
 
         let mut results = other_rpc_results(&channel).await;
         let (listing, listed) = results.pop().unwrap();
@@ -214,6 +238,36 @@ fn plain_grpc_reaches_the_service_with_or_without_grpc_web() {
                 "use_web={use_web}: {services:?}"
             );
         }
+    });
+}
+
+/// Whether the server's reflection answers `request` with file descriptors.
+async fn reflects(channel: &Channel, request: MessageRequest) -> bool {
+    matches!(
+        reflect(channel, request).await,
+        Some(MessageResponse::FileDescriptorResponse(files))
+            if !files.file_descriptor_proto.is_empty()
+    )
+}
+
+#[test]
+fn the_error_details_are_described_by_reflection() {
+    TEST_RUNTIME.block_on(async {
+        let server = TestServer::start(false).await;
+        let channel = server.channel().await;
+        let symbol = |name: &str| MessageRequest::FileContainingSymbol(name.to_string());
+
+        assert!(reflects(&channel, symbol("google.rpc.ErrorInfo")).await);
+        // A client builds the type from its file's dependencies too.
+        assert!(
+            reflects(
+                &channel,
+                MessageRequest::FileByFilename("google/protobuf/duration.proto".to_string())
+            )
+            .await
+        );
+        assert!(reflects(&channel, symbol("jobworkerp.service.PluginService")).await);
+        assert!(!reflects(&channel, symbol("google.rpc.NoSuchType")).await);
     });
 }
 

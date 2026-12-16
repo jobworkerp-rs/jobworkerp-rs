@@ -3,7 +3,7 @@
 # For GitHub Actions, use `Dockerfile` instead (requires pre-built binary)
 
 # Admin UI Build Stage
-FROM node:24-slim AS ui-builder
+FROM node:26-slim AS ui-builder
 
 WORKDIR /app
 

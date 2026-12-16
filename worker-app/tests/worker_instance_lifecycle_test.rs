@@ -41,6 +41,21 @@ fn create_enabled_config() -> WorkerInstanceConfig {
     }
 }
 
+/// Polls `condition` until it holds, for 5 seconds at most.
+async fn wait_until<F, Fut>(what: &str, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let waited = timeout(Duration::from_secs(5), async {
+        while !condition().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "timed out waiting until {what}");
+}
+
 /// Test: Full lifecycle in Standalone mode
 /// Verifies: register -> heartbeat -> unregister sequence
 #[tokio::test]
@@ -155,6 +170,8 @@ async fn test_heartbeat_updates_timestamp() {
         .unwrap()
         .unwrap();
     let initial_heartbeat = initial.data.as_ref().unwrap().last_heartbeat;
+    // The first beat comes at once; a later millisecond makes it visible.
+    tokio::time::sleep(Duration::from_millis(2)).await;
 
     // Create shutdown channel
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -164,23 +181,15 @@ async fn test_heartbeat_updates_timestamp() {
     let heartbeat_handle =
         tokio::spawn(async move { registrar_clone.start_heartbeat_loop(shutdown_rx).await });
 
-    // Wait for at least one heartbeat cycle
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-
-    // Verify heartbeat was updated
-    let updated = repo
-        .find(&proto::jobworkerp::data::WorkerInstanceId { value: instance_id })
-        .await
-        .unwrap()
-        .unwrap();
-    let updated_heartbeat = updated.data.as_ref().unwrap().last_heartbeat;
-
-    assert!(
-        updated_heartbeat > initial_heartbeat,
-        "Heartbeat should be updated: initial={}, updated={}",
-        initial_heartbeat,
-        updated_heartbeat
-    );
+    wait_until("the heartbeat is updated", || async {
+        let updated = repo
+            .find(&proto::jobworkerp::data::WorkerInstanceId { value: instance_id })
+            .await
+            .unwrap()
+            .unwrap();
+        updated.data.as_ref().unwrap().last_heartbeat > initial_heartbeat
+    })
+    .await;
 
     // Shutdown heartbeat loop
     shutdown_tx.send(true).unwrap();
@@ -278,18 +287,16 @@ async fn test_re_register_on_missing() {
     let heartbeat_handle =
         tokio::spawn(async move { registrar_clone.start_heartbeat_loop(shutdown_rx).await });
 
-    // Wait for heartbeat to detect missing instance and re-register
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-
-    // Verify re-registered
-    let found = repo
-        .find(&proto::jobworkerp::data::WorkerInstanceId { value: instance_id })
-        .await
-        .unwrap();
-    assert!(
-        found.is_some(),
-        "Instance should be re-registered after heartbeat detects missing"
-    );
+    wait_until(
+        "the heartbeat re-registers the missing instance",
+        || async {
+            repo.find(&proto::jobworkerp::data::WorkerInstanceId { value: instance_id })
+                .await
+                .unwrap()
+                .is_some()
+        },
+    )
+    .await;
 
     // Shutdown
     shutdown_tx.send(true).unwrap();

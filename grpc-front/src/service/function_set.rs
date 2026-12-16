@@ -58,7 +58,7 @@ impl<T: FunctionSetGrpc + Tracing + Send + Debug + Sync + 'static> FunctionSetSe
             Err(tonic::Status::not_found("id not found".to_string()))
         }
     }
-    #[tracing::instrument]
+    #[tracing::instrument(name = "function_set.delete", skip(self, request))]
     async fn delete(
         &self,
         request: tonic::Request<FunctionSetId>,
@@ -129,7 +129,7 @@ impl<T: FunctionSetGrpc + Tracing + Send + Debug + Sync + 'static> FunctionSetSe
             Err(e) => Err(handle_error(&e)),
         }
     }
-    #[tracing::instrument]
+    #[tracing::instrument(name = "function_set.count", skip(self, request))]
     async fn count(
         &self,
         request: tonic::Request<CountCondition>,

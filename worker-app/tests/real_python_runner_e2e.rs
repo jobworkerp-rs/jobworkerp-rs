@@ -496,7 +496,7 @@ for i in range(10):
 print("This should not be reached due to timeout")
 "#;
 
-        let job = create_python_job(script, 3000); // 3 second timeout
+        let job = create_python_job(script, 2000); // 2 second timeout
         let (worker_data, runner_data) = create_test_data();
         let worker_id = WorkerId { value: 1 };
 
@@ -511,9 +511,13 @@ print("This should not be reached due to timeout")
 
         assert!(String::from_utf8_lossy(&data.output.unwrap().items).contains("timeout"));
 
-        // Should timeout around 3 seconds, not wait full 10 seconds
-        assert!(elapsed_time >= Duration::from_secs(3));
-        assert!(elapsed_time < Duration::from_secs(9));
+        // Ends at the timeout: the script exits on SIGTERM, so the kill does
+        // not wait out its grace period.
+        assert!(elapsed_time >= Duration::from_secs(2));
+        assert!(
+            elapsed_time < Duration::from_millis(3500),
+            "{elapsed_time:?}"
+        );
 
         println!("✓ Real PYTHON_COMMAND timeout test passed");
         Ok(())

@@ -143,6 +143,7 @@ fn rejection_error(rejection: PluginFileRejection) -> anyhow::Error {
         }
         PluginFileRejection::ArchMismatch { .. } => PluginInstallErrorReason::ArchMismatch,
         PluginFileRejection::UnsupportedFormat { .. }
+        | PluginFileRejection::UniversalBinary
         | PluginFileRejection::Malformed(_)
         | PluginFileRejection::NotSharedLibrary
         | PluginFileRejection::MissingV2Entry
@@ -326,6 +327,7 @@ pub(crate) mod tests {
         );
         for rejection in [
             PluginFileRejection::UnsupportedFormat { expected: "ELF" },
+            PluginFileRejection::UniversalBinary,
             PluginFileRejection::Malformed("bad".to_string()),
             PluginFileRejection::NotSharedLibrary,
             PluginFileRejection::MissingV2Entry,

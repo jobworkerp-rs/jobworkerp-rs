@@ -63,13 +63,13 @@ Disabling `PluginService` later does not remove anything: the installed runners 
 
 The server reads the file's symbol table before loading it and accepts it only if:
 
-- it is a shared library in the host's format (ELF on Linux, Mach-O on macOS; universal Mach-O files are refused) with the host's library extension (`.so`, `.dylib`);
+- it is a shared library in the host's format (ELF on Linux, Mach-O on macOS; universal Mach-O files are refused, so send a single-architecture build) with the host's library extension (`.so`, `.dylib`);
 - it is built for the host's architecture (otherwise `ARCH_MISMATCH`);
 - it exports the V2 entry point (`load_multi_method_plugin_v2`) and none of the V1 or legacy ones (otherwise `NOT_V2_PLUGIN`). Plugins built with `register_plugin_v2!` meet this.
 
 Some mismatches pass this check and fail only when the library is loaded, with `LOAD_FAILED`: a plugin built against an incompatible plugin ABI version (see the [ABI version policy](plugin-development-v2.md#abi-version-policy-quick-reference)), or one that needs shared libraries or a C library (glibc or musl version) the host does not have.
 
-Call `GetCapabilities` first to find what the server accepts: its target triple (such as `x86_64-unknown-linux-gnu`), its plugin ABI version, the size limit, and the free space in the install directory.
+Call `GetCapabilities` first to find what the server accepts: its target triple (such as `x86_64-unknown-linux-gnu`), its plugin ABI version, the size limit, the free space in the install directory, the x86-64 level of its CPU, and the CUDA libraries it can load.
 
 Installing loads the plugin, which runs its constructor. A plugin that panics or crashes there takes the whole server down, as described in [Operations](operations.md). When an update crashes this way, the server comes back with the previous version, because the new file is loaded before the runner is switched to it.
 
@@ -89,6 +89,8 @@ Answers even when installing is unavailable.
 | `abi` | The plugin ABI version (`major`, `minor`): plugins of the same major version and a minor version not above this one can be loaded |
 | `max_file_bytes` | `PLUGIN_INSTALL_MAX_BYTES` |
 | `free_bytes` | Free space in the install directory, when available |
+| `x86_64_level` | The x86-64 microarchitecture level of the server's CPU, 1 to 4 for x86-64-v1 to v4 (`3` means AVX2, FMA, BMI2 and the like are available); unset on other architectures. A plugin built for a higher level (`-Ctarget-cpu=x86-64-v3`) crashes the server with an illegal instruction |
+| `cuda_libraries` | When installing is available on Linux: `loadable` lists the CUDA Toolkit libraries the server can load, probed the way plugins are loaded (`LD_LIBRARY_PATH` and the loader cache). Only `libcudart`, `libcublas`, `libcublasLt` and `libnvrtc` with `.so.12` to `.so.15` are tried, for example `libcudart.so.13`; an empty list means none was found. The result is kept for 60 seconds |
 
 ### Install
 
@@ -139,7 +141,7 @@ grpcurl -plaintext "${AUTH_HEADER[@]}" -d '{"plugin_id":"my-plugin"}' \
   localhost:9000 "$SERVICE/Uninstall"
 ```
 
-`Install` streams several JSON messages through standard input (`-d @`), the chunks in base64. With GNU coreutils and jq:
+`Install` streams several JSON messages through standard input (`-d @`), the chunks in base64. This example uses GNU coreutils and jq; the tools shipped with macOS lack some of its options. On macOS, install coreutils with Homebrew and put its GNU tools first in `PATH` (`export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"`), and set `LIB` to the `.dylib` file.
 
 ```bash
 LIB=target/release/libmy_plugin.so
@@ -170,7 +172,7 @@ A version that changes the runner's settings or argument schema can break the ex
 
 ## Errors
 
-Errors of `PluginService` carry a `google.rpc.ErrorInfo` with the domain `jobworkerp.plugin_install` and one of these reasons:
+Errors of `PluginService` carry a `google.rpc.ErrorInfo` with the domain `jobworkerp.plugin_install` and one of these reasons. grpcurl shows the `ErrorInfo` (its reason, domain and metadata) under `Details`.
 
 | Code | Reason | Meaning |
 |------|--------|---------|

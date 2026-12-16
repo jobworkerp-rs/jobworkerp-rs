@@ -10,21 +10,32 @@ use app_wrapper::modules::test::create_test_app_wrapper_module;
 use app_wrapper::runner::RunnerFactory;
 use command_utils::util::shutdown;
 use infra::infra::IdGeneratorWrapper;
-use jobworkerp_runner::runner::mcp::proxy::McpServerFactory;
 use std::sync::Arc;
 use worker_app::WorkerModules;
 use worker_app::worker::dispatcher::JobDispatcher;
 
-/// The id of the COMMAND runner, registered in every test app.
-pub async fn command_runner_id(app: &AppModule) -> Result<proto::jobworkerp::data::RunnerId> {
+pub mod jobworkerp_server;
+pub mod mock_llm_provider;
+pub mod mock_mcp_server;
+
+/// The id of the runner named `name`, which must be registered.
+pub async fn runner_id_by_name(
+    app: &AppModule,
+    name: &str,
+) -> Result<proto::jobworkerp::data::RunnerId> {
     use anyhow::Context;
     app.runner_app
         .find_runner_list(false, None, None)
         .await?
         .into_iter()
-        .find(|runner| runner.data.as_ref().is_some_and(|d| d.name == "COMMAND"))
+        .find(|runner| runner.data.as_ref().is_some_and(|d| d.name == name))
         .and_then(|runner| runner.id)
-        .context("COMMAND runner must be registered")
+        .with_context(|| format!("{name} runner must be registered"))
+}
+
+/// The id of the COMMAND runner, registered in every test app.
+pub async fn command_runner_id(app: &AppModule) -> Result<proto::jobworkerp::data::RunnerId> {
+    runner_id_by_name(app, "COMMAND").await
 }
 
 /// Handle to a running test worker. Dropping it stops the worker's job
@@ -99,7 +110,10 @@ async fn start_test_worker_inner(
     let (lock, wait) = shutdown::create_lock_and_wait();
 
     let app_wrapper_module = Arc::new(create_test_app_wrapper_module(app_module.clone()));
-    let mcp_clients = Arc::new(McpServerFactory::default());
+    // Shared with the app, as in production. MCP_SERVER runners the app
+    // registers run on this worker only when the app's runner repository uses
+    // this factory too (create_plugin_install_test_app).
+    let mcp_clients = app_module.config_module.runner_factory.mcp_clients.clone();
     let runner_factory = Arc::new(RunnerFactory::new(
         app_module.clone(),
         app_wrapper_module,
@@ -165,19 +179,10 @@ pub async fn create_sandbox_test_worker(
     app: &AppModule,
     name_prefix: &str,
 ) -> Result<(proto::jobworkerp::data::WorkerId, String)> {
-    use anyhow::Context;
     use prost::Message;
     use proto::jobworkerp::data::{ResponseType, WorkerData};
 
-    let runner_id = app
-        .runner_app
-        .find_runner_list(false, None, None)
-        .await?
-        .into_iter()
-        .find(|runner| runner.data.as_ref().is_some_and(|d| d.name == "SANDBOX"))
-        .context("SANDBOX must be visible in the RunnerService FindList catalog")?
-        .id
-        .context("SANDBOX runner ID is missing")?;
+    let runner_id = runner_id_by_name(app, "SANDBOX").await?;
     let name = format!("{name_prefix}_{}", app.job_app.generate_job_id()?.value);
     let worker_id = app
         .worker_app
@@ -282,8 +287,48 @@ pub async fn run_streaming_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use infra_utils::infra::test::{REDIS_CONFIG, TEST_RUNTIME, setup_test_redis_blocking_pool};
+    use anyhow::Context;
+    use infra_utils::infra::test::{
+        REDIS_CONFIG, TEST_REDIS_BLOCKING_CLIENT_NAME, TEST_RUNTIME,
+        setup_test_redis_blocking_pool, setup_test_redis_client,
+    };
     use std::time::Duration;
+
+    /// Waits until a connection of the blocking pool is blocked on the server,
+    /// that is, until a dispatcher's BLPOP has actually been sent. Taking a
+    /// connection from the pool happens earlier, and a shutdown in between
+    /// would leave nothing blocked to release.
+    async fn wait_until_dispatchers_block() -> Result<()> {
+        let mut connection = setup_test_redis_client()?
+            .get_multiplexed_async_connection()
+            .await?;
+        let name = format!("name={}", *TEST_REDIS_BLOCKING_CLIENT_NAME);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let list: String = redis::cmd("CLIENT")
+                    .arg("LIST")
+                    .arg("TYPE")
+                    .arg("normal")
+                    .query_async(&mut connection)
+                    .await?;
+                let blocked = list.lines().any(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields.clone().any(|field| field == name)
+                        && fields.any(|field| {
+                            field
+                                .strip_prefix("flags=")
+                                .is_some_and(|flags| flags.contains('b'))
+                        })
+                });
+                if blocked {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("no dispatcher blocked in BLPOP")?
+    }
 
     #[test]
     fn shutdown_releases_the_blocking_redis_connections() -> Result<()> {
@@ -291,9 +336,7 @@ mod tests {
             let pool = setup_test_redis_blocking_pool().await;
             let app_module = Arc::new(app::module::test::create_hybrid_test_app().await?);
             let worker_handle = start_test_worker(app_module).await?;
-            // Let the dispatchers take their connections and block in BLPOP.
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert!(pool.state().connections > pool.state().idle_connections);
+            wait_until_dispatchers_block().await?;
 
             worker_handle.shutdown().await;
 
@@ -336,7 +379,7 @@ mod tests {
                 Some(&(proto::jobworkerp::data::Priority::Medium as i32)),
             );
             let worker_handle = start_test_worker(app_module).await?;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            wait_until_dispatchers_block().await?;
             worker_handle.shutdown().await;
 
             // Nothing of the stopped worker, including a BLPOP it gave up on,
@@ -344,8 +387,9 @@ mod tests {
             let mut connection = pool.get().await?;
             let _: () = connection.del(&queue).await?;
             let _: () = connection.rpush(&queue, b"not-a-job".to_vec()).await?;
-            // Long enough for a dispatcher or a leftover BLPOP to take the item.
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // A leftover BLPOP takes the item at once; a running dispatcher
+            // within its fetch interval.
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let remaining: usize = connection.llen(&queue).await?;
             let _: () = connection.del(&queue).await?;
             assert_eq!(remaining, 1);

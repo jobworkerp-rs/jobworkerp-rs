@@ -571,12 +571,16 @@ mod test {
     use redis::AsyncCommands;
     use std::time::Duration;
 
-    async fn setup_wait_test_pool(url: String, blocking: bool) -> Result<&'static RedisPool> {
+    async fn setup_wait_test_pool(
+        url: String,
+        blocking: bool,
+        connection_timeout_msec: u64,
+    ) -> Result<&'static RedisPool> {
         let pool = infra_utils::infra::redis::new_redis_pool(RedisConfig {
             username: None,
             password: None,
             url,
-            pool_connection_timeout_msec: Some(2_000),
+            pool_connection_timeout_msec: Some(connection_timeout_msec),
             pool_idle_timeout_msec: None,
             pool_max_lifetime_msec: None,
             pool_size: 1,
@@ -679,7 +683,7 @@ mod test {
         let url = format!("redis://{}", listener.local_addr()?);
         drop(listener);
 
-        let redis_pool = setup_wait_test_pool(url.clone(), false).await?;
+        let redis_pool = setup_wait_test_pool(url.clone(), false, 100).await?;
         let job_queue_config = Arc::new(JobQueueConfig::default());
         let redis_client = redis::Client::open(url)?;
         let job_result_pubsub_repository =
@@ -863,8 +867,8 @@ mod test {
         let url = std::env::var("TEST_REDIS_URL")
             .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
         let client = redis::Client::open(url.clone())?;
-        let redis_pool = setup_wait_test_pool(url.clone(), false).await?;
-        let redis_blocking_pool = setup_wait_test_pool(url, true).await?;
+        let redis_pool = setup_wait_test_pool(url.clone(), false, 2_000).await?;
+        let redis_blocking_pool = setup_wait_test_pool(url, true, 2_000).await?;
         let job_queue_config = Arc::new(JobQueueConfig {
             expire_job_result_seconds: 10,
             fetch_interval: 1000,

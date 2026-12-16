@@ -20,6 +20,7 @@ futures = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
 infra-utils = { path = "../modules/infra-utils" }
+jsonschema = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true }
 proto = { path = "../proto" }
@@ -31,12 +32,14 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }
 tower = { workspace = true, features = ["util"] }
+tracing-subscriber = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

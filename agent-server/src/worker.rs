@@ -6,18 +6,24 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use futures::StreamExt;
 use prost::Message;
 use prost_reflect::MessageDescriptor;
 
-use crate::chat::{RegisteredTool, WorkerError, WorkerExecutor, WorkerJob, WorkerWaitError};
-use crate::grpc::{
-    JobworkerpRpc, MAX_METHOD_SCHEMA_BYTES, MAX_STREAM_BYTES, ResultStream,
-    compile_result_descriptor, decode_result, encode_arguments, proto, resolve_method,
+use crate::chat::{
+    RegisteredTool, WorkerError, WorkerExecutor, WorkerJob, WorkerOutput, WorkerWaitError,
 };
-use proto::jobworkerp::data::{JobExecutionOverrides, JobId, ResponseType, ResultStatus};
+use crate::grpc::{
+    JobworkerpRpc, MAX_METHOD_SCHEMA_BYTES, ResultStream, checked_result_data,
+    compile_result_descriptor, decode_job_id_header, decode_result, encode_arguments,
+    ensure_result_stream_ended, proto, resolve_method, successful_output,
+};
+use proto::jobworkerp::data::{JobExecutionOverrides, JobId, ResponseType};
+
+/// The MCP_SERVER runner's result. A tool error (`isError`) is result data, not a failed job.
+const MCP_SERVER_RESULT_MESSAGE: &str = "jobworkerp.runner.McpServerResult";
 
 /// Executes only targets projected from the current ToolRegistry record.
 ///
@@ -141,15 +147,9 @@ impl GrpcWorkerExecutor {
             .enqueue_for_result(request)
             .await
             .context("enqueue Worker for direct result")?;
-        let id_bytes = response
-            .job_id_header
-            .ok_or_else(|| anyhow!("EnqueueForResult response is missing x-job-id-bin"))?;
-        let job_id = JobId::decode(id_bytes.as_slice()).context("decode x-job-id-bin")?;
-        if job_id.value <= 0 {
-            return Err(WorkerError::Runtime(
-                "EnqueueForResult returned an invalid job ID".to_owned(),
-            ));
-        }
+        let job_id = JobId {
+            value: decode_job_id_header(response.job_id_header, "EnqueueForResult")?,
+        };
 
         let owned = Arc::new(OwnedJob {
             worker_id: tool.worker_id,
@@ -213,6 +213,7 @@ impl WorkerExecutor for GrpcWorkerExecutor {
     async fn wait(&self, job_id: &str) -> std::result::Result<serde_json::Value, WorkerError> {
         self.wait_with_ownership(job_id)
             .await
+            .map(|output| output.content)
             .map_err(|error| match error {
                 WorkerWaitError::Terminal(error) | WorkerWaitError::Uncertain(error) => error,
             })
@@ -221,7 +222,7 @@ impl WorkerExecutor for GrpcWorkerExecutor {
     async fn wait_with_ownership(
         &self,
         job_id: &str,
-    ) -> std::result::Result<serde_json::Value, WorkerWaitError> {
+    ) -> std::result::Result<WorkerOutput, WorkerWaitError> {
         let job_id = parse_job_id(job_id).map_err(WorkerWaitError::Uncertain)?;
         let owned = self.owned_job(job_id).ok_or_else(|| {
             WorkerWaitError::Uncertain(WorkerError(
@@ -284,6 +285,17 @@ impl WorkerExecutor for GrpcWorkerExecutor {
         self.remove_if_same(job_id, &owned);
         Ok(())
     }
+
+    /// Dropping the EnqueueForResult stream only ends the result subscription; jobworkerp keeps
+    /// running the job.
+    fn detach(&self, job_id: &str) {
+        if let Ok(job_id) = parse_job_id(job_id) {
+            self.jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&job_id);
+        }
+    }
 }
 
 fn parse_job_id(job_id: &str) -> std::result::Result<i64, WorkerError> {
@@ -300,7 +312,7 @@ async fn receive_result(
     job_id: i64,
     owned: &OwnedJob,
     stream: &mut ResultStream,
-) -> std::result::Result<serde_json::Value, ReceiveResultError> {
+) -> std::result::Result<WorkerOutput, ReceiveResultError> {
     let cached = owned
         .pending_result
         .lock()
@@ -322,37 +334,8 @@ async fn receive_result(
             result
         }
     };
-    match stream.next().await {
-        None => {}
-        Some(Ok(_)) => {
-            return Err(ReceiveResultError::uncertain(anyhow!(
-                "job {job_id} result stream contained more than one terminal JobResult"
-            )));
-        }
-        Some(Err(error)) => {
-            return Err(ReceiveResultError::uncertain(
-                anyhow!(error).context("receive end of Worker result stream"),
-            ));
-        }
-    }
-
-    let data = result
-        .data
-        .as_ref()
-        .ok_or_else(|| anyhow!("job {job_id} JobResult is missing result data"))?;
-    if data.job_id.as_ref().map(|id| id.value) != Some(job_id) {
-        return Err(anyhow!("job {job_id} JobResult callback has mismatched job metadata").into());
-    }
-    if data.worker_id.as_ref().map(|id| id.value) != Some(owned.worker_id) {
-        return Err(
-            anyhow!("job {job_id} JobResult callback has mismatched Worker metadata").into(),
-        );
-    }
-    if data.using.as_deref() != Some(owned.method.as_str()) {
-        return Err(
-            anyhow!("job {job_id} JobResult callback has mismatched method metadata").into(),
-        );
-    }
+    ensure_result_stream_ended(job_id, stream.next().await)?;
+    let data = checked_result_data(job_id, owned.worker_id, &owned.method, &result)?;
 
     decode_terminal_result(job_id, owned, data, result.encoded_len())
         .map_err(ReceiveResultError::definitive)
@@ -363,31 +346,14 @@ fn decode_terminal_result(
     owned: &OwnedJob,
     data: &proto::jobworkerp::data::JobResultData,
     encoded_len: usize,
-) -> Result<serde_json::Value> {
-    if encoded_len > MAX_STREAM_BYTES {
-        bail!("job {job_id} result stream payload limit exceeded");
-    }
-    if data.status != ResultStatus::Success as i32 {
-        let diagnostic = data
-            .output
-            .as_ref()
-            .map(|output| String::from_utf8_lossy(&output.items).into_owned())
-            .unwrap_or_default();
-        bail!(
-            "job {job_id} failed with status {}: {diagnostic}",
-            data.status
-        );
-    }
-    let output = data
-        .output
-        .as_ref()
-        .ok_or_else(|| anyhow!("job {job_id} successful result is missing output"))?;
-    if output.items.len() > MAX_STREAM_BYTES {
-        bail!("job {job_id} result output limit exceeded");
-    }
-    decode_result(Some(&owned.result_descriptor), &output.items)
+) -> Result<WorkerOutput> {
+    let output = successful_output(job_id, data, encoded_len)?;
+    let content = decode_result(Some(&owned.result_descriptor), output)
         .context("decode terminal Worker result")?
-        .ok_or_else(|| anyhow!("job {job_id} result schema produced no JSON value"))
+        .ok_or_else(|| anyhow!("job {job_id} result schema produced no JSON value"))?;
+    let is_error = owned.result_descriptor.full_name() == MCP_SERVER_RESULT_MESSAGE
+        && content.get("isError") == Some(&serde_json::Value::Bool(true));
+    Ok(WorkerOutput { content, is_error })
 }
 
 struct ReceiveResultError {

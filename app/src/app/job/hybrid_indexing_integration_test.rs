@@ -7,6 +7,9 @@
 mod hybrid_indexing_integration_tests {
     use crate::module::test::create_hybrid_test_app_with_indexing;
 
+    use crate::app::job::indexing_test_support::{
+        find_pending_once_indexed, wait_for_indexed_status,
+    };
     use anyhow::Result;
     use infra::infra::job::status::JobProcessingStatusRepository;
     use infra::infra::job::status::rdb::JobProcessingStatusCountMode;
@@ -18,7 +21,6 @@ mod hybrid_indexing_integration_tests {
     };
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::time::Duration;
 
     #[test]
     fn test_async_indexing_cancelling_transition_hybrid() -> Result<()> {
@@ -103,8 +105,8 @@ mod hybrid_indexing_integration_tests {
                 Some(JobProcessingStatus::Pending)
             );
 
-            // Wait for async indexing to complete (PENDING)
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_indexed_status(index_repo.db_pool(), &job_id, JobProcessingStatus::Pending)
+                .await?;
 
             let rdb_pool = index_repo.db_pool();
             let query =
@@ -130,12 +132,15 @@ mod hybrid_indexing_integration_tests {
                 Some(JobProcessingStatus::Cancelling)
             );
 
-            // Step 3: Verify RDB index status (should be logically deleted)
-            // Wait for the best-effort CANCELLING index update. Cleanup is deferred
-            // until result processing, so `deleted_at` must remain NULL here.
-            // MySQL may have more latency than SQLite
+            // Step 3: Verify RDB index status. Cleanup is deferred until result
+            // processing, so `deleted_at` must remain NULL here.
             tracing::info!("Step 3: Verify RDB index status");
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_indexed_status(
+                index_repo.db_pool(),
+                &job_id,
+                JobProcessingStatus::Cancelling,
+            )
+            .await?;
             let query = "SELECT status, deleted_at FROM job_processing_status WHERE job_id = ?";
             let row: Option<(i32, Option<i64>)> = sqlx::query_as(query)
                 .bind(job_id.value)
@@ -225,8 +230,8 @@ mod hybrid_indexing_integration_tests {
             assert!(job_id.value > 0);
             assert!(res.is_none());
 
-            // Wait for async indexing (PENDING)
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_indexed_status(index_repo.db_pool(), &job_id, JobProcessingStatus::Pending)
+                .await?;
 
             // Manually set status to RUNNING (simulating worker execution)
             status_repo
@@ -254,39 +259,20 @@ mod hybrid_indexing_integration_tests {
                 "RUNNING job status should remain cancelling until result processing"
             );
 
-            // Wait for the best-effort CANCELLING index update.
-            // MySQL may have more latency than SQLite
-            let rdb_pool = index_repo.db_pool();
-            let query = "SELECT deleted_at FROM job_processing_status WHERE job_id = ?";
-
-            let mut cancelling_visible = false;
-            for attempt in 0..10 {
-                tokio::time::sleep(Duration::from_millis(100 * (attempt + 1))).await;
-
-                // fetch_optional returns None if row doesn't exist
-                // The column deleted_at itself can be NULL, so we need Option<Option<i64>>
-                let row_result: Option<Option<i64>> = sqlx::query_scalar(query)
+            wait_for_indexed_status(
+                index_repo.db_pool(),
+                &job_id,
+                JobProcessingStatus::Cancelling,
+            )
+            .await?;
+            let deleted_at: Option<i64> =
+                sqlx::query_scalar("SELECT deleted_at FROM job_processing_status WHERE job_id = ?")
                     .bind(job_id.value)
-                    .fetch_optional(rdb_pool)
+                    .fetch_one(index_repo.db_pool())
                     .await?;
-
-                match row_result {
-                    Some(Some(_)) => panic!("CANCELLING job must not be logically deleted yet"),
-                    Some(None) => {
-                        tracing::debug!(attempt, "CANCELLING job remains visible in RDB index");
-                        cancelling_visible = true;
-                        break;
-                    }
-                    None => {
-                        tracing::debug!(attempt, "CANCELLING index update has not arrived yet");
-                        continue;
-                    }
-                }
-            }
-
             assert!(
-                cancelling_visible,
-                "CANCELLING job must remain in the RDB index"
+                deleted_at.is_none(),
+                "CANCELLING job must not be logically deleted yet"
             );
 
             tracing::info!(
@@ -350,22 +336,9 @@ mod hybrid_indexing_integration_tests {
                 job_ids.push(job_id);
             }
 
-            // Wait for async indexing
-            tokio::time::sleep(Duration::from_millis(500)).await;
-
-            // Test FindByCondition
+            // Test FindByCondition once the asynchronous indexing caught up
             tracing::info!("Testing find_by_condition");
-            let results = app
-                .find_by_condition(
-                    Some(JobProcessingStatus::Pending),
-                    None,
-                    Some("test".to_string()),
-                    None,
-                    10,
-                    0,
-                    false,
-                )
-                .await?;
+            let results = find_pending_once_indexed(app.as_ref(), "test", &job_ids).await?;
 
             assert!(
                 !results.is_empty(),

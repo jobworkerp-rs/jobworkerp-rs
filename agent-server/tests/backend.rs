@@ -12,7 +12,7 @@ use agent_server::{
     chat::{
         ChatConfig, ChatOrchestrator, ChatToolRegistry, ModelInvocation, ModelInvoker,
         ModelOptions, ModelResponse, RegisteredTool, Role, ToolCall, ToolRegistryAdapter,
-        WorkerError, WorkerExecutor, WorkerJob, WorkerWaitError,
+        WorkerError, WorkerExecutor, WorkerJob, WorkerOutput, WorkerWaitError,
     },
     http::{HttpConfig, router},
     model::ModelTextDeltaCallback,
@@ -33,6 +33,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
+
+#[path = "support/log_capture.rs"]
+mod log_capture;
 
 #[derive(Default)]
 struct FakeModel {
@@ -111,7 +114,6 @@ struct FakeWorkers {
     cancelled: Mutex<Vec<String>>,
     block_next_wait: AtomicBool,
     fail_blocked_wait: AtomicBool,
-    fail_next_cancel: AtomicBool,
     uncertain_next_wait: AtomicBool,
     wait_started: Notify,
     wait_released: Notify,
@@ -146,13 +148,16 @@ impl WorkerExecutor for FakeWorkers {
         Ok(json!({"published": true}))
     }
 
-    async fn wait_with_ownership(&self, job_id: &str) -> Result<Value, WorkerWaitError> {
+    async fn wait_with_ownership(&self, job_id: &str) -> Result<WorkerOutput, WorkerWaitError> {
         if self.uncertain_next_wait.swap(false, Ordering::SeqCst) {
             return Err(WorkerWaitError::Uncertain(WorkerError(format!(
                 "result stream lost for {job_id}"
             ))));
         }
-        self.wait(job_id).await.map_err(WorkerWaitError::Terminal)
+        self.wait(job_id)
+            .await
+            .map(WorkerOutput::from)
+            .map_err(WorkerWaitError::Terminal)
     }
 
     async fn cancel(&self, job_id: &str) -> Result<(), WorkerError> {
@@ -160,9 +165,6 @@ impl WorkerExecutor for FakeWorkers {
             .lock()
             .expect("worker cancellations lock")
             .push(job_id.to_owned());
-        if self.fail_next_cancel.swap(false, Ordering::SeqCst) {
-            return Err(WorkerError("simulated Delete failure".to_owned()));
-        }
         let gate = { self.cancel_gate.lock().unwrap().take() };
         if let Some((started, release)) = gate {
             let _ = started.send(());
@@ -188,10 +190,6 @@ impl FakeWorkers {
 
     fn release_wait_successfully(&self) {
         self.wait_released.notify_one();
-    }
-
-    fn fail_next_cancel(&self) {
-        self.fail_next_cancel.store(true, Ordering::SeqCst);
     }
 
     fn uncertain_next_wait(&self) {
@@ -384,6 +382,16 @@ fn parse_sse_frame(frame: &[u8]) -> (String, Value) {
         event,
         serde_json::from_str(data).expect("SSE envelope parses"),
     )
+}
+
+/// The envelope of the first event with this name in a whole SSE body.
+fn find_sse_event(output: &str, name: &str) -> Value {
+    let expected = format!("event: {name}");
+    output
+        .split("\n\n")
+        .find(|frame| frame.lines().any(|line| line == expected))
+        .map(|frame| parse_sse_frame(frame.as_bytes()).1)
+        .unwrap_or_else(|| panic!("no {name} event in {output}"))
 }
 
 fn text_delta_from_frame(frame: &[u8]) -> String {
@@ -1300,6 +1308,7 @@ async fn sse_emits_one_live_tool_result_before_one_completed_terminal() {
     let tool_result = String::from_utf8(tool_result.to_vec()).expect("tool result UTF-8");
     assert!(tool_result.contains("event: tool_result"), "{tool_result}");
     assert!(tool_result.contains("publish-result"));
+    assert!(tool_result.contains("\"is_error\":false"), "{tool_result}");
 
     release_next_model_tx
         .send(())
@@ -1547,7 +1556,7 @@ async fn sse_disconnect_does_not_cancel_a_worker_waiting_for_its_result() {
 }
 
 #[tokio::test]
-async fn failed_timeout_cleanup_keeps_http_cancel_capability_retryable() {
+async fn sse_time_limit_reports_the_running_tool_job_without_cancelling_it() {
     let directory = tempfile::tempdir().expect("temporary root");
     let model = Arc::new(FakeModel::new([model_response(
         Value::Null,
@@ -1574,7 +1583,6 @@ async fn failed_timeout_cleanup_keeps_http_cancel_capability_retryable() {
         .await
         .expect("tool registration");
     test.workers.block_next_wait();
-    test.workers.fail_next_cancel();
     let response = test
         .app
         .clone()
@@ -1603,7 +1611,6 @@ async fn failed_timeout_cleanup_keeps_http_cancel_capability_retryable() {
         .as_str()
         .expect("cancel capability");
 
-    // Drain until the terminal error to ensure backend session cleanup has completed.
     let terminal = tokio::time::timeout(Duration::from_secs(2), async {
         let mut frames = String::new();
         while let Some(frame) = events.next().await {
@@ -1612,35 +1619,18 @@ async fn failed_timeout_cleanup_keeps_http_cancel_capability_retryable() {
         frames
     })
     .await
-    .expect("timeout error event arrives");
-    assert!(terminal.contains("event: error"), "{terminal}");
+    .expect("time limit event arrives");
     assert_eq!(sse_event_count(&terminal, "error"), 1, "{terminal}");
-    assert_eq!(test.workers.cancelled.lock().unwrap().len(), 1);
+    let error = find_sse_event(&terminal, "error");
+    assert_eq!(error["event"]["code"], "time_limit_exceeded");
+    assert_eq!(
+        error["event"]["unfinished_calls"],
+        json!([{"callId": "publish-timeout", "name": "publish", "jobId": "owned-job-1"}])
+    );
+    assert!(test.workers.cancelled.lock().unwrap().is_empty());
 
-    let denied = test
-        .app
-        .clone()
-        .oneshot(request(
-            "POST",
-            &format!("/v1/chats/{chat_id}/cancel"),
-            json!({"cancelCapability": "wrong-capability"}),
-        ))
-        .await
-        .expect("denied cancel response");
-    assert_eq!(response_json(denied).await["cancelled"], false);
-    let retry = test
-        .app
-        .clone()
-        .oneshot(request(
-            "POST",
-            &format!("/v1/chats/{chat_id}/cancel"),
-            json!({"cancelCapability": capability}),
-        ))
-        .await
-        .expect("authorized retry response");
-    assert_eq!(response_json(retry).await["cancelled"], true);
-    assert_eq!(test.workers.cancelled.lock().unwrap().len(), 2);
-    let replay = test
+    // The job left running is no longer the chat's to cancel.
+    let cancel = test
         .app
         .oneshot(request(
             "POST",
@@ -1648,12 +1638,104 @@ async fn failed_timeout_cleanup_keeps_http_cancel_capability_retryable() {
             json!({"cancelCapability": capability}),
         ))
         .await
-        .expect("replay response");
-    assert_eq!(response_json(replay).await["cancelled"], false);
+        .expect("cancel response");
+    assert_eq!(response_json(cancel).await["cancelled"], false);
+    assert!(test.workers.cancelled.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn restored_resume_failure_returns_a_new_cancellation_capability_only_after_claim() {
+async fn sse_time_limit_without_a_running_tool_job_still_lists_unfinished_calls() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([]));
+    let (started_tx, _started_rx) = oneshot::channel();
+    // Never released: the model turn runs into the time limit.
+    let (_release_tx, release_rx) = oneshot::channel();
+    *model.gate.lock().expect("gate lock") = Some((started_tx, release_rx));
+    let test = test_app_with_config(
+        model,
+        directory.path(),
+        ChatConfig {
+            max_elapsed: Duration::from_millis(40),
+            ..ChatConfig::default()
+        },
+    )
+    .await;
+
+    let response = test
+        .app
+        .oneshot(request(
+            "POST",
+            "/v1/chats/stream",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "Think slowly."}}]
+            }),
+        ))
+        .await
+        .expect("SSE response");
+    let terminal = read_sse_body(response).await;
+
+    let error = find_sse_event(&terminal, "error");
+    assert_eq!(error["event"]["code"], "time_limit_exceeded");
+    assert_eq!(error["event"]["unfinished_calls"], json!([]), "{terminal}");
+}
+
+#[tokio::test]
+async fn nonstream_time_limit_returns_504_with_the_running_tool_job() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([model_response(
+        Value::Null,
+        vec![ToolCall {
+            call_id: "publish-timeout".to_owned(),
+            name: "publish".to_owned(),
+            arguments: json!({"message": "release"}),
+        }],
+    )]));
+    let test = test_app_with_config(
+        model,
+        directory.path(),
+        ChatConfig {
+            max_elapsed: Duration::from_millis(40),
+            ..ChatConfig::default()
+        },
+    )
+    .await;
+    test.registry
+        .register(
+            ToolRegistration::new("publish", "Publish", 71, "publish")
+                .with_requires_approval(false),
+        )
+        .await
+        .expect("tool registration");
+    test.workers.block_next_wait();
+
+    let response = test
+        .app
+        .oneshot(request(
+            "POST",
+            "/v1/chats",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "Publish this."}}]
+            }),
+        ))
+        .await
+        .expect("chat response");
+
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body = response_json(response).await;
+    assert_eq!(body["error"]["code"], "time_limit_exceeded");
+    assert!(body["chatId"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(
+        body["unfinishedCalls"],
+        json!([{"callId": "publish-timeout", "name": "publish", "jobId": "owned-job-1"}])
+    );
+    assert!(body.get("cancelCapability").is_none(), "{body}");
+    assert!(test.workers.cancelled.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restored_resume_at_the_time_limit_returns_504_with_the_running_tool_job() {
     let directory = tempfile::tempdir().expect("temporary root");
     let model = Arc::new(FakeModel::new([model_response(
         Value::Null,
@@ -1695,9 +1777,6 @@ async fn restored_resume_failure_returns_a_new_cancellation_capability_only_afte
     let resume_capability = initial["resumeCapability"]
         .as_str()
         .expect("resume capability");
-    let old_cancel_capability = initial["cancelCapability"]
-        .as_str()
-        .expect("original cancel capability");
 
     let resumed_backend = Arc::new(AgentBackend::new(
         test.factory.clone(),
@@ -1730,9 +1809,7 @@ async fn restored_resume_failure_returns_a_new_cancellation_capability_only_afte
     );
 
     test.workers.block_next_wait();
-    test.workers.fail_next_cancel();
-    let failed = restarted
-        .clone()
+    let limited = restarted
         .oneshot(request(
             "POST",
             &format!("/v1/chats/{chat_id}/resume"),
@@ -1742,35 +1819,18 @@ async fn restored_resume_failure_returns_a_new_cancellation_capability_only_afte
             }),
         ))
         .await
-        .expect("resume failure response");
-    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(failed.headers().get("cache-control").unwrap(), "no-store");
-    let failed = response_json(failed).await;
-    let recovered_capability = failed["cancelCapability"]
-        .as_str()
-        .expect("recoverable cancellation capability");
-    assert_ne!(recovered_capability, old_cancel_capability);
-    assert_eq!(failed["error"]["code"], "backend_error");
-
-    let old_cancel = restarted
-        .clone()
-        .oneshot(request(
-            "POST",
-            &format!("/v1/chats/{chat_id}/cancel"),
-            json!({"cancelCapability": old_cancel_capability}),
-        ))
-        .await
-        .expect("old cancel response");
-    assert_eq!(response_json(old_cancel).await["cancelled"], false);
-    let recovered = restarted
-        .oneshot(request(
-            "POST",
-            &format!("/v1/chats/{chat_id}/cancel"),
-            json!({"cancelCapability": recovered_capability}),
-        ))
-        .await
-        .expect("recovered cancel response");
-    assert_eq!(response_json(recovered).await["cancelled"], true);
+        .expect("resume response");
+    assert_eq!(limited.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(limited.headers().get("cache-control").unwrap(), "no-store");
+    let limited = response_json(limited).await;
+    assert_eq!(limited["error"]["code"], "time_limit_exceeded");
+    assert_eq!(limited["chatId"], chat_id);
+    assert_eq!(
+        limited["unfinishedCalls"],
+        json!([{"callId": "publish-restored", "name": "publish", "jobId": "owned-job-1"}])
+    );
+    assert!(limited.get("cancelCapability").is_none(), "{limited}");
+    assert!(test.workers.cancelled.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2042,20 +2102,28 @@ async fn sse_completed_chat_retains_uncertain_worker_for_started_cancel_capabili
     );
 }
 
-#[tokio::test]
-async fn restored_resume_after_uncertain_wait_rotates_cancel_capability() {
+/// A restored `/resume` whose tool result stayed uncertain still owns that job, so it hands out a
+/// new cancel capability whether the chat then completes or fails; only the new one cancels.
+async fn assert_restored_resume_after_uncertain_wait_rotates_cancel_capability(
+    model_finishes: bool,
+) {
     let directory = tempfile::tempdir().expect("temporary root");
-    let model = Arc::new(FakeModel::new([
-        model_response(
-            Value::Null,
-            vec![ToolCall {
-                call_id: "publish-restored-uncertain".to_owned(),
-                name: "publish".to_owned(),
-                arguments: json!({"message": "release"}),
-            }],
-        ),
-        model_response(json!("completed after restored uncertain wait"), vec![]),
-    ]));
+    let mut outputs = vec![model_response(
+        Value::Null,
+        vec![ToolCall {
+            call_id: "publish-restored-uncertain".to_owned(),
+            name: "publish".to_owned(),
+            arguments: json!({"message": "release"}),
+        }],
+    )];
+    // Without a second response, the turn after the uncertain tool wait fails.
+    if model_finishes {
+        outputs.push(model_response(
+            json!("completed after restored uncertain wait"),
+            vec![],
+        ));
+    }
+    let model = Arc::new(FakeModel::new(outputs));
     let test = test_app(model.clone(), directory.path()).await;
     test.registry
         .register(ToolRegistration::new("publish", "Publish", 71, "publish"))
@@ -2126,9 +2194,18 @@ async fn restored_resume_after_uncertain_wait_rotates_cancel_capability() {
         ))
         .await
         .expect("valid resume response");
-    assert_eq!(resumed.status(), StatusCode::OK);
+    if model_finishes {
+        assert_eq!(resumed.status(), StatusCode::OK);
+    } else {
+        assert_eq!(resumed.status(), StatusCode::BAD_GATEWAY);
+    }
+    assert_eq!(resumed.headers().get("cache-control").unwrap(), "no-store");
     let resumed = response_json(resumed).await;
-    assert_eq!(resumed["status"], "completed");
+    if model_finishes {
+        assert_eq!(resumed["status"], "completed");
+    } else {
+        assert_eq!(resumed["error"]["code"], "backend_error");
+    }
     let new_cancel_capability = resumed["cancelCapability"]
         .as_str()
         .expect("rotated cancellation capability");
@@ -2161,6 +2238,16 @@ async fn restored_resume_after_uncertain_wait_rotates_cancel_capability() {
         test.workers.cancelled.lock().unwrap().as_slice(),
         ["owned-job-1"]
     );
+}
+
+#[tokio::test]
+async fn restored_resume_after_uncertain_wait_rotates_cancel_capability() {
+    assert_restored_resume_after_uncertain_wait_rotates_cancel_capability(true).await;
+}
+
+#[tokio::test]
+async fn restored_resume_failure_after_uncertain_wait_returns_a_new_cancel_capability() {
+    assert_restored_resume_after_uncertain_wait_rotates_cancel_capability(false).await;
 }
 
 #[tokio::test]
@@ -2247,4 +2334,458 @@ async fn approved_image_chat_preserves_image_in_continuation_and_resume_response
         model.invocations.lock().unwrap()[1].history[1].content,
         image
     );
+}
+
+fn failing_model(reason: &str) -> Arc<FakeModel> {
+    Arc::new(FakeModel {
+        outputs: Mutex::new(VecDeque::from([Err(reason.to_owned())])),
+        ..FakeModel::default()
+    })
+}
+
+#[tokio::test]
+async fn nonstream_model_failure_is_logged_with_the_chat_but_not_returned() {
+    let (logs, _guard) = log_capture::capture_logs();
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = test_app(
+        failing_model("provider said: quota exceeded"),
+        directory.path(),
+    )
+    .await;
+
+    let response = test
+        .app
+        .oneshot(request(
+            "POST",
+            "/v1/chats",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "hello"}}]
+            }),
+        ))
+        .await
+        .expect("chat response");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response_json(response).await;
+    assert!(!body.to_string().contains("quota exceeded"), "{body}");
+
+    let logs = logs.contents();
+    assert!(logs.contains("ERROR"), "{logs}");
+    assert!(logs.contains("quota exceeded"), "{logs}");
+    assert!(logs.contains("chat_id="), "{logs}");
+    // The client's capability must never reach the log.
+    if let Some(capability) = body["cancelCapability"].as_str() {
+        assert!(!logs.contains(capability), "{logs}");
+    }
+}
+
+#[tokio::test]
+async fn reaching_the_turn_limit_is_logged_as_a_warning_not_an_error() {
+    let (logs, _guard) = log_capture::capture_logs();
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([model_response(
+        Value::Null,
+        vec![ToolCall {
+            call_id: "list-call".to_owned(),
+            name: "list_skills".to_owned(),
+            arguments: json!({}),
+        }],
+    )]));
+    let test = test_app_with_config(
+        model,
+        directory.path(),
+        ChatConfig {
+            max_model_turns: 1,
+            ..ChatConfig::default()
+        },
+    )
+    .await;
+
+    let response = test
+        .app
+        .oneshot(request(
+            "POST",
+            "/v1/chats",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "keep going"}}]
+            }),
+        ))
+        .await
+        .expect("chat response");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+    let logs = logs.contents();
+    assert!(logs.contains("WARN"), "{logs}");
+    assert!(logs.contains("turn limit"), "{logs}");
+    assert!(!logs.contains("ERROR"), "{logs}");
+}
+
+#[tokio::test]
+async fn stream_model_failure_is_logged_with_the_chat_but_not_streamed() {
+    let (logs, _guard) = log_capture::capture_logs();
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = test_app(
+        failing_model("provider said: quota exceeded"),
+        directory.path(),
+    )
+    .await;
+
+    let response = test
+        .app
+        .oneshot(request(
+            "POST",
+            "/v1/chats/stream",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "hello"}}]
+            }),
+        ))
+        .await
+        .expect("SSE response");
+    let output = read_sse_body(response).await;
+    assert_eq!(sse_event_count(&output, "error"), 1, "{output}");
+    assert!(!output.contains("quota exceeded"), "{output}");
+    let chat_id = output
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .and_then(|data| serde_json::from_str::<Value>(data).ok())
+        .and_then(|envelope| envelope["chatId"].as_str().map(ToOwned::to_owned))
+        .expect("the first SSE frame carries the chat ID");
+
+    let logs = logs.contents();
+    assert!(logs.contains("quota exceeded"), "{logs}");
+    assert!(logs.contains(&chat_id), "{logs}");
+}
+
+#[tokio::test]
+async fn concurrent_resume_conflict_is_logged_with_chat_id() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(
+            Value::Null,
+            vec![ToolCall {
+                call_id: "call-1".to_owned(),
+                name: "publish".to_owned(),
+                arguments: json!({"message": "hello"}),
+            }],
+        ),
+        model_response(Value::String("done".to_owned()), Vec::new()),
+    ]));
+    let test = test_app(model, directory.path()).await;
+    let register = test
+        .app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/v1/tools/publish",
+            json!({
+                "description": "Publish a message",
+                "workerId": 55,
+                "method": "run",
+                "requiresApproval": true
+            }),
+        ))
+        .await
+        .expect("tool registration response");
+    assert_eq!(register.status(), StatusCode::OK);
+
+    let approval = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chats",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "publish"}}]
+            }),
+        ))
+        .await
+        .expect("approval response");
+    assert_eq!(approval.status(), StatusCode::OK);
+    let approval_body = response_json(approval).await;
+    let chat_id = approval_body["chatId"]
+        .as_str()
+        .expect("chat ID")
+        .to_owned();
+    let resume_capability = approval_body["resumeCapability"]
+        .as_str()
+        .expect("resume capability")
+        .to_owned();
+
+    test.workers.block_next_wait_successfully();
+    let resume_body = json!({
+        "resumeCapability": resume_capability,
+        "decisions": [{"callId": "call-1", "decision": "approve"}]
+    });
+    let app_for_first = test.app.clone();
+    let uri = format!("/v1/chats/{chat_id}/resume");
+    let first_uri = uri.clone();
+    let first_body = resume_body.clone();
+    let first_resume = tokio::spawn(async move {
+        app_for_first
+            .oneshot(request("POST", &first_uri, first_body))
+            .await
+            .expect("first resume response")
+    });
+    tokio::time::timeout(Duration::from_secs(2), test.workers.wait_started.notified())
+        .await
+        .expect("first resume starts waiting on worker");
+
+    let (logs, _guard) = log_capture::capture_logs();
+    let second = test
+        .app
+        .clone()
+        .oneshot(request("POST", &uri, resume_body))
+        .await
+        .expect("second resume response");
+    assert_eq!(second.status(), StatusCode::BAD_GATEWAY);
+    let second_body = response_json(second).await;
+    assert_eq!(second_body["error"]["code"], "backend_error");
+    assert!(!second_body.to_string().contains("already active"));
+
+    let logs = logs.contents();
+    assert!(logs.contains("INFO"), "{logs}");
+    assert!(logs.contains("resume_chat"), "{logs}");
+    assert!(logs.contains(&chat_id), "{logs}");
+    assert!(logs.contains("already active"), "{logs}");
+    assert!(!logs.contains(&resume_capability), "{logs}");
+    assert!(!logs.contains("ERROR"), "{logs}");
+
+    test.workers.release_wait_successfully();
+    let first = first_resume.await.expect("first resume finishes");
+    assert_eq!(first.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn concurrent_restored_resume_conflict_is_logged_with_chat_id() {
+    struct GatedResumeFactory {
+        inner: Arc<TestFactory>,
+        gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    #[async_trait]
+    impl ChatOrchestratorFactory for GatedResumeFactory {
+        async fn create(
+            &self,
+            llm_worker_id: i64,
+            options: Option<agent_server::http::ChatOptions>,
+        ) -> Result<Arc<ChatOrchestrator>, String> {
+            self.inner.create(llm_worker_id, options).await
+        }
+
+        async fn create_for_resume(&self) -> Result<Arc<ChatOrchestrator>, String> {
+            let gate = self.gate.lock().expect("resume gate lock").take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                release
+                    .await
+                    .map_err(|_| "resume gate was dropped".to_owned())?;
+            }
+            self.inner.create_for_resume().await
+        }
+    }
+
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(
+            Value::Null,
+            vec![ToolCall {
+                call_id: "call-1".to_owned(),
+                name: "publish".to_owned(),
+                arguments: json!({"message": "hello"}),
+            }],
+        ),
+        model_response(Value::String("done".to_owned()), Vec::new()),
+    ]));
+    let test = test_app(model, directory.path()).await;
+    let register = test
+        .app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/v1/tools/publish",
+            json!({
+                "description": "Publish a message",
+                "workerId": 55,
+                "method": "run",
+                "requiresApproval": true
+            }),
+        ))
+        .await
+        .expect("tool registration response");
+    assert_eq!(register.status(), StatusCode::OK);
+
+    let approval = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chats",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "publish"}}]
+            }),
+        ))
+        .await
+        .expect("approval response");
+    assert_eq!(approval.status(), StatusCode::OK);
+    let approval_body = response_json(approval).await;
+    let chat_id = approval_body["chatId"]
+        .as_str()
+        .expect("chat ID")
+        .to_owned();
+    let resume_capability = approval_body["resumeCapability"]
+        .as_str()
+        .expect("resume capability")
+        .to_owned();
+
+    // A fresh backend has no cached session for `chat_id`, forcing both resumes down the restore
+    // path while sharing the same pending-approval store.
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let gated_factory = Arc::new(GatedResumeFactory {
+        inner: test.factory.clone(),
+        gate: Mutex::new(Some((entered_tx, release_rx))),
+    });
+    let restored_backend = Arc::new(AgentBackend::new(
+        gated_factory,
+        test.skills.clone(),
+        test.registry.clone(),
+    ));
+    let config = HttpConfig::local_no_token(
+        "127.0.0.1:9000"
+            .parse::<SocketAddr>()
+            .expect("valid test socket"),
+    );
+    let restored_app = router(config, restored_backend).expect("router validates");
+
+    let uri = format!("/v1/chats/{chat_id}/resume");
+    let resume_body = json!({
+        "resumeCapability": resume_capability,
+        "decisions": [{"callId": "call-1", "decision": "approve"}]
+    });
+
+    // Launch the gated request first so it passes `session_for_resume` (None) and pauses inside
+    // `create_for_resume`, before the other request populates `sessions`.
+    let app_for_second = restored_app.clone();
+    let second_uri = uri.clone();
+    let second_body = resume_body.clone();
+    let second_resume = tokio::spawn(async move {
+        app_for_second
+            .oneshot(request("POST", &second_uri, second_body))
+            .await
+            .expect("second restored resume response")
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("second resume pauses in create_for_resume")
+        .expect("entered signal");
+
+    test.workers.block_next_wait_successfully();
+    let app_for_first = restored_app.clone();
+    let first_uri = uri.clone();
+    let first_body = resume_body.clone();
+    let first_resume = tokio::spawn(async move {
+        app_for_first
+            .oneshot(request("POST", &first_uri, first_body))
+            .await
+            .expect("first restored resume response")
+    });
+    tokio::time::timeout(Duration::from_secs(2), test.workers.wait_started.notified())
+        .await
+        .expect("first restored resume holds the session");
+
+    let (logs, _guard) = log_capture::capture_logs();
+    let _ = release_tx.send(());
+    let second = second_resume.await.expect("second resume finishes");
+    assert_eq!(second.status(), StatusCode::BAD_GATEWAY);
+
+    let logs = logs.contents();
+    assert!(logs.contains("INFO"), "{logs}");
+    assert!(logs.contains("resume_chat"), "{logs}");
+    assert!(logs.contains(&chat_id), "{logs}");
+    assert!(logs.contains("already active"), "{logs}");
+    assert!(!logs.contains(&resume_capability), "{logs}");
+    assert!(!logs.contains("ERROR"), "{logs}");
+
+    test.workers.release_wait_successfully();
+    let first = first_resume.await.expect("first resume finishes");
+    assert_eq!(first.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn stream_chat_progress_callback_failure_is_logged_with_chat_id() {
+    struct FixedCapabilityIssuer(String);
+
+    impl agent_server::chat::CapabilityIssuer for FixedCapabilityIssuer {
+        fn issue(&self) -> Result<String, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct PreRegisteredCallbackFactory {
+        orchestrator: Arc<ChatOrchestrator>,
+    }
+
+    #[async_trait]
+    impl ChatOrchestratorFactory for PreRegisteredCallbackFactory {
+        async fn create(
+            &self,
+            _llm_worker_id: i64,
+            _options: Option<agent_server::http::ChatOptions>,
+        ) -> Result<Arc<ChatOrchestrator>, String> {
+            Ok(self.orchestrator.clone())
+        }
+
+        async fn create_for_resume(&self) -> Result<Arc<ChatOrchestrator>, String> {
+            Ok(self.orchestrator.clone())
+        }
+    }
+
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([model_response(
+        Value::String("unused".to_owned()),
+        Vec::new(),
+    )]));
+    let test = test_app(model, directory.path()).await;
+    let orchestrator = test.factory.build_orchestrator();
+    let fixed_chat_id = "fixed-stream-chat-id";
+    orchestrator
+        .set_progress_callback(fixed_chat_id, Arc::new(|_| {}))
+        .expect("pre-register progress callback");
+
+    let backend = Arc::new(AgentBackend::with_capability_issuer(
+        Arc::new(PreRegisteredCallbackFactory { orchestrator }),
+        test.skills.clone(),
+        test.registry.clone(),
+        Arc::new(FixedCapabilityIssuer(fixed_chat_id.to_owned())),
+    ));
+    let config = HttpConfig::local_no_token(
+        "127.0.0.1:9000"
+            .parse::<SocketAddr>()
+            .expect("valid test socket"),
+    );
+    let app = router(config, backend).expect("router validates");
+
+    let (logs, _guard) = log_capture::capture_logs();
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/v1/chats/stream",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "hello"}}]
+            }),
+        ))
+        .await
+        .expect("stream response");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+    let logs = logs.contents();
+    assert!(logs.contains("ERROR"), "{logs}");
+    assert!(logs.contains("stream_chat"), "{logs}");
+    assert!(logs.contains(fixed_chat_id), "{logs}");
+    assert!(logs.contains("already has an active execution"), "{logs}");
 }

@@ -512,19 +512,27 @@ mod test {
         };
 
         let mut jhv = Vec::with_capacity(10);
+        let mut readies = Vec::with_capacity(10);
         // 10 subscribers
         for _i in 0..10 {
             let app1 = app.clone();
             let job_id1 = job_id;
             let jr1 = job_result.clone();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            readies.push(ready_rx);
             let jh = tokio::spawn(async move {
-                let res = app1.subscribe_result(&job_id1, Some(3000)).await.unwrap();
+                let res = app1
+                    .subscribe_result_with_ready(&job_id1, Some(3000), Some(ready_tx))
+                    .await
+                    .unwrap();
                 assert_eq!(res.id, jr1.id);
                 assert_eq!(res.data, jr1.data);
             });
             jhv.push(jh);
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        for ready in readies {
+            ready.await?;
+        }
         app.publish_result(&job_result_id, &data, true).await?;
         let res = futures::future::join_all(jhv.into_iter()).await;
         assert_eq!(res.len(), 10);
@@ -634,27 +642,21 @@ mod test {
         };
 
         let mut jhv = Vec::with_capacity(10);
-        // 10 subscribers
+        // 10 subscribers, each subscribed once its stream is returned
         for _i in 0..10 {
-            let app1 = app.clone();
-            let worker_id1 = worker_id;
+            let mut stream = app.subscribe_result_stream_by_worker(worker_id).await?;
             let jr1 = job_result.clone();
             let jh = tokio::spawn(async move {
-                let mut stream = app1
-                    .subscribe_result_stream_by_worker(worker_id1)
-                    .await
-                    .unwrap();
-                // listen stream 10 times
                 let res = stream.next().await.unwrap().unwrap();
                 assert_eq!(res.id, jr1.id);
                 assert_eq!(res.data, jr1.data);
             });
             jhv.push(jh);
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        // publish 10 times
+        // publish 10 times; not to_listen, which would wait for a job channel
+        // that no one here subscribes to
         for _i in 0..10 {
-            app.publish_result(&job_result_id, &data, true).await?;
+            app.publish_result(&job_result_id, &data, false).await?;
         }
         let res = futures::future::join_all(jhv.into_iter()).await;
         assert_eq!(res.len(), 10);
@@ -1013,7 +1015,8 @@ mod test {
             count
         });
 
-        let result = tokio::time::timeout(Duration::from_secs(3), subscribe_handle).await;
+        // Long enough for items already buffered to arrive; nothing is expected.
+        let result = tokio::time::timeout(Duration::from_millis(200), subscribe_handle).await;
 
         match result {
             Ok(Ok(count)) => {

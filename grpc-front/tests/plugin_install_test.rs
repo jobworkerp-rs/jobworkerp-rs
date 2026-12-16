@@ -142,7 +142,7 @@ fn a_bad_header_is_invalid() {
 fn a_client_that_stops_sending_is_cut_off() {
     TEST_RUNTIME.block_on(async {
         let s = start(InstallTestOptions {
-            receive_timeout: Some(Duration::from_millis(300)),
+            receive_timeout: Some(Duration::from_millis(100)),
             ..InstallTestOptions::default()
         })
         .await;
@@ -277,7 +277,7 @@ fn a_client_leaving_after_the_last_chunk_does_not_stop_the_commit() {
         let _ = call.await;
         // The reset reaches the server asynchronously; releasing at once
         // could let a commit tied to the handler finish before the drop.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         held.release.notify_one();
         tokio::time::timeout(Duration::from_secs(30), held.finished.notified())
             .await
