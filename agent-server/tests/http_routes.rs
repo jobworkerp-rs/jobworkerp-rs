@@ -4,8 +4,8 @@ use std::{
 };
 
 use agent_server::http::{
-    BackendChatStream, BackendError, CancelRequest, CancelResponse, ChatRequest, ChatResponse,
-    ChatStatus, ChatStreamEvent, HttpBackend, HttpConfig, ResumeRequest, SkillDetail,
+    BackendChatStream, BackendError, CancelRequest, CancelResponse, ChatLimit, ChatRequest,
+    ChatResponse, ChatStatus, ChatStreamEvent, HttpBackend, HttpConfig, ResumeRequest, SkillDetail,
     SkillDiagnostic, SkillDiagnosticScope, SkillListResponse, SkillReloadResponse,
     ToolDeleteResponse, ToolListResponse, ToolRecord, ToolUpsertRequest, UnfinishedCall, router,
 };
@@ -96,6 +96,8 @@ impl HttpBackend for TestBackend {
             method: request.method.clone(),
             requires_approval: request.requires_approval,
             input_schema: json!({"type": "object"}),
+            timeout_secs: request.timeout_secs,
+            fixed_arguments: request.fixed_arguments.clone(),
         };
         *self.last_tool_upsert.lock().expect("tool upsert lock") = Some((name, request));
         Ok(record)
@@ -125,6 +127,30 @@ impl HttpBackend for TestBackend {
             resume_capability: None,
             pending_calls: vec![],
         })
+    }
+
+    async fn resume_chat_stream(
+        &self,
+        _chat_id: String,
+        request: ResumeRequest,
+    ) -> Result<BackendChatStream, BackendError> {
+        *self
+            .last_resume_request
+            .lock()
+            .expect("resume request lock") = Some(request);
+        let events = vec![
+            Ok(ChatStreamEvent::ToolStarted {
+                call_id: "call-1".to_owned(),
+                name: "execute_function".to_owned(),
+                job_id: "7212345678901234567".to_owned(),
+            }),
+            Ok(ChatStreamEvent::Completed { response: None }),
+        ];
+        Ok(BackendChatStream::new(
+            "chat-1",
+            "resumed-cancel-secret",
+            Box::pin(stream::iter(events)),
+        ))
     }
 
     async fn cancel_chat(
@@ -175,12 +201,34 @@ async fn recoverable_nonstream_chat_error_returns_chat_id_and_private_cancel_bea
     assert!(!body.to_string().contains("secret internal failure"));
 }
 
-/// Fails every chat at the time limit with one tool job left running.
-struct TimeLimitBackend {
+/// Fails every chat at one of its limits.
+struct LimitBackend {
+    limit: ChatLimit,
     still_owns_a_job: bool,
 }
 
-impl TimeLimitBackend {
+impl LimitBackend {
+    /// The time limit, with one tool job left running.
+    fn time(still_owns_a_job: bool) -> Self {
+        Self {
+            limit: ChatLimit::Time {
+                unfinished_calls: vec![UnfinishedCall {
+                    call_id: "call-1".to_owned(),
+                    name: "execute_function".to_owned(),
+                    job_id: "7212345678901234567".to_owned(),
+                }],
+            },
+            still_owns_a_job,
+        }
+    }
+
+    fn turns(still_owns_a_job: bool) -> Self {
+        Self {
+            limit: ChatLimit::Turns,
+            still_owns_a_job,
+        }
+    }
+
     fn failure(&self) -> BackendError {
         let failure = if self.still_owns_a_job {
             BackendError::with_chat_cancel(
@@ -191,19 +239,12 @@ impl TimeLimitBackend {
         } else {
             BackendError::new("secret internal failure")
         };
-        failure.with_time_limit(
-            "limited-chat".to_owned(),
-            vec![UnfinishedCall {
-                call_id: "call-1".to_owned(),
-                name: "execute_function".to_owned(),
-                job_id: "7212345678901234567".to_owned(),
-            }],
-        )
+        failure.with_chat_limit("limited-chat".to_owned(), self.limit.clone())
     }
 }
 
 #[async_trait]
-impl HttpBackend for TimeLimitBackend {
+impl HttpBackend for LimitBackend {
     async fn start_chat(&self, _request: ChatRequest) -> Result<ChatResponse, BackendError> {
         Err(self.failure())
     }
@@ -213,6 +254,14 @@ impl HttpBackend for TimeLimitBackend {
         _chat_id: String,
         _request: ResumeRequest,
     ) -> Result<ChatResponse, BackendError> {
+        Err(self.failure())
+    }
+
+    async fn resume_chat_stream(
+        &self,
+        _chat_id: String,
+        _request: ResumeRequest,
+    ) -> Result<BackendChatStream, BackendError> {
         Err(self.failure())
     }
 }
@@ -228,14 +277,15 @@ async fn time_limit_returns_504_with_the_tool_jobs_left_running() {
                 "decisions": [{"callId": "call-1", "decision": "approve"}]
             }),
         ),
-    ] {
-        let app = router(
-            local_config(),
-            Arc::new(TimeLimitBackend {
-                still_owns_a_job: false,
+        (
+            "/v1/chats/limited-chat/resume/stream",
+            json!({
+                "resumeCapability": "resume-capability",
+                "decisions": [{"callId": "call-1", "decision": "approve"}]
             }),
-        )
-        .unwrap();
+        ),
+    ] {
+        let app = router(local_config(), Arc::new(LimitBackend::time(false))).unwrap();
         let response = app
             .oneshot(request("POST", path, None, payload))
             .await
@@ -258,13 +308,7 @@ async fn time_limit_returns_504_with_the_tool_jobs_left_running() {
 
 #[tokio::test]
 async fn time_limit_keeps_the_cancel_capability_while_a_job_is_still_owned() {
-    let app = router(
-        local_config(),
-        Arc::new(TimeLimitBackend {
-            still_owns_a_job: true,
-        }),
-    )
-    .unwrap();
+    let app = router(local_config(), Arc::new(LimitBackend::time(true))).unwrap();
     let response = app
         .oneshot(request("POST", "/v1/chats", None, sample_chat()))
         .await
@@ -275,6 +319,58 @@ async fn time_limit_keeps_the_cancel_capability_while_a_job_is_still_owned() {
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["cancelCapability"], "owned-cancel-capability");
     assert_eq!(body["unfinishedCalls"][0]["callId"], "call-1");
+}
+
+#[tokio::test]
+async fn turn_limit_returns_its_own_code_with_the_chat_id() {
+    for (path, payload) in [
+        ("/v1/chats", sample_chat()),
+        (
+            "/v1/chats/limited-chat/resume",
+            json!({
+                "resumeCapability": "resume-capability",
+                "decisions": [{"callId": "call-1", "decision": "approve"}]
+            }),
+        ),
+        (
+            "/v1/chats/limited-chat/resume/stream",
+            json!({
+                "resumeCapability": "resume-capability",
+                "decisions": [{"callId": "call-1", "decision": "approve"}]
+            }),
+        ),
+    ] {
+        let app = router(local_config(), Arc::new(LimitBackend::turns(false))).unwrap();
+        let response = app
+            .oneshot(request("POST", path, None, payload))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "turn_limit_exceeded", "{path}");
+        assert_eq!(body["chatId"], "limited-chat");
+        assert!(body.get("unfinishedCalls").is_none(), "{body}");
+        assert!(body.get("cancelCapability").is_none(), "{body}");
+        assert!(!body.to_string().contains("secret internal failure"));
+    }
+}
+
+#[tokio::test]
+async fn turn_limit_keeps_the_cancel_capability_while_a_job_is_still_owned() {
+    let app = router(local_config(), Arc::new(LimitBackend::turns(true))).unwrap();
+    let response = app
+        .oneshot(request("POST", "/v1/chats", None, sample_chat()))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "turn_limit_exceeded");
+    assert_eq!(body["cancelCapability"], "owned-cancel-capability");
 }
 
 #[tokio::test]
@@ -1130,4 +1226,91 @@ async fn chat_mutations_reject_non_json_content_types() {
         .unwrap();
     let response = app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn resume_stream_is_a_chat_route_that_streams_from_started() {
+    let backend = backend();
+    let app = router(external_config(), backend.clone()).unwrap();
+    let body = json!({
+        "resumeCapability": "resume-secret",
+        "decisions": [{"callId": "call-1", "decision": "approve"}]
+    });
+
+    let admin = app
+        .clone()
+        .oneshot(external_request(
+            "POST",
+            "/v1/chats/chat-1/resume/stream",
+            Some("Bearer admin-token-0123456789"),
+            body.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), StatusCode::FORBIDDEN);
+    assert!(backend.last_resume_request.lock().unwrap().is_none());
+
+    let response = app
+        .oneshot(external_request(
+            "POST",
+            "/v1/chats/chat-1/resume/stream",
+            Some("Bearer chat-token-0123456789"),
+            body,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "text/event-stream"
+    );
+    assert_eq!(
+        response.headers().get("cache-control").unwrap(),
+        "no-store, no-transform"
+    );
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let events = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("event: "))
+        .collect::<Vec<_>>();
+    assert_eq!(events, ["started", "tool_started", "completed"]);
+    assert!(body.contains("resumed-cancel-secret"), "{body}");
+    assert!(
+        body.contains("\"job_id\":\"7212345678901234567\""),
+        "{body}"
+    );
+    assert_eq!(
+        backend
+            .last_resume_request
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .resume_capability,
+        "resume-secret"
+    );
+}
+
+#[tokio::test]
+async fn resume_stream_rejects_multiple_decisions_before_backend_dispatch() {
+    let backend = backend();
+    let app = router(local_config(), backend.clone()).unwrap();
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/v1/chats/chat-1/resume/stream",
+            None,
+            json!({
+                "resumeCapability": "resume-secret",
+                "decisions": [
+                    {"callId": "call-1", "decision": "approve"},
+                    {"callId": "call-2", "decision": "reject"}
+                ]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(backend.last_resume_request.lock().unwrap().is_none());
 }

@@ -310,6 +310,9 @@ impl ToolExecutor for BlockingObserverExecutor {
     }
 }
 
+/// A ToolRegistry file with one tool, so startup asks jobworkerp about its worker.
+const PUBLISH_REGISTRY: &str = r#"{"version":1,"tools":[{"name":"publish","description":"Publish a message","workerId":7,"using":"publish","requiresApproval":true}]}"#;
+
 fn environment(skills_root: &Path, registry_path: &Path) -> HashMap<String, String> {
     HashMap::from([
         ("AGENT_SERVER_ADDR".to_owned(), "127.0.0.1:0".to_owned()),
@@ -368,11 +371,7 @@ async fn startup_loads_skills_and_admin_reload_publishes_updates_behind_auth() {
     )
     .expect("initial skill content");
     let registry_path = directory.path().join("tools.json");
-    std::fs::write(
-        &registry_path,
-        r#"{"version":1,"tools":[{"name":"publish","description":"Publish a message","workerId":7,"using":"publish","requiresApproval":true}]}"#,
-    )
-    .expect("persisted tool registration");
+    std::fs::write(&registry_path, PUBLISH_REGISTRY).expect("persisted tool registration");
     let config = AgentServerConfig::parse(&environment(&skills_root, &registry_path))
         .expect("valid bootstrap config");
 
@@ -450,6 +449,80 @@ async fn startup_reports_registry_load_failures_without_echoing_file_contents() 
         Ok(_) => panic!("an invalid registry must prevent startup"),
     };
     assert!(!error.to_string().contains("private-registry-payload"));
+}
+
+/// A jobworkerp that takes the connection but never answers, like a server that is stopping.
+struct SilentRpc {
+    asked: Arc<tokio::sync::Notify>,
+}
+
+impl SilentRpc {
+    async fn never_answer<T>(&self) -> T {
+        self.asked.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[async_trait]
+impl JobworkerpRpc for SilentRpc {
+    async fn find_worker(&self, _: i64) -> Result<Option<WorkerData>, Status> {
+        self.never_answer().await
+    }
+
+    async fn find_runner(&self, _: i64) -> Result<Option<RunnerData>, Status> {
+        self.never_answer().await
+    }
+
+    async fn enqueue_for_stream(&self, _: JobRequest) -> Result<StreamEnqueueResponse, Status> {
+        self.never_answer().await
+    }
+
+    async fn enqueue_for_result(&self, _: JobRequest) -> Result<ResultEnqueueResponse, Status> {
+        self.never_answer().await
+    }
+
+    async fn delete(&self, _: JobId) -> Result<(), Status> {
+        self.never_answer().await
+    }
+
+    async fn find_function(&self, _: FunctionUsing) -> Result<Option<FunctionSpecs>, Status> {
+        self.never_answer().await
+    }
+}
+
+#[tokio::test]
+async fn shutdown_while_loading_the_registry_ends_startup_without_an_error() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let skills_root = directory.path().join("skills");
+    std::fs::create_dir_all(&skills_root).expect("skills root");
+    let registry_path = directory.path().join("tools.json");
+    std::fs::write(&registry_path, PUBLISH_REGISTRY).expect("persisted tool registration");
+    let config = AgentServerConfig::parse(&environment(&skills_root, &registry_path))
+        .expect("valid bootstrap config");
+    let listener = executable::bind_listener(&config)
+        .await
+        .expect("listener binds");
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+
+    let serving = tokio::spawn(executable::serve(
+        config,
+        Arc::new(SilentRpc {
+            asked: asked.clone(),
+        }),
+        listener,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    asked.notified().await;
+    stop.send(()).expect("serve is running");
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+        .await
+        .expect("startup waited for a jobworkerp that never answers")
+        .expect("serve does not panic");
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[tokio::test]

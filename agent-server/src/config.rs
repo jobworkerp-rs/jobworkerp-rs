@@ -14,7 +14,9 @@ const DEFAULT_TOOL_REGISTRY_PATH: &str = "tool-registry.json";
 const DEFAULT_APPROVAL_TTL_SECS: u64 = 15 * 60;
 const MAX_APPROVAL_TTL_SECS: u64 = 24 * 60 * 60;
 const DEFAULT_CHAT_TIME_LIMIT_SECS: u64 = 60;
-const MAX_CHAT_TIME_LIMIT_SECS: u64 = 24 * 60 * 60;
+pub const MAX_CHAT_TIME_LIMIT_SECS: u64 = 24 * 60 * 60;
+const DEFAULT_MAX_MODEL_TURNS: u64 = 12;
+const MODEL_TURNS_UPPER_BOUND: u64 = 1000;
 const MAX_SKILL_ROOTS: usize = 16;
 const MAX_ALLOWLIST_ENTRIES: usize = 64;
 const MAX_PATH_BYTES: usize = 4096;
@@ -55,6 +57,23 @@ impl AgentServerStorage {
     }
 }
 
+/// jobworkerp's Redis pool settings, which Agent Server refuses: it has no pool to apply them to.
+pub const REDIS_POOL_SETTINGS: [&str; 5] = [
+    "REDIS_POOL_SIZE",
+    "REDIS_POOL_MIN_IDLE",
+    "REDIS_POOL_CONNECTION_TIMEOUT_MSEC",
+    "REDIS_POOL_IDLE_TIMEOUT_MSEC",
+    "REDIS_POOL_MAX_LIFETIME_MSEC",
+];
+
+/// The process environment as text; a variable that is not valid UTF-8 is left out, so it reads
+/// as unset.
+pub fn process_environment() -> HashMap<String, String> {
+    env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
 /// Validated process settings. This type omits `Debug` because its HTTP policy
 /// contains authentication material.
 pub struct AgentServerConfig {
@@ -66,16 +85,15 @@ pub struct AgentServerConfig {
     pub approval_ttl: Duration,
     /// How long one chat request (a start or a resume) may run.
     pub chat_time_limit: Duration,
+    /// How many model turns one chat may take, counted across its resumes.
+    pub max_model_turns: usize,
     http: HttpConfig,
 }
 
 impl AgentServerConfig {
     /// Read process environment variables and validate the complete bootstrap configuration.
     pub fn from_env() -> Result<Self, AgentServerConfigError> {
-        let environment: HashMap<String, String> = env::vars_os()
-            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-            .collect();
-        Self::parse(&environment)
+        Self::parse(&process_environment())
     }
 
     /// Parse an injected environment map so bootstrap policy can be tested without process state.
@@ -110,7 +128,7 @@ impl AgentServerConfig {
         )?;
         let approval_ttl = parse_seconds(
             environment,
-            BoundedSeconds {
+            BoundedInteger {
                 key: "AGENT_SERVER_APPROVAL_TTL_SECS",
                 default: DEFAULT_APPROVAL_TTL_SECS,
                 max: MAX_APPROVAL_TTL_SECS,
@@ -120,7 +138,7 @@ impl AgentServerConfig {
         )?;
         let chat_time_limit = parse_seconds(
             environment,
-            BoundedSeconds {
+            BoundedInteger {
                 key: "AGENT_SERVER_CHAT_TIME_LIMIT_SECS",
                 default: DEFAULT_CHAT_TIME_LIMIT_SECS,
                 max: MAX_CHAT_TIME_LIMIT_SECS,
@@ -128,6 +146,16 @@ impl AgentServerConfig {
                 out_of_range: "AGENT_SERVER_CHAT_TIME_LIMIT_SECS must be between 1 second and 24 hours",
             },
         )?;
+        let max_model_turns = parse_bounded(
+            environment,
+            BoundedInteger {
+                key: "AGENT_SERVER_MAX_MODEL_TURNS",
+                default: DEFAULT_MAX_MODEL_TURNS,
+                max: MODEL_TURNS_UPPER_BOUND,
+                not_a_number: "AGENT_SERVER_MAX_MODEL_TURNS must be a positive integer",
+                out_of_range: "AGENT_SERVER_MAX_MODEL_TURNS must be between 1 and 1000",
+            },
+        )? as usize;
         let storage = parse_storage(environment)?;
         let http = parse_http_config(environment, bind_addr)?;
 
@@ -139,6 +167,7 @@ impl AgentServerConfig {
             storage,
             approval_ttl,
             chat_time_limit,
+            max_model_turns,
             http,
         })
     }
@@ -225,9 +254,9 @@ fn parse_path(
     Ok(PathBuf::from(value))
 }
 
-/// A whole-second setting between 1 and `max`. The messages are fixed per setting because
+/// A whole-number setting between 1 and `max`. The messages are fixed per setting because
 /// configuration errors never echo the supplied value.
-struct BoundedSeconds {
+struct BoundedInteger {
     key: &'static str,
     default: u64,
     max: u64,
@@ -235,20 +264,27 @@ struct BoundedSeconds {
     out_of_range: &'static str,
 }
 
-fn parse_seconds(
+fn parse_bounded(
     environment: &HashMap<String, String>,
-    setting: BoundedSeconds,
-) -> Result<Duration, AgentServerConfigError> {
-    let seconds = match optional_value(environment, setting.key, 20)? {
+    setting: BoundedInteger,
+) -> Result<u64, AgentServerConfigError> {
+    let value = match optional_value(environment, setting.key, 20)? {
         Some(value) => value
             .parse::<u64>()
             .map_err(|_| AgentServerConfigError::new(setting.not_a_number))?,
         None => setting.default,
     };
-    if !(1..=setting.max).contains(&seconds) {
+    if !(1..=setting.max).contains(&value) {
         return Err(AgentServerConfigError::new(setting.out_of_range));
     }
-    Ok(Duration::from_secs(seconds))
+    Ok(value)
+}
+
+fn parse_seconds(
+    environment: &HashMap<String, String>,
+    setting: BoundedInteger,
+) -> Result<Duration, AgentServerConfigError> {
+    parse_bounded(environment, setting).map(Duration::from_secs)
 }
 
 fn parse_storage(
@@ -270,15 +306,9 @@ fn parse_redis_config(
 ) -> Result<RedisConfig, AgentServerConfigError> {
     // Approval state uses the Redis client directly. Reject settings whose apparent connection
     // limits would otherwise be silently ignored under load.
-    if [
-        "REDIS_POOL_SIZE",
-        "REDIS_POOL_MIN_IDLE",
-        "REDIS_POOL_CONNECTION_TIMEOUT_MSEC",
-        "REDIS_POOL_IDLE_TIMEOUT_MSEC",
-        "REDIS_POOL_MAX_LIFETIME_MSEC",
-    ]
-    .iter()
-    .any(|key| environment.contains_key(*key))
+    if REDIS_POOL_SETTINGS
+        .iter()
+        .any(|key| environment.contains_key(*key))
     {
         return Err(AgentServerConfigError::new(
             "REDIS_POOL_* settings are not supported by Agent Server",

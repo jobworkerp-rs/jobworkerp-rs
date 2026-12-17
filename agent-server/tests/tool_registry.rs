@@ -1,6 +1,6 @@
 use agent_server::tool_registry::{
-    MAX_REGISTRY_FILE_BYTES, ResolvedInputSchema, SchemaResolutionError, ToolRegistration,
-    ToolRegistry, ToolRegistryError, WorkerSchemaResolver,
+    MAX_FIXED_ARGUMENTS_BYTES, MAX_REGISTRY_FILE_BYTES, ResolvedInputSchema, SchemaResolutionError,
+    ToolRegistration, ToolRegistry, ToolRegistryError, WorkerSchemaResolver,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -145,13 +145,17 @@ fn registration(name: &str, worker_id: i64, using: &str) -> ToolRegistration {
 }
 
 fn install_schema(resolver: &FakeSchemaResolver, worker_id: i64, using: &str) {
-    resolver.add_worker(worker_id);
-    resolver.set_schema(
+    install_schema_with(
+        resolver,
         worker_id,
         using,
-        "revision-1",
         json!({"type": "object", "properties": {"query": {"type": "string"}}}),
     );
+}
+
+fn install_schema_with(resolver: &FakeSchemaResolver, worker_id: i64, using: &str, schema: Value) {
+    resolver.add_worker(worker_id);
+    resolver.set_schema(worker_id, using, "revision-1", schema);
 }
 
 async fn registry(path: &Path, resolver: Arc<FakeSchemaResolver>) -> ToolRegistry {
@@ -206,6 +210,247 @@ async fn registration_survives_restart_and_each_snapshot_projects_the_current_sc
             .unwrap()
             .input_schema()["required"][0],
         "query"
+    );
+}
+
+#[tokio::test]
+async fn job_timeout_survives_restart_and_is_written_only_when_set() {
+    let directory = TestDirectory::new();
+    let resolver = Arc::new(FakeSchemaResolver::default());
+    install_schema(&resolver, 41, "lookup");
+    install_schema(&resolver, 42, "build");
+
+    let timed: ToolRegistration = serde_json::from_value(json!({
+        "name": "slow_build",
+        "description": "Build",
+        "workerId": 42,
+        "using": "build",
+        "timeoutSecs": 1260
+    }))
+    .unwrap();
+    assert_eq!(timed.timeout_secs, Some(1260));
+    let first = registry(&directory.file(), resolver.clone()).await;
+    first.register(timed).await.unwrap();
+    first
+        .register(registration("catalog_lookup", 41, "lookup"))
+        .await
+        .unwrap();
+    drop(first);
+
+    let file: serde_json::Value =
+        serde_json::from_slice(&fs::read(directory.file()).unwrap()).unwrap();
+    let written = file["tools"].as_array().unwrap();
+    let field = |name: &str| {
+        written
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()
+            .get("timeoutSecs")
+            .cloned()
+    };
+    assert_eq!(field("slow_build"), Some(json!(1260)));
+    // Without a timeout the file stays in the earlier format.
+    assert_eq!(field("catalog_lookup"), None);
+
+    let restarted = registry(&directory.file(), resolver).await;
+    let tools = restarted.list().unwrap();
+    let timeout_of = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap()
+            .timeout_secs
+    };
+    assert_eq!(timeout_of("slow_build"), Some(1260));
+    assert_eq!(timeout_of("catalog_lookup"), None);
+}
+
+#[tokio::test]
+async fn job_timeout_must_be_between_one_second_and_a_day() {
+    let directory = TestDirectory::new();
+    let resolver = Arc::new(FakeSchemaResolver::default());
+    install_schema(&resolver, 41, "lookup");
+    let registry = registry(&directory.file(), resolver).await;
+
+    for timeout in [0, 86_401] {
+        let error = registry
+            .register(registration("catalog_lookup", 41, "lookup").with_timeout_secs(timeout))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ToolRegistryError::InvalidRegistration { .. }),
+            "{timeout}: {error:?}"
+        );
+    }
+    assert!(registry.list().unwrap().is_empty());
+
+    registry
+        .register(registration("catalog_lookup", 41, "lookup").with_timeout_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(registry.list().unwrap()[0].timeout_secs, Some(1));
+    registry
+        .update(registration("catalog_lookup", 41, "lookup").with_timeout_secs(86_400))
+        .await
+        .unwrap();
+    assert_eq!(registry.list().unwrap()[0].timeout_secs, Some(86_400));
+}
+
+fn install_command_schema(resolver: &FakeSchemaResolver, worker_id: i64, using: &str) {
+    install_schema_with(
+        resolver,
+        worker_id,
+        using,
+        json!({
+            "type": "object",
+            "properties": {
+                "server": {"type": "string"},
+                "wait": {"type": "boolean"},
+                "command": {"type": "string"}
+            },
+            "required": ["server", "command"]
+        }),
+    );
+}
+
+fn fixed(value: Value) -> serde_json::Map<String, Value> {
+    value.as_object().cloned().unwrap()
+}
+
+#[tokio::test]
+async fn fixed_arguments_survive_restart_and_are_taken_out_of_the_offered_schema() {
+    let directory = TestDirectory::new();
+    let resolver = Arc::new(FakeSchemaResolver::default());
+    install_command_schema(&resolver, 42, "execute");
+    install_schema(&resolver, 41, "lookup");
+
+    let pinned: ToolRegistration = serde_json::from_value(json!({
+        "name": "run_on_sandbox",
+        "description": "Run a command on the sandbox",
+        "workerId": 42,
+        "using": "execute",
+        "fixedArguments": {"server": "sandbox", "wait": true}
+    }))
+    .unwrap();
+    assert_eq!(
+        pinned.fixed_arguments,
+        fixed(json!({"server": "sandbox", "wait": true}))
+    );
+    let first = registry(&directory.file(), resolver.clone()).await;
+    first.register(pinned).await.unwrap();
+    first
+        .register(registration("catalog_lookup", 41, "lookup"))
+        .await
+        .unwrap();
+    drop(first);
+
+    let file: Value = serde_json::from_slice(&fs::read(directory.file()).unwrap()).unwrap();
+    let field = |name: &str| {
+        file["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()
+            .get("fixedArguments")
+            .cloned()
+    };
+    assert_eq!(
+        field("run_on_sandbox"),
+        Some(json!({"server": "sandbox", "wait": true}))
+    );
+    // Without fixed arguments the file stays in the earlier format.
+    assert_eq!(field("catalog_lookup"), None);
+
+    let restarted = registry(&directory.file(), resolver).await;
+    let snapshot = restarted.snapshot_for_request().await.unwrap();
+    let offered = snapshot.get("run_on_sandbox").unwrap();
+    assert_eq!(
+        offered.input_schema(),
+        &json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"]
+        })
+    );
+    let target = restarted
+        .revalidate_for_dispatch(&snapshot, "run_on_sandbox")
+        .await
+        .unwrap();
+    assert_eq!(target.input_schema(), offered.input_schema());
+    assert_eq!(
+        offered.registration().fixed_arguments,
+        fixed(json!({"server": "sandbox", "wait": true}))
+    );
+    assert!(
+        snapshot
+            .get("catalog_lookup")
+            .unwrap()
+            .registration()
+            .fixed_arguments
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn fixed_arguments_that_do_not_fit_the_method_schema_are_refused() {
+    let directory = TestDirectory::new();
+    let resolver = Arc::new(FakeSchemaResolver::default());
+    install_command_schema(&resolver, 42, "execute");
+    let registry = registry(&directory.file(), resolver).await;
+
+    for arguments in [json!({"host": "sandbox"}), json!({"wait": "yes"})] {
+        let error = registry
+            .register(
+                registration("run_on_sandbox", 42, "execute")
+                    .with_fixed_arguments(fixed(arguments.clone())),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ToolRegistryError::InvalidFixedArguments { .. }),
+            "{arguments}: {error:?}"
+        );
+    }
+    let oversized = "x".repeat(MAX_FIXED_ARGUMENTS_BYTES);
+    for arguments in [json!({"": "sandbox"}), json!({"server": oversized})] {
+        let error = registry
+            .register(
+                registration("run_on_sandbox", 42, "execute")
+                    .with_fixed_arguments(fixed(arguments)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ToolRegistryError::InvalidRegistration { .. }),
+            "{error:?}"
+        );
+    }
+    assert!(registry.list().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn changing_only_the_fixed_arguments_makes_an_earlier_snapshot_stale() {
+    let directory = TestDirectory::new();
+    let resolver = Arc::new(FakeSchemaResolver::default());
+    install_command_schema(&resolver, 42, "execute");
+    let registry = registry(&directory.file(), resolver).await;
+    let pinned = |server: &str| {
+        registration("run_on_sandbox", 42, "execute")
+            .with_fixed_arguments(fixed(json!({"server": server})))
+    };
+    registry.register(pinned("sandbox")).await.unwrap();
+    let snapshot = registry.snapshot_for_request().await.unwrap();
+
+    registry.update(pinned("production")).await.unwrap();
+
+    let error = registry
+        .revalidate_for_dispatch(&snapshot, "run_on_sandbox")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ToolRegistryError::StaleSnapshot { .. }),
+        "{error:?}"
     );
 }
 

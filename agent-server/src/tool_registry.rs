@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
@@ -17,6 +17,34 @@ const REGISTRY_FILE_VERSION: u32 = 1;
 const TEMP_FILE_ATTEMPTS: usize = 32;
 
 pub const RESERVED_TOOL_NAMES: [&str; 3] = ["list_skills", "search_skills", "activate_skill"];
+
+/// The longest job timeout a tool may set is the longest chat time limit: a job allowed to
+/// outlive every chat would only ever be left running.
+const MAX_TOOL_TIMEOUT_SECS: u64 = crate::config::MAX_CHAT_TIME_LIMIT_SECS;
+
+/// Why `valid_tool_timeout` refused a timeout.
+pub const INVALID_TOOL_TIMEOUT: &str = "job timeout must be between 1 second and 24 hours";
+
+/// Whether a tool may have this job timeout. No timeout is allowed.
+pub fn valid_tool_timeout(timeout_secs: Option<u64>) -> bool {
+    timeout_secs.is_none_or(|secs| (1..=MAX_TOOL_TIMEOUT_SECS).contains(&secs))
+}
+
+/// The most a tool's fixed arguments may take, written as JSON. They go into every call and
+/// every approval of the tool.
+pub const MAX_FIXED_ARGUMENTS_BYTES: usize = 16 * 1024;
+
+/// Why `valid_fixed_arguments` refused fixed arguments.
+pub const INVALID_FIXED_ARGUMENTS: &str =
+    "fixed arguments must have non-empty names and take at most 16 KiB as JSON";
+
+/// The shape of fixed arguments. Whether they fit the method's schema is checked when the
+/// schema is resolved.
+pub fn valid_fixed_arguments(fixed_arguments: &Map<String, Value>) -> bool {
+    fixed_arguments.keys().all(|key| !key.trim().is_empty())
+        && serde_json::to_vec(fixed_arguments)
+            .is_ok_and(|json| json.len() <= MAX_FIXED_ARGUMENTS_BYTES)
+}
 
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -35,6 +63,14 @@ pub struct ToolRegistration {
     pub using: String,
     #[serde(default = "default_requires_approval")]
     pub requires_approval: bool,
+    /// How long the tool's job may run on jobworkerp. Without it the job gets jobworkerp's
+    /// default. Written only when set, so a registry without timeouts keeps its earlier format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Arguments the registration decides instead of the model. They are taken out of the
+    /// schema the model sees and put into every call. Written only when set, like the timeout.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fixed_arguments: Map<String, Value>,
 }
 
 impl ToolRegistration {
@@ -50,11 +86,23 @@ impl ToolRegistration {
             worker_id,
             using: using.into(),
             requires_approval: true,
+            timeout_secs: None,
+            fixed_arguments: Map::new(),
         }
     }
 
     pub fn with_requires_approval(mut self, requires_approval: bool) -> Self {
         self.requires_approval = requires_approval;
+        self
+    }
+
+    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = Some(timeout_secs);
+        self
+    }
+
+    pub fn with_fixed_arguments(mut self, fixed_arguments: Map<String, Value>) -> Self {
+        self.fixed_arguments = fixed_arguments;
         self
     }
 }
@@ -225,6 +273,10 @@ pub enum ToolRegistryError {
         worker_id: i64,
         using: String,
     },
+    InvalidFixedArguments {
+        name: String,
+        reason: String,
+    },
     ResolverFailure {
         worker_id: i64,
         using: String,
@@ -304,6 +356,12 @@ impl fmt::Display for ToolRegistryError {
                 formatter,
                 "input schema revision for method {using:?} on worker {worker_id} is empty"
             ),
+            Self::InvalidFixedArguments { name, reason } => {
+                write!(
+                    formatter,
+                    "fixed arguments of tool {name:?} are invalid: {reason}"
+                )
+            }
             Self::ResolverFailure {
                 worker_id,
                 using,
@@ -325,6 +383,37 @@ impl fmt::Display for ToolRegistryError {
                 formatter.write_str("tool registry revision counter is exhausted")
             }
             Self::LockPoisoned => formatter.write_str("tool registry lock was poisoned"),
+        }
+    }
+}
+
+impl ToolRegistryError {
+    /// Whether the registration itself is wrong, so sending it again cannot succeed. The message
+    /// of such an error names workers, methods, properties and schema locations, never a fixed
+    /// value, and may be returned to the caller. Every variant is listed so that a new one has
+    /// to be classified.
+    pub fn is_invalid_registration(&self) -> bool {
+        match self {
+            Self::InvalidRegistration { .. }
+            | Self::ReservedName { .. }
+            | Self::MissingWorker { .. }
+            | Self::MissingMethod { .. }
+            | Self::MissingSchema { .. }
+            | Self::InvalidSchema { .. }
+            | Self::MissingSchemaRevision { .. }
+            | Self::InvalidFixedArguments { .. } => true,
+            Self::Io { .. }
+            | Self::Json(_)
+            | Self::RegistryFileTooLarge { .. }
+            | Self::RegistryTooLarge { .. }
+            | Self::UnsupportedFileVersion { .. }
+            | Self::DuplicateName { .. }
+            | Self::ToolNotFound { .. }
+            | Self::ResolverFailure { .. }
+            | Self::StaleSnapshot { .. }
+            | Self::ConcurrentModification
+            | Self::RevisionExhausted
+            | Self::LockPoisoned => false,
         }
     }
 }
@@ -530,6 +619,7 @@ impl ToolRegistry {
                 if current.worker_id != offered.registration.worker_id
                     || current.using != offered.registration.using
                     || current.requires_approval != offered.registration.requires_approval
+                    || current.fixed_arguments != offered.registration.fixed_arguments
                 {
                     return Err(ToolRegistryError::StaleSnapshot {
                         name: public_name.to_owned(),
@@ -741,9 +831,22 @@ fn validate_registration(registration: &ToolRegistration) -> Result<(), ToolRegi
             reason: "using method must not be empty",
         });
     }
+    if !valid_tool_timeout(registration.timeout_secs) {
+        return Err(ToolRegistryError::InvalidRegistration {
+            name: registration.name.clone(),
+            reason: INVALID_TOOL_TIMEOUT,
+        });
+    }
+    if !valid_fixed_arguments(&registration.fixed_arguments) {
+        return Err(ToolRegistryError::InvalidRegistration {
+            name: registration.name.clone(),
+            reason: INVALID_FIXED_ARGUMENTS,
+        });
+    }
     Ok(())
 }
 
+/// Resolves the schema the model sees for a registration, with its fixed arguments taken out.
 async fn resolve_registration(
     resolver: &dyn WorkerSchemaResolver,
     registration: &ToolRegistration,
@@ -796,5 +899,16 @@ async fn resolve_registration(
             using: registration.using.clone(),
         });
     }
-    Ok(resolved)
+    let schema = crate::input_schema::without_fixed_arguments(
+        resolved.schema,
+        &registration.fixed_arguments,
+    )
+    .map_err(|reason| ToolRegistryError::InvalidFixedArguments {
+        name: registration.name.clone(),
+        reason,
+    })?;
+    Ok(ResolvedInputSchema {
+        schema,
+        revision: resolved.revision,
+    })
 }

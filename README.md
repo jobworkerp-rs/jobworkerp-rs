@@ -115,6 +115,9 @@ Copy `dot.env` to `.env` next to where you run the binaries and adjust it.
 ### Build and Launch
 
 ```shell
+# fetch the submodules (both cargo and the Docker images need them)
+$ git submodule update --init --recursive
+
 # prepare .env file
 $ cp dot.env .env
 

@@ -7,8 +7,9 @@ FROM node:26-slim AS ui-builder
 
 WORKDIR /app
 
-# Use the pnpm version pinned in packageManager (admin-ui/package.json)
-RUN corepack enable
+# Use the pnpm version pinned in packageManager (admin-ui/package.json).
+# Node.js 25 and later no longer bundle corepack, so install it first.
+RUN npm install -g corepack && corepack enable
 
 # Copy admin-ui package files
 COPY admin-ui/package.json admin-ui/pnpm-lock.yaml admin-ui/pnpm-workspace.yaml ./
@@ -42,12 +43,12 @@ COPY worker-app worker-app/
 COPY grpc-front grpc-front/
 COPY worker-main worker-main/
 COPY mcp-server mcp-server/
+COPY agent-server agent-server/
 COPY ag-ui-front ag-ui-front/
 COPY modules modules/
 COPY plugins plugins/
-
-# Remove test-only workspace members not needed for the binary build
-RUN sed -i '/"tests-with-worker"/d' Cargo.toml
+# Test-only, but a dev-dependency of ag-ui-front: Cargo needs its manifest to resolve the workspace
+COPY tests-with-worker tests-with-worker/
 
 # Build release binary
 RUN cargo build --release --bin all-in-one

@@ -1,6 +1,6 @@
 //! Production wiring shared by the binary and by tests that need the real HTTP application.
 
-use std::{error::Error, fmt, net::SocketAddr, sync::Arc};
+use std::{error::Error, fmt, future::Future, net::SocketAddr, sync::Arc};
 
 use crate::{
     approval::{MemoryPendingApprovalStore, PendingApprovalStore, RedisPendingApprovalStore},
@@ -22,12 +22,44 @@ use crate::{
 };
 use async_trait::async_trait;
 use axum::Router;
+use tokio::net::TcpListener;
 use tonic::{
     Status,
     metadata::{Ascii, MetadataMap, MetadataValue},
     service::Interceptor,
     transport::{Channel, Endpoint},
 };
+
+/// Binds the configured HTTP address. A host process binds before connecting to jobworkerp, so an
+/// address in use stops it before its other services start.
+pub async fn bind_listener(config: &AgentServerConfig) -> Result<TcpListener, StartupError> {
+    TcpListener::bind(config.http_config().bind_addr)
+        .await
+        .map_err(|_| StartupError::BindListener)
+}
+
+/// Serves Agent Server on `listener` until `shutdown` completes. A shutdown during startup ends it
+/// without an error.
+pub async fn serve(
+    config: AgentServerConfig,
+    rpc: Arc<dyn JobworkerpRpc>,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), StartupError> {
+    let mut shutdown = Box::pin(shutdown);
+    // Startup reads the ToolRegistry through gRPC, which has no deadline: a jobworkerp that is
+    // stopping or never answers would otherwise keep it waiting past the shutdown.
+    let (address, app) = tokio::select! {
+        biased;
+        () = &mut shutdown => return Ok(()),
+        built = build_application(config, rpc) => built?,
+    };
+    tracing::info!(%address, "Agent Server is listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|_| StartupError::ServeHttp)
+}
 
 pub async fn build_application(
     config: AgentServerConfig,
@@ -71,6 +103,7 @@ pub async fn build_application(
         chat_config: ChatConfig {
             approval_ttl,
             max_elapsed: config.chat_time_limit,
+            max_model_turns: config.max_model_turns,
             ..ChatConfig::default()
         },
     });

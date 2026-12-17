@@ -193,6 +193,8 @@ fn tool() -> RegisteredTool {
             "required": ["text"],
             "additionalProperties": false
         }),
+        timeout_secs: None,
+        fixed_arguments: Default::default(),
     }
 }
 
@@ -234,6 +236,27 @@ async fn start_returns_the_eager_job_id_without_waiting_for_the_result() {
             .and_then(|overrides| overrides.response_type),
         Some(ResponseType::Direct as i32)
     );
+    // Without a tool timeout the job keeps jobworkerp's default.
+    assert_eq!(request.timeout, None);
+}
+
+#[tokio::test]
+async fn the_tool_timeout_is_sent_as_the_job_timeout_in_milliseconds() {
+    let rpc = FakeRpc::new(None);
+    let executor = executor(&rpc);
+    let timed = RegisteredTool {
+        timeout_secs: Some(30),
+        ..tool()
+    };
+
+    executor
+        .start(&timed, serde_json::json!({ "text": "hello" }))
+        .await
+        .unwrap();
+
+    let calls = rpc.calls.lock().unwrap();
+    let request = calls.requests.first().expect("enqueue request");
+    assert_eq!(request.timeout, Some(30_000));
 }
 
 #[tokio::test]
@@ -378,6 +401,53 @@ async fn cancellation_deletes_only_a_job_owned_by_this_executor() {
 
     executor.cancel(&job.job_id).await.unwrap();
     assert_eq!(rpc.calls.lock().unwrap().deleted, vec![42]);
+}
+
+#[test]
+fn arguments_that_name_one_field_twice_are_refused() {
+    let schema = MethodSchema {
+        args_proto: "syntax = \"proto3\"; message Args { int64 timeout_sec = 1; string text = 2; }"
+            .to_owned(),
+        ..Default::default()
+    };
+    for arguments in [
+        serde_json::json!({"timeout_sec": 60, "timeoutSec": 9999}),
+        serde_json::json!({"timeoutSec": 9999, "timeout_sec": null}),
+    ] {
+        let error = grpc::encode_arguments(&schema, &arguments).unwrap_err();
+        assert!(format!("{error:#}").contains("same field"), "{error:#}");
+    }
+    assert!(
+        grpc::encode_arguments(
+            &schema,
+            &serde_json::json!({"timeout_sec": 60, "text": "a"})
+        )
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_tool_timeout_out_of_range_is_rejected_before_enqueue() {
+    // Zero would mean no timeout on jobworkerp, and a huge value would overflow milliseconds.
+    for timeout_secs in [0, 86_401, u64::MAX] {
+        let rpc = FakeRpc::new(None);
+        let executor = executor(&rpc);
+        let timed = RegisteredTool {
+            timeout_secs: Some(timeout_secs),
+            ..tool()
+        };
+
+        let error = executor
+            .start(&timed, serde_json::json!({ "text": "hello" }))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, chat::WorkerError::Runtime(_)),
+            "{timeout_secs}: {error:?}"
+        );
+        assert!(rpc.calls.lock().unwrap().requests.is_empty());
+    }
 }
 
 #[tokio::test]

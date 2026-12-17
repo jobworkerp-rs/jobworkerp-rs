@@ -4,8 +4,8 @@
 //! backend is responsible for skills, chat orchestration, and jobworkerp access.
 
 use std::{
-    collections::HashSet, convert::Infallible, error::Error, fmt, net::SocketAddr, pin::Pin,
-    sync::Arc,
+    borrow::Cow, collections::HashSet, convert::Infallible, error::Error, fmt, net::SocketAddr,
+    pin::Pin, sync::Arc,
 };
 
 use async_trait::async_trait;
@@ -22,7 +22,9 @@ use axum::{
 };
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+use crate::tool_registry::{valid_fixed_arguments, valid_tool_timeout};
 
 const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONFIGURED_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -228,6 +230,10 @@ pub fn router(
         .route("/v1/chats", post(start_chat))
         .route("/v1/chats/stream", post(stream_chat))
         .route("/v1/chats/{chat_id}/resume", post(resume_chat))
+        .route(
+            "/v1/chats/{chat_id}/resume/stream",
+            post(resume_chat_stream),
+        )
         .route("/v1/chats/{chat_id}/cancel", post(cancel_chat))
         .route("/v1/skills", get(list_skills))
         .route("/v1/skills/reload", post(reload_skills))
@@ -263,6 +269,17 @@ pub trait HttpBackend: Send + Sync + 'static {
         _chat_id: String,
         _request: ResumeRequest,
     ) -> Result<ChatResponse, BackendError> {
+        Err(BackendError::unavailable())
+    }
+
+    /// Like `resume_chat`, but returns once the approval has been claimed and passed its checks,
+    /// and streams the rest. A refusal before that is an error here, not an event, so it gets the
+    /// same HTTP error as `resume_chat`.
+    async fn resume_chat_stream(
+        &self,
+        _chat_id: String,
+        _request: ResumeRequest,
+    ) -> Result<BackendChatStream, BackendError> {
         Err(BackendError::unavailable())
     }
 
@@ -307,25 +324,76 @@ pub trait HttpBackend: Send + Sync + 'static {
 
 /// A backend failure is intentionally opaque to HTTP clients; details can be
 /// retained by the backend's own diagnostics without exposing internal paths.
+/// A rejection is the exception: the caller's request was wrong, and its message says why.
 #[derive(Clone)]
 pub struct BackendError {
     message: String,
     cancel_chat_id: Option<String>,
     cancel_capability: Option<String>,
-    time_limit: Option<TimeLimitFailure>,
+    kind: Option<FailureKind>,
 }
 
-/// A chat stopped at its time limit, and the tool jobs it left running.
+/// What a failure means to the client beyond its generic error; the two never come together.
+#[derive(Clone)]
+enum FailureKind {
+    Limit(ChatLimitFailure),
+    Rejected(Rejection),
+}
+
+/// Why the backend refused a request that sending again unchanged cannot fix.
+#[derive(Clone, Copy, Debug)]
+pub enum Rejection {
+    /// The tool definition does not fit the registry or the Worker's method.
+    InvalidTool,
+    /// The named tool is not registered.
+    ToolNotFound,
+}
+
+/// A chat stopped at one of its limits rather than failing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TimeLimitFailure {
+pub struct ChatLimitFailure {
     pub chat_id: String,
-    pub unfinished_calls: Vec<UnfinishedCall>,
+    pub limit: ChatLimit,
 }
 
-/// The error code and message of a chat stopped at its time limit, in both the 504 body and the
-/// SSE `error` event.
-const TIME_LIMIT_CODE: &str = "time_limit_exceeded";
-const TIME_LIMIT_MESSAGE: &str = "the chat reached its time limit";
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatLimit {
+    /// The time limit, with the tool jobs left running.
+    Time {
+        unfinished_calls: Vec<UnfinishedCall>,
+    },
+    /// The model turn limit. The chat stops between turns, so no tool job is left running; a job
+    /// whose result is uncertain is still owned and reported through the cancel capability.
+    Turns,
+}
+
+impl ChatLimit {
+    /// The error code and message, the same in the HTTP body and the SSE `error` event.
+    fn code_and_message(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Time { .. } => ("time_limit_exceeded", "the chat reached its time limit"),
+            Self::Turns => ("turn_limit_exceeded", "the chat reached its turn limit"),
+        }
+    }
+
+    /// 504 for the time limit: the chat ran out of time while any tool job it was waiting for
+    /// keeps running. The turn limit stays 502 like any chat that could not complete; its code
+    /// tells it apart.
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Time { .. } => StatusCode::GATEWAY_TIMEOUT,
+            Self::Turns => StatusCode::BAD_GATEWAY,
+        }
+    }
+
+    /// Only the time limit reports unfinished calls, possibly none.
+    fn unfinished_calls(&self) -> Option<&[UnfinishedCall]> {
+        match self {
+            Self::Time { unfinished_calls } => Some(unfinished_calls),
+            Self::Turns => None,
+        }
+    }
+}
 
 /// A tool call whose job was still running at the time limit. The job is not cancelled; the
 /// caller can follow it on jobworkerp by `job_id` (decimal text, because job IDs exceed the
@@ -351,13 +419,8 @@ impl fmt::Debug for BackendError {
                 "cancel_capability",
                 &self.cancel_capability.as_ref().map(|_| "[REDACTED]"),
             )
-            .field(
-                "unfinished_calls",
-                &self
-                    .time_limit
-                    .as_ref()
-                    .map(|failure| failure.unfinished_calls.len()),
-            )
+            .field("limit", &self.chat_limit().map(|failure| &failure.limit))
+            .field("rejection", &self.rejection())
             .finish()
     }
 }
@@ -368,7 +431,22 @@ impl BackendError {
             message: message.into(),
             cancel_chat_id: None,
             cancel_capability: None,
-            time_limit: None,
+            kind: None,
+        }
+    }
+
+    /// A refusal whose message is safe to return to the caller.
+    pub fn rejected(rejection: Rejection, message: impl Into<String>) -> Self {
+        Self {
+            kind: Some(FailureKind::Rejected(rejection)),
+            ..Self::new(message)
+        }
+    }
+
+    pub fn rejection(&self) -> Option<Rejection> {
+        match self.kind {
+            Some(FailureKind::Rejected(rejection)) => Some(rejection),
+            _ => None,
         }
     }
 
@@ -378,7 +456,7 @@ impl BackendError {
             message: message.into(),
             cancel_chat_id: None,
             cancel_capability: Some(capability),
-            time_limit: None,
+            kind: None,
         }
     }
 
@@ -392,26 +470,21 @@ impl BackendError {
             message: message.into(),
             cancel_chat_id: Some(chat_id),
             cancel_capability: Some(capability),
-            time_limit: None,
+            kind: None,
         }
     }
 
-    /// Marks the failure as the chat's time limit, so the client gets a distinct code and the
-    /// tool jobs left running.
-    pub fn with_time_limit(
-        mut self,
-        chat_id: String,
-        unfinished_calls: Vec<UnfinishedCall>,
-    ) -> Self {
-        self.time_limit = Some(TimeLimitFailure {
-            chat_id,
-            unfinished_calls,
-        });
+    /// Marks the failure as one of the chat's limits, so the client gets a distinct code.
+    pub fn with_chat_limit(mut self, chat_id: String, limit: ChatLimit) -> Self {
+        self.kind = Some(FailureKind::Limit(ChatLimitFailure { chat_id, limit }));
         self
     }
 
-    pub fn time_limit(&self) -> Option<&TimeLimitFailure> {
-        self.time_limit.as_ref()
+    pub fn chat_limit(&self) -> Option<&ChatLimitFailure> {
+        match &self.kind {
+            Some(FailureKind::Limit(failure)) => Some(failure),
+            _ => None,
+        }
     }
 
     pub fn cancel_chat_id(&self) -> Option<&str> {
@@ -596,6 +669,10 @@ pub struct ToolResult {
     pub result: Value,
     #[serde(default)]
     pub is_error: bool,
+    /// The jobworkerp job that produced the result, as decimal text. A client may send it back
+    /// with the history; it is kept for the caller and never used to choose a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -679,6 +756,11 @@ pub enum ChatStreamEvent {
         name: String,
         arguments: Value,
     },
+    ToolStarted {
+        call_id: String,
+        name: String,
+        job_id: String,
+    },
     ToolResult {
         call_id: String,
         result: Value,
@@ -695,7 +777,7 @@ pub enum ChatStreamEvent {
     Error {
         code: String,
         message: String,
-        /// Present, possibly empty, exactly for a time limit (`ChatStreamEvent::time_limit`), as
+        /// Present, possibly empty, exactly for the time limit (`ChatStreamEvent::limit`), as
         /// `unfinishedCalls` is in the 504 body.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unfinished_calls: Option<Vec<UnfinishedCall>>,
@@ -711,11 +793,12 @@ impl ChatStreamEvent {
         }
     }
 
-    pub fn time_limit(unfinished_calls: Vec<UnfinishedCall>) -> Self {
+    pub fn limit(limit: &ChatLimit) -> Self {
+        let (code, message) = limit.code_and_message();
         Self::Error {
-            code: TIME_LIMIT_CODE.to_owned(),
-            message: TIME_LIMIT_MESSAGE.to_owned(),
-            unfinished_calls: Some(unfinished_calls),
+            code: code.to_owned(),
+            message: message.to_owned(),
+            unfinished_calls: limit.unfinished_calls().map(<[UnfinishedCall]>::to_vec),
         }
     }
 
@@ -724,6 +807,7 @@ impl ChatStreamEvent {
             Self::Started { .. } => "started",
             Self::TextDelta { .. } => "text_delta",
             Self::ToolCall { .. } => "tool_call",
+            Self::ToolStarted { .. } => "tool_started",
             Self::ToolResult { .. } => "tool_result",
             Self::ApprovalRequired { .. } => "approval_required",
             Self::Completed { .. } => "completed",
@@ -797,6 +881,10 @@ pub struct ToolRecord {
     pub method: String,
     pub requires_approval: bool,
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fixed_arguments: Map<String, Value>,
 }
 
 /// Input intentionally omits `input_schema`; schema authority stays with the
@@ -808,6 +896,12 @@ pub struct ToolUpsertRequest {
     pub worker_id: u64,
     pub method: String,
     pub requires_approval: bool,
+    /// How long the tool's job may run on jobworkerp, in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Arguments decided here instead of by the model.
+    #[serde(default)]
+    pub fixed_arguments: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -825,25 +919,25 @@ struct ErrorEnvelope {
 #[derive(Serialize)]
 struct ErrorBody {
     code: &'static str,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 struct ApiError {
     status: StatusCode,
     code: &'static str,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             status,
             code,
-            message,
+            message: message.into(),
         }
     }
 
-    fn bad_request(code: &'static str, message: &'static str) -> Self {
+    fn bad_request(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, message)
     }
 
@@ -885,8 +979,8 @@ async fn start_chat(
     match state.backend.start_chat(request).await {
         Ok(response) => security::no_store(Json(response).into_response()),
         Err(error) => {
-            if let Some(failure) = error.time_limit() {
-                return time_limit_response(failure, error.cancel_capability());
+            if let Some(failure) = error.chat_limit() {
+                return limit_response(failure, error.cancel_capability());
             }
             if let (Some(chat_id), Some(capability)) =
                 (error.cancel_chat_id(), error.cancel_capability())
@@ -913,27 +1007,38 @@ async fn start_chat(
     }
 }
 
-/// 504 rather than the generic 502: the chat did not fail, it ran out of time, and any tool job
-/// it was waiting for keeps running. The cancel capability is included only while the chat still
-/// owns a job the caller may need to cancel.
-fn time_limit_response(failure: &TimeLimitFailure, cancel_capability: Option<&str>) -> Response {
+/// A limit gets its own code instead of the generic error. The cancel capability is included
+/// only while the chat still owns a job the caller may need to cancel.
+fn limit_response(failure: &ChatLimitFailure, cancel_capability: Option<&str>) -> Response {
+    let (code, message) = failure.limit.code_and_message();
     let mut body = serde_json::json!({
-        "error": {"code": TIME_LIMIT_CODE, "message": TIME_LIMIT_MESSAGE},
+        "error": {"code": code, "message": message},
         "chatId": failure.chat_id,
-        "unfinishedCalls": failure.unfinished_calls,
     });
+    if let Some(unfinished_calls) = failure.limit.unfinished_calls() {
+        body["unfinishedCalls"] = serde_json::json!(unfinished_calls);
+    }
     if let Some(capability) = cancel_capability.filter(|value| valid_capability(value)) {
         body["cancelCapability"] = Value::from(capability);
     }
-    security::no_store((StatusCode::GATEWAY_TIMEOUT, Json(body)).into_response())
+    security::no_store((failure.limit.status(), Json(body)).into_response())
 }
 
 /// The client gets only a generic error; the reason goes to the log. `BackendError` displays only
 /// its message, never the cancel or resume capabilities it may carry. Chat routes are logged by
-/// the backend, which knows the chat ID and the kind of failure.
+/// the backend, which knows the chat ID and the kind of failure. A rejection is the caller's
+/// mistake, so its reason goes to the caller instead.
 fn backend_failure(route: &'static str, error: &BackendError) -> Response {
-    tracing::error!(route, error = %error, "Agent Server backend request failed");
-    ApiError::backend().into_response()
+    let Some(rejection) = error.rejection() else {
+        tracing::error!(route, error = %error, "Agent Server backend request failed");
+        return ApiError::backend().into_response();
+    };
+    let message = error.to_string();
+    match rejection {
+        Rejection::InvalidTool => ApiError::bad_request("invalid_tool", message),
+        Rejection::ToolNotFound => ApiError::new(StatusCode::NOT_FOUND, "tool_not_found", message),
+    }
+    .into_response()
 }
 
 async fn stream_chat(
@@ -947,21 +1052,24 @@ async fn stream_chat(
         },
         Err(error) => return error.into_response(),
     };
-    let backend_stream = match state.backend.stream_chat(request).await {
-        Ok(stream)
-            if !stream.chat_id.trim().is_empty() && valid_capability(&stream.cancel_capability) =>
-        {
-            stream
-        }
-        Ok(_) => {
-            tracing::error!(
-                route = "stream_chat",
-                "Agent Server backend returned an invalid chat stream"
-            );
-            return ApiError::backend().into_response();
-        }
-        Err(_) => return ApiError::backend().into_response(),
-    };
+    match state.backend.stream_chat(request).await {
+        Ok(stream) => chat_stream_response("stream_chat", stream),
+        Err(_) => ApiError::backend().into_response(),
+    }
+}
+
+/// The SSE response for a chat stream: `started` with the stream's cancel capability, then the
+/// backend's events.
+fn chat_stream_response(route: &'static str, backend_stream: BackendChatStream) -> Response {
+    if backend_stream.chat_id.trim().is_empty()
+        || !valid_capability(&backend_stream.cancel_capability)
+    {
+        tracing::error!(
+            route,
+            "Agent Server backend returned an invalid chat stream"
+        );
+        return ApiError::backend().into_response();
+    }
     let chat_id = backend_stream.chat_id.clone();
     let stream = sse_events(
         chat_id,
@@ -985,52 +1093,73 @@ async fn resume_chat(
     Path(chat_id): Path<String>,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let request = match decode_json::<ResumeRequest>(payload) {
+    let request = match resume_request(&chat_id, payload) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
-    if chat_id.trim().is_empty()
-        || !valid_capability(&request.resume_capability)
-        || request.decisions.len() != 1
-    {
-        return ApiError::bad_request("invalid_request", "the resume request is invalid")
-            .into_response();
-    }
-    let mut seen_call_ids = HashSet::new();
-    if request.decisions.iter().any(|decision| {
-        decision.call_id.trim().is_empty() || !seen_call_ids.insert(decision.call_id.as_str())
-    }) {
-        return ApiError::bad_request("invalid_request", "resume call ids must be unique")
-            .into_response();
-    }
     match state.backend.resume_chat(chat_id, request).await {
         Ok(response) => security::no_store(Json(response).into_response()),
-        Err(error) => {
-            if let Some(failure) = error.time_limit() {
-                return time_limit_response(failure, error.cancel_capability());
-            }
-            if let Some(capability) = error
-                .cancel_capability()
-                .filter(|value| valid_capability(value))
-            {
-                // This bearer is returned only when a valid resume claimed its stored proposal,
-                // started a job, and failed to cancel that job. Never reveal backend error text.
-                let response = (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({
-                        "error": {
-                            "code": "backend_error",
-                            "message": "the Agent Server backend could not complete the request"
-                        },
-                        "cancelCapability": capability,
-                    })),
-                )
-                    .into_response();
-                return security::no_store(response);
-            }
-            ApiError::backend().into_response()
-        }
+        Err(error) => resume_failure(&error),
     }
+}
+
+async fn resume_chat_stream(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let request = match resume_request(&chat_id, payload) {
+        Ok(request) => request,
+        Err(error) => return error.into_response(),
+    };
+    match state.backend.resume_chat_stream(chat_id, request).await {
+        Ok(stream) => chat_stream_response("resume_chat_stream", stream),
+        Err(error) => resume_failure(&error),
+    }
+}
+
+fn resume_request(
+    chat_id: &str,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Result<ResumeRequest, ApiError> {
+    let request = decode_json::<ResumeRequest>(payload)?;
+    let one_decision = matches!(
+        request.decisions.as_slice(),
+        [decision] if !decision.call_id.trim().is_empty()
+    );
+    if chat_id.trim().is_empty() || !valid_capability(&request.resume_capability) || !one_decision {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "the resume request is invalid",
+        ));
+    }
+    Ok(request)
+}
+
+fn resume_failure(error: &BackendError) -> Response {
+    if let Some(failure) = error.chat_limit() {
+        return limit_response(failure, error.cancel_capability());
+    }
+    if let Some(capability) = error
+        .cancel_capability()
+        .filter(|value| valid_capability(value))
+    {
+        // This bearer is returned only when a valid resume claimed its stored proposal,
+        // started a job, and failed to cancel that job. Never reveal backend error text.
+        let response = (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "error": {
+                    "code": "backend_error",
+                    "message": "the Agent Server backend could not complete the request"
+                },
+                "cancelCapability": capability,
+            })),
+        )
+            .into_response();
+        return security::no_store(response);
+    }
+    ApiError::backend().into_response()
 }
 
 async fn cancel_chat(
@@ -1098,6 +1227,9 @@ async fn upsert_tool(
         || request.method.trim().is_empty()
         || request.method.len() > 128
         || request.description.len() > 16 * 1024
+        // The registry checks these two as well; checking here answers before it is reached.
+        || !valid_tool_timeout(request.timeout_secs)
+        || !valid_fixed_arguments(&request.fixed_arguments)
     {
         return ApiError::bad_request("invalid_tool", "the tool definition is invalid")
             .into_response();
@@ -1260,9 +1392,26 @@ fn validate_chat_messages(messages: &[ChatMessage]) -> Result<(), ApiError> {
                     "tool results must immediately follow assistant tool calls",
                 ));
             }
+            if results
+                .tool_results
+                .iter()
+                .filter_map(|result| result.job_id.as_deref())
+                .any(|job_id| !valid_job_id(job_id))
+            {
+                return Err(ApiError::bad_request(
+                    "invalid_message",
+                    "a tool result's job ID must be 1 to 64 visible characters",
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// A job ID sent back with the history is only kept, never used, so this bounds its size and
+/// keeps it printable rather than requiring jobworkerp's decimal form.
+fn valid_job_id(job_id: &str) -> bool {
+    (1..=64).contains(&job_id.len()) && job_id.chars().all(|c| c.is_ascii_graphic())
 }
 
 fn validate_image_sources(messages: &[ChatMessage]) -> Result<(), ApiError> {

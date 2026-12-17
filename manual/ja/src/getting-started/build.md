@@ -100,6 +100,7 @@ $ docker-compose -f docker-compose-scalable.yml up --scale jobworkerp-worker=3
 |---------|------|-----------|
 | `MCP_ENABLED` | MCPサーバーモードの有効化 (all-in-oneモード時) | `false` |
 | `AG_UI_ENABLED` | AG-UIサーバーの有効化 (all-in-oneモード時) | `false` |
+| `AGENT_SERVER_ENABLED` | Agent Server を同じプロセスで起動する (all-in-oneモード時) | `false` |
 | `JOB_STATUS_RDB_INDEXING` | ジョブステータスのRDB永続化（検索用） | `false` |
 | `OTLP_ADDR` | OpenTelemetry gRPCエンドポイント（分散トレーシング・メトリクス） | - (無効) |
 | `MCP_CONFIG` | MCPサーバー設定ファイルパス | `mcp-settings.toml` |

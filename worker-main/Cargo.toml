@@ -28,6 +28,7 @@ worker-app = { path = "../worker-app" }
 grpc-front = { path = "../grpc-front" }
 mcp-server = { path = "../mcp-server" }
 ag-ui-front = { path = "../ag-ui-front" }
+agent-server = { path = "../agent-server" }
 
 anyhow = { workspace = true }
 dotenvy = { workspace = true }
@@ -50,3 +51,4 @@ infra = { path = "../infra", features = ["test-utils"] }
 infra-utils = { path = "../modules/infra-utils" }
 tokio = { workspace = true }
 tonic = { workspace = true }
+tempfile = { workspace = true }

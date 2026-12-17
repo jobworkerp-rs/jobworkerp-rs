@@ -207,6 +207,7 @@ async fn request_uses_manual_chat_method_and_preserves_roles_images_and_tool_res
         name: call.name.clone(),
         content: json!({"matches": 3}),
         is_error: true,
+        job_id: Some("7301".to_owned()),
     };
     let assistant = ChatMessage {
         role: Role::Assistant,
@@ -327,6 +328,8 @@ async fn request_uses_manual_chat_method_and_preserves_roles_images_and_tool_res
         messages[4]["content"]["toolResults"]["results"][0]["isError"],
         true
     );
+    // The job ID is for the caller, not the model.
+    assert!(!messages[4].to_string().contains("7301"));
 }
 
 #[tokio::test]

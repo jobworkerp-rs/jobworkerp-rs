@@ -1,7 +1,7 @@
 //! Standalone HTTP/JSON/SSE process for the independent Agent Server.
 
 use agent_server::config::AgentServerConfig;
-use agent_server::server::{StartupError, build_application, connect_jobworkerp_rpc};
+use agent_server::server::{StartupError, bind_listener, connect_jobworkerp_rpc, serve};
 use command_utils::util::tracing::{
     load_tracing_config_from_env, shutdown_tracer_provider, tracing_init,
 };
@@ -30,16 +30,8 @@ async fn run() -> Result<(), StartupError> {
     // All service adapters share this single connected gRPC channel.
     let rpc = connect_jobworkerp_rpc(config.grpc_endpoint.clone(), config.grpc_auth_token.clone())
         .await?;
-    let (address, app) = build_application(config, rpc).await?;
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .map_err(|_| StartupError::BindListener)?;
-    tracing::info!(%address, "Agent Server is listening");
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|_| StartupError::ServeHttp)
+    let listener = bind_listener(&config).await?;
+    serve(config, rpc, listener, shutdown_signal()).await
 }
 
 async fn shutdown_signal() {

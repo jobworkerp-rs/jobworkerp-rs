@@ -2,7 +2,7 @@ use agent_server::approval::MemoryPendingApprovalStore;
 use agent_server::chat::{
     ChatConfig, ChatError, ChatMessage, ChatOrchestrator, ChatProgress, ChatRequest, ChatResponse,
     ChatStatus, ChatToolRegistry, ModelInvocation, ModelInvoker, ModelJobObserver, ModelOptions,
-    ModelResponse, RegisteredTool, RegistryError, ResumeRequest, Role, ToolCall,
+    ModelResponse, ProgressCallback, RegisteredTool, RegistryError, ResumeRequest, Role, ToolCall,
     UnfinishedToolCall, WorkerError, WorkerExecutor, WorkerJob, WorkerOutput, WorkerWaitError,
 };
 use agent_server::model::ModelTextDeltaCallback;
@@ -169,6 +169,7 @@ impl ModelInvoker for RegistryMutatingModel {
 #[derive(Default)]
 struct FakeWorkers {
     calls: Mutex<Vec<(String, i64, String, Value)>>,
+    timeouts: Mutex<Vec<Option<u64>>>,
     jobs: Mutex<HashMap<String, Value>>,
     next_job: AtomicUsize,
     cancelled: Mutex<Vec<String>>,
@@ -253,6 +254,7 @@ impl WorkerExecutor for FakeWorkers {
             tool.method.clone(),
             arguments.clone(),
         ));
+        self.timeouts.lock().unwrap().push(tool.timeout_secs);
         let job_id = format!("job-{}", self.next_job.fetch_add(1, Ordering::Relaxed));
         self.jobs.lock().unwrap().insert(
             job_id.clone(),
@@ -735,6 +737,8 @@ fn worker_tool(
             "required": ["query"],
             "additionalProperties": false
         }),
+        timeout_secs: None,
+        fixed_arguments: Default::default(),
     }
 }
 
@@ -878,20 +882,16 @@ async fn text_deltas_are_turn_indexed_without_being_appended_to_final_history() 
         Arc::new(FakeWorkers::default()),
         ChatConfig::default(),
     ));
-    let progress = Arc::new(Mutex::new(Vec::new()));
-    let progress_sink = progress.clone();
-    service
-        .set_progress_callback(
-            "chat-text-deltas",
-            Arc::new(move |event| progress_sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+    let (progress, callback) = progress_recorder();
 
     let response = service
-        .chat(chat_request(
-            "chat-text-deltas",
-            vec![user_message("List skills, then answer")],
-        ))
+        .chat_with_progress(
+            chat_request(
+                "chat-text-deltas",
+                vec![user_message("List skills, then answer")],
+            ),
+            callback,
+        )
         .await
         .unwrap();
 
@@ -935,23 +935,16 @@ async fn text_delta_reaches_progress_callback_while_model_response_is_blocked() 
         Arc::new(FakeWorkers::default()),
         ChatConfig::default(),
     ));
-    let progress = Arc::new(Mutex::new(Vec::new()));
-    let progress_sink = progress.clone();
-    service
-        .set_progress_callback(
-            "chat-blocked-delta",
-            Arc::new(move |event| progress_sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+    let (progress, callback) = progress_recorder();
 
     let chat = {
         let service = service.clone();
         tokio::spawn(async move {
             service
-                .chat(chat_request(
-                    "chat-blocked-delta",
-                    vec![user_message("Respond")],
-                ))
+                .chat_with_progress(
+                    chat_request("chat-blocked-delta", vec![user_message("Respond")]),
+                    callback,
+                )
                 .await
         })
     };
@@ -1282,6 +1275,349 @@ async fn approval_resume_rejects_a_tool_retargeted_since_the_proposal() {
 }
 
 #[tokio::test]
+async fn a_registered_tool_with_an_out_of_range_timeout_is_refused() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([final_response("unused")]));
+    let registry = Arc::new(FakeRegistry::with_tools([RegisteredTool {
+        timeout_secs: Some(0),
+        ..worker_tool("catalog_lookup", 77, "lookup", false)
+    }]));
+    let workers = Arc::new(FakeWorkers::default());
+    let service = orchestrator(model.clone(), directory.skill_catalog(), registry, workers);
+
+    let result = service
+        .chat(chat_request(
+            "chat-bad-timeout",
+            vec![user_message("Look something up")],
+        ))
+        .await;
+
+    assert!(
+        matches!(result, Err(ChatError::InvalidToolDefinition(_))),
+        "{result:?}"
+    );
+    assert!(model.invocations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn approval_survives_a_changed_job_timeout_and_the_job_gets_the_current_one() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        ModelResponse {
+            content: Value::Null,
+            tool_calls: vec![call(
+                "approve-timeout",
+                "catalog_lookup",
+                json!({"query": "q"}),
+            )],
+        },
+        final_response("Looked up."),
+    ]));
+    let registry = Arc::new(FakeRegistry::with_tools([RegisteredTool {
+        timeout_secs: Some(60),
+        ..worker_tool("catalog_lookup", 77, "lookup", true)
+    }]));
+    let workers = Arc::new(FakeWorkers::default());
+    let service = orchestrator(
+        model,
+        directory.skill_catalog(),
+        registry.clone(),
+        workers.clone(),
+    );
+    let proposal = service
+        .chat(chat_request(
+            "chat-timeout-change",
+            vec![user_message("Propose a lookup")],
+        ))
+        .await
+        .unwrap();
+    let pending = proposal.pending_approval.unwrap();
+    // The timeout says how long the job may run, not what runs, so the approval still holds.
+    registry.replace(RegisteredTool {
+        timeout_secs: Some(120),
+        ..worker_tool("catalog_lookup", 77, "lookup", true)
+    });
+
+    let resumed = service
+        .resume(ResumeRequest {
+            chat_id: proposal.chat_id,
+            call_id: pending.call_id,
+            capability: pending.resume_capability,
+            approve: true,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(resumed.status, ChatStatus::Completed);
+    assert_eq!(workers.timeouts.lock().unwrap().as_slice(), [Some(120)]);
+}
+
+fn fixed(arguments: Value) -> serde_json::Map<String, Value> {
+    arguments.as_object().cloned().unwrap()
+}
+
+/// A tool whose registration fixes `server`; its schema is the one the model sees, already
+/// without `server`, and it accepts properties it does not list.
+fn pinned_tool(server: &str, requires_approval: bool) -> RegisteredTool {
+    RegisteredTool {
+        input_schema: json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"]
+        }),
+        fixed_arguments: fixed(json!({"server": server})),
+        ..worker_tool("catalog_lookup", 77, "lookup", requires_approval)
+    }
+}
+
+fn lookup_call(call_id: &str, arguments: Value) -> ModelResponse {
+    ModelResponse {
+        content: Value::Null,
+        tool_calls: vec![call(call_id, "catalog_lookup", arguments)],
+    }
+}
+
+#[tokio::test]
+async fn fixed_arguments_reach_the_job_but_not_the_model() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        lookup_call("fixed-call", json!({"query": "q"})),
+        final_response("Looked up."),
+    ]));
+    let registry = Arc::new(FakeRegistry::with_tools([pinned_tool("sandbox", false)]));
+    let workers = Arc::new(FakeWorkers::default());
+    let service = orchestrator(
+        model.clone(),
+        directory.skill_catalog(),
+        registry,
+        workers.clone(),
+    );
+
+    let result = service
+        .chat(chat_request("chat-fixed", vec![user_message("Look up q")]))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ChatStatus::Completed);
+    assert_eq!(
+        workers.calls.lock().unwrap()[0].3,
+        json!({"query": "q", "server": "sandbox"})
+    );
+    let invocations = model.invocations.lock().unwrap();
+    assert!(
+        !invocations[0].client_tools_json.contains("sandbox"),
+        "{}",
+        invocations[0].client_tools_json
+    );
+    // The history keeps what the model wrote.
+    let proposed = invocations[1]
+        .history
+        .iter()
+        .find(|message| message.role == Role::Assistant)
+        .unwrap();
+    assert_eq!(proposed.tool_calls[0].arguments, json!({"query": "q"}));
+}
+
+#[tokio::test]
+async fn a_model_that_sends_a_fixed_argument_gets_a_failed_result_and_no_job_runs() {
+    let fixed_timeout = RegisteredTool {
+        fixed_arguments: fixed(json!({"timeout_sec": 60})),
+        ..pinned_tool("sandbox", false)
+    };
+    for (tool, arguments, sent) in [
+        (
+            pinned_tool("sandbox", false),
+            json!({"query": "q", "server": "production"}),
+            "server",
+        ),
+        // The JSON name of `timeout_sec`.
+        (
+            fixed_timeout,
+            json!({"query": "q", "timeoutSec": 9999}),
+            "timeoutSec",
+        ),
+    ] {
+        let directory = TestDirectory::new();
+        let model = Arc::new(FakeModel::with_responses([
+            lookup_call("override-call", arguments),
+            final_response("That argument is fixed."),
+        ]));
+        let registry = Arc::new(FakeRegistry::with_tools([tool]));
+        let workers = Arc::new(FakeWorkers::default());
+        let service = orchestrator(
+            model.clone(),
+            directory.skill_catalog(),
+            registry,
+            workers.clone(),
+        );
+
+        let result = service
+            .chat(chat_request(
+                "chat-fixed-override",
+                vec![user_message("Look up q on production")],
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, ChatStatus::Completed);
+        assert!(workers.calls.lock().unwrap().is_empty(), "{sent}");
+        let invocations = model.invocations.lock().unwrap();
+        let tool_result = &invocations[1]
+            .history
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .unwrap()
+            .tool_results[0];
+        assert!(tool_result.is_error);
+        assert!(
+            tool_result
+                .content
+                .to_string()
+                .contains(&format!("\\\"{sent}\\\" is fixed")),
+            "{}",
+            tool_result.content
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_approval_shows_and_runs_the_arguments_with_the_fixed_values() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        lookup_call("approve-fixed", json!({"query": "q"})),
+        final_response("Looked up."),
+    ]));
+    let registry = Arc::new(FakeRegistry::with_tools([pinned_tool("sandbox", true)]));
+    let workers = Arc::new(FakeWorkers::default());
+    let service = orchestrator(model, directory.skill_catalog(), registry, workers.clone());
+    let proposal = service
+        .chat(chat_request(
+            "chat-fixed-approval",
+            vec![user_message("Propose a lookup")],
+        ))
+        .await
+        .unwrap();
+    let pending = proposal.pending_approval.unwrap();
+    // The approver sees what would run, not only what the model wrote.
+    assert_eq!(
+        pending.arguments,
+        json!({"query": "q", "server": "sandbox"})
+    );
+
+    let resumed = service
+        .resume(ResumeRequest {
+            chat_id: proposal.chat_id,
+            call_id: pending.call_id,
+            capability: pending.resume_capability,
+            approve: true,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(resumed.status, ChatStatus::Completed);
+    assert_eq!(
+        workers.calls.lock().unwrap()[0].3,
+        json!({"query": "q", "server": "sandbox"})
+    );
+}
+
+#[tokio::test]
+async fn changing_a_fixed_argument_after_the_proposal_makes_the_approval_stale() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([lookup_call(
+        "approve-moved",
+        json!({"query": "q"}),
+    )]));
+    let registry = Arc::new(FakeRegistry::with_tools([pinned_tool("sandbox", true)]));
+    let workers = Arc::new(FakeWorkers::default());
+    let service = orchestrator(
+        model,
+        directory.skill_catalog(),
+        registry.clone(),
+        workers.clone(),
+    );
+    let proposal = service
+        .chat(chat_request(
+            "chat-fixed-moved",
+            vec![user_message("Propose a lookup")],
+        ))
+        .await
+        .unwrap();
+    let pending = proposal.pending_approval.unwrap();
+    registry.replace(pinned_tool("production", true));
+
+    let resumed = service
+        .resume(ResumeRequest {
+            chat_id: proposal.chat_id,
+            call_id: pending.call_id,
+            capability: pending.resume_capability,
+            approve: true,
+        })
+        .await;
+
+    assert!(
+        matches!(resumed, Err(ChatError::StaleApproval)),
+        "{resumed:?}"
+    );
+    assert!(workers.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_registered_tool_with_unusable_fixed_arguments_is_refused() {
+    let base = worker_tool("catalog_lookup", 77, "lookup", false);
+    for tool in [
+        // Still a property.
+        RegisteredTool {
+            fixed_arguments: fixed(json!({"query": "q"})),
+            ..base.clone()
+        },
+        // Still required.
+        RegisteredTool {
+            input_schema: json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query", "server"]
+            }),
+            fixed_arguments: fixed(json!({"server": "sandbox"})),
+            ..base.clone()
+        },
+        // Still a property under its protobuf JSON name.
+        RegisteredTool {
+            input_schema: json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "timeoutSec": {"type": "integer"}}
+            }),
+            fixed_arguments: fixed(json!({"timeout_sec": 60})),
+            ..base.clone()
+        },
+        // An empty name.
+        RegisteredTool {
+            fixed_arguments: fixed(json!({"": "q"})),
+            ..base.clone()
+        },
+    ] {
+        let directory = TestDirectory::new();
+        let model = Arc::new(FakeModel::with_responses([final_response("unused")]));
+        let registry = Arc::new(FakeRegistry::with_tools([tool.clone()]));
+        let workers = Arc::new(FakeWorkers::default());
+        let service = orchestrator(model.clone(), directory.skill_catalog(), registry, workers);
+
+        let result = service
+            .chat(chat_request(
+                "chat-fixed-offered",
+                vec![user_message("Look something up")],
+            ))
+            .await;
+
+        assert!(
+            matches!(result, Err(ChatError::InvalidToolDefinition(_))),
+            "{tool:?}: {result:?}"
+        );
+        assert!(model.invocations.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn approval_resume_rejects_a_schema_revision_changed_since_the_proposal() {
     let directory = TestDirectory::new();
     let model = Arc::new(FakeModel::with_responses([ModelResponse {
@@ -1437,17 +1773,10 @@ async fn approved_schema_drift_between_registry_check_and_start_is_stale_and_con
         capability: pending.resume_capability,
         approve: true,
     };
-    let progress = Arc::new(Mutex::new(Vec::new()));
-    let progress_sink = progress.clone();
-    service
-        .set_progress_callback(
-            &resume.chat_id,
-            Arc::new(move |event| progress_sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+    let (progress, callback) = progress_recorder();
 
     assert!(matches!(
-        service.resume(resume.clone()).await,
+        service.resume_with_progress(resume.clone(), callback).await,
         Err(ChatError::StaleApproval)
     ));
     assert!(matches!(
@@ -2649,20 +2978,13 @@ async fn a_failed_tool_result_reaches_the_model_and_the_progress_as_an_error() {
         Arc::new(ToolErrorWorkers),
         ChatConfig::default(),
     );
-    let progress = Arc::new(Mutex::new(Vec::new()));
-    let progress_sink = progress.clone();
-    service
-        .set_progress_callback(
-            "chat-tool-error",
-            Arc::new(move |event| progress_sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+    let (progress, callback) = progress_recorder();
 
     let response = service
-        .chat(chat_request(
-            "chat-tool-error",
-            vec![user_message("look up q")],
-        ))
+        .chat_with_progress(
+            chat_request("chat-tool-error", vec![user_message("look up q")]),
+            callback,
+        )
         .await
         .unwrap();
 
@@ -2745,20 +3067,13 @@ async fn stream_callback_error_cancels_live_model_job_and_keeps_failed_cleanup_r
         ChatConfig::default(),
     ));
     let capability = service.prepare_chat_execution("chat-stream-error").unwrap();
-    let progress = Arc::new(Mutex::new(Vec::new()));
-    let progress_sink = progress.clone();
-    service
-        .set_progress_callback(
-            "chat-stream-error",
-            Arc::new(move |event| progress_sink.lock().unwrap().push(event)),
-        )
-        .unwrap();
+    let (progress, callback) = progress_recorder();
 
     let result = service
-        .chat(chat_request(
-            "chat-stream-error",
-            vec![user_message("stream a response")],
-        ))
+        .chat_with_progress(
+            chat_request("chat-stream-error", vec![user_message("stream a response")]),
+            callback,
+        )
         .await;
 
     assert!(matches!(result, Err(ChatError::Cancellation(_))));
@@ -2803,14 +3118,14 @@ async fn stream_error_with_successful_cleanup_returns_model_error_without_pendin
         Arc::new(FakeWorkers::default()),
         ChatConfig::default(),
     );
-    service
-        .set_progress_callback("chat-stream-error-cleanup", Arc::new(|_| {}))
-        .unwrap();
     let result = service
-        .chat(chat_request(
-            "chat-stream-error-cleanup",
-            vec![user_message("stream a response")],
-        ))
+        .chat_with_progress(
+            chat_request(
+                "chat-stream-error-cleanup",
+                vec![user_message("stream a response")],
+            ),
+            Arc::new(|_| {}),
+        )
         .await;
 
     assert!(
@@ -2837,17 +3152,17 @@ async fn aborting_a_chat_future_preserves_owned_job_for_cleanup_and_releases_act
     let capability = service
         .prepare_chat_execution("chat-aborted-future")
         .unwrap();
-    service
-        .set_progress_callback("chat-aborted-future", Arc::new(|_| {}))
-        .unwrap();
     let job_started = model.job_id_started.notified();
     let chat_service = service.clone();
     let chat = tokio::spawn(async move {
         chat_service
-            .chat(chat_request(
-                "chat-aborted-future",
-                vec![user_message("wait for the model")],
-            ))
+            .chat_with_progress(
+                chat_request(
+                    "chat-aborted-future",
+                    vec![user_message("wait for the model")],
+                ),
+                Arc::new(|_| {}),
+            )
             .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(1), job_started)
@@ -2857,9 +3172,18 @@ async fn aborting_a_chat_future_preserves_owned_job_for_cleanup_and_releases_act
     chat.abort();
     assert!(chat.await.unwrap_err().is_cancelled());
     assert!(service.has_pending_jobs("chat-aborted-future"));
-    service
-        .set_progress_callback("chat-aborted-future", Arc::new(|_| {}))
-        .expect("aborting the chat should release its progress callback");
+    // The aborted execution no longer holds the chat: a new one starts and finds no approval.
+    assert!(matches!(
+        service
+            .resume(ResumeRequest {
+                chat_id: "chat-aborted-future".to_owned(),
+                call_id: "none".to_owned(),
+                capability: "none".to_owned(),
+                approve: true,
+            })
+            .await,
+        Err(ChatError::ApprovalNotFound)
+    ));
     assert!(
         service
             .cancel_all_jobs("chat-aborted-future", &capability)
@@ -2997,4 +3321,471 @@ async fn timed_out_late_enqueue_releases_cancellation_claim_for_cancel_all_retry
         [505, 505, 505]
     );
     assert!(!service.has_pending_jobs("chat-llm-cancel-timeout-race"));
+}
+
+/// A progress callback and what it has received.
+fn progress_recorder() -> (Arc<Mutex<Vec<ChatProgress>>>, ProgressCallback) {
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let sink = progress.clone();
+    let callback: ProgressCallback = Arc::new(move |event| sink.lock().unwrap().push(event));
+    (progress, callback)
+}
+
+/// The tool events in order, written compactly so a whole sequence can be compared.
+fn tool_events(progress: &Mutex<Vec<ChatProgress>>) -> Vec<String> {
+    progress
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            ChatProgress::ToolCall(call) => Some(format!("call {}", call.call_id)),
+            ChatProgress::ToolStarted {
+                call_id,
+                name,
+                job_id,
+            } => Some(format!("started {call_id} {name} {job_id}")),
+            ChatProgress::ToolResult(result) => Some(format!("result {}", result.call_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn job_ids(history: &[ChatMessage]) -> Vec<(String, Option<String>)> {
+    history
+        .iter()
+        .flat_map(|message| message.tool_results.iter())
+        .map(|result| (result.call_id.clone(), result.job_id.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn each_started_tool_job_is_reported_between_its_call_and_its_result() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        ModelResponse {
+            content: Value::Null,
+            tool_calls: vec![
+                call("worker-1", "catalog_lookup", json!({"query": "first"})),
+                call("skills", "list_skills", json!({})),
+                call("worker-2", "catalog_lookup", json!({"query": "second"})),
+            ],
+        },
+        final_response("Done."),
+    ]));
+    let registry = Arc::new(FakeRegistry::with_tools([worker_tool(
+        "catalog_lookup",
+        77,
+        "lookup",
+        false,
+    )]));
+    let service = orchestrator(
+        model.clone(),
+        directory.skill_catalog(),
+        registry,
+        Arc::new(FakeWorkers::default()),
+    );
+    let (progress, callback) = progress_recorder();
+
+    let response = service
+        .chat_with_progress(
+            chat_request("chat-tool-started", vec![user_message("look up")]),
+            callback,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tool_events(&progress),
+        [
+            "call worker-1",
+            "started worker-1 catalog_lookup job-0",
+            "result worker-1",
+            "call skills",
+            "result skills",
+            "call worker-2",
+            "started worker-2 catalog_lookup job-1",
+            "result worker-2",
+        ]
+    );
+    let expected = [
+        ("worker-1".to_owned(), Some("job-0".to_owned())),
+        ("skills".to_owned(), None),
+        ("worker-2".to_owned(), Some("job-1".to_owned())),
+    ];
+    assert_eq!(job_ids(&response.history), expected);
+    // The job IDs are for the caller; the model's next turn gets the same results.
+    let invocations = model.invocations.lock().unwrap();
+    assert_eq!(job_ids(&invocations[1].history), expected);
+}
+
+/// A job whose wait ends in an error that proves the job finished.
+struct TerminalWorkers;
+
+#[async_trait]
+impl WorkerExecutor for TerminalWorkers {
+    async fn start(
+        &self,
+        _tool: &RegisteredTool,
+        _arguments: Value,
+    ) -> Result<WorkerJob, WorkerError> {
+        Ok(WorkerJob {
+            job_id: "terminal-job".to_owned(),
+        })
+    }
+
+    async fn wait(&self, _job_id: &str) -> Result<Value, WorkerError> {
+        Err(WorkerError("the job failed".to_owned()))
+    }
+
+    async fn cancel(&self, _job_id: &str) -> Result<(), WorkerError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_failed_tool_result_from_a_job_keeps_the_job_id() {
+    let cases: [(&str, Arc<dyn WorkerExecutor>, &str); 3] = [
+        ("tool-error", Arc::new(ToolErrorWorkers), "tool-error-job"),
+        ("terminal", Arc::new(TerminalWorkers), "terminal-job"),
+        (
+            "uncertain",
+            Arc::new(UncertainWorkers::default()),
+            "uncertain-job",
+        ),
+    ];
+    for (case, workers, job_id) in cases {
+        let directory = TestDirectory::new();
+        let model = Arc::new(FakeModel::with_responses([
+            ModelResponse {
+                content: Value::Null,
+                tool_calls: vec![call("failing", "catalog_lookup", json!({"query": "q"}))],
+            },
+            final_response("It failed."),
+        ]));
+        let registry = Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )]));
+        let service = orchestrator_with_invoker(
+            model,
+            directory.skill_catalog(),
+            registry,
+            workers,
+            ChatConfig::default(),
+        );
+        let chat_id = format!("chat-failed-{case}");
+        let (progress, callback) = progress_recorder();
+
+        let response = service
+            .chat_with_progress(
+                chat_request(&chat_id, vec![user_message("look up")]),
+                callback,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tool_events(&progress),
+            [
+                "call failing".to_owned(),
+                format!("started failing catalog_lookup {job_id}"),
+                "result failing".to_owned(),
+            ],
+            "{case}"
+        );
+        let results = response
+            .history
+            .iter()
+            .flat_map(|message| message.tool_results.iter())
+            .collect::<Vec<_>>();
+        assert!(results[0].is_error, "{case}");
+        assert_eq!(results[0].job_id.as_deref(), Some(job_id), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_tool_whose_job_never_starts_has_no_started_event_or_job_id() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        ModelResponse {
+            content: Value::Null,
+            tool_calls: vec![call("not-started", "catalog_lookup", json!({"query": "q"}))],
+        },
+        final_response("It could not start."),
+    ]));
+    let registry = Arc::new(FakeRegistry::with_tools([worker_tool(
+        "catalog_lookup",
+        77,
+        "lookup",
+        false,
+    )]));
+    let service = orchestrator_with_invoker(
+        model,
+        directory.skill_catalog(),
+        registry,
+        Arc::new(FailingStartWorkers {
+            error: WorkerError("enqueue refused".to_owned()),
+            start_attempts: AtomicUsize::new(0),
+        }),
+        ChatConfig::default(),
+    );
+    let (progress, callback) = progress_recorder();
+
+    let response = service
+        .chat_with_progress(
+            chat_request("chat-not-started", vec![user_message("look up")]),
+            callback,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tool_events(&progress),
+        ["call not-started", "result not-started"]
+    );
+    assert_eq!(
+        job_ids(&response.history),
+        [("not-started".to_owned(), None)]
+    );
+}
+
+#[tokio::test]
+async fn an_approved_call_reports_its_job_on_resume_and_a_rejected_one_does_not() {
+    for approve in [true, false] {
+        let directory = TestDirectory::new();
+        let model = Arc::new(ProgressModel {
+            responses: Mutex::new(
+                [
+                    ModelResponse {
+                        content: Value::Null,
+                        tool_calls: vec![
+                            call("auto", "catalog_lookup", json!({"query": "auto"})),
+                            call("gated", "guarded_lookup", json!({"query": "gated"})),
+                        ],
+                    },
+                    final_response("Finished."),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            text_delta_calls: AtomicUsize::new(0),
+        });
+        let registry = Arc::new(FakeRegistry::with_tools([
+            worker_tool("catalog_lookup", 77, "lookup", false),
+            worker_tool("guarded_lookup", 78, "lookup", true),
+        ]));
+        let service = orchestrator_with_invoker(
+            model,
+            directory.skill_catalog(),
+            registry,
+            Arc::new(FakeWorkers::default()),
+            ChatConfig::default(),
+        );
+        let chat_id = format!("chat-resume-started-{approve}");
+        let proposal = service
+            .chat(chat_request(&chat_id, vec![user_message("look up twice")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            job_ids(&proposal.history),
+            [("auto".to_owned(), Some("job-0".to_owned()))]
+        );
+        let pending = proposal.pending_approval.unwrap();
+        let (progress, callback) = progress_recorder();
+
+        let completed = service
+            .resume_with_progress(
+                ResumeRequest {
+                    chat_id: chat_id.clone(),
+                    call_id: pending.call_id,
+                    capability: pending.resume_capability,
+                    approve,
+                },
+                callback,
+            )
+            .await
+            .unwrap();
+
+        let progress_events = progress.lock().unwrap().clone();
+        assert!(
+            matches!(
+                progress_events.first(),
+                Some(ChatProgress::ResumeAccepted { prior_message_count })
+                    if *prior_message_count == proposal.history.len()
+            ),
+            "{progress_events:?}"
+        );
+        assert_eq!(
+            &completed.history[..proposal.history.len()],
+            proposal.history
+        );
+        // Turns are numbered from this execution, as the stream that carries them counts them.
+        assert!(progress_events.contains(&ChatProgress::TextDelta {
+            turn: 0,
+            text: "delta-0".to_owned(),
+        }));
+        if approve {
+            assert_eq!(
+                tool_events(&progress),
+                ["started gated guarded_lookup job-1", "result gated"]
+            );
+            assert_eq!(
+                job_ids(&completed.history),
+                [
+                    ("auto".to_owned(), Some("job-0".to_owned())),
+                    ("gated".to_owned(), Some("job-1".to_owned())),
+                ]
+            );
+        } else {
+            assert_eq!(tool_events(&progress), ["result gated"]);
+            assert_eq!(
+                job_ids(&completed.history),
+                [
+                    ("auto".to_owned(), Some("job-0".to_owned())),
+                    ("gated".to_owned(), None),
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_tool_result_saved_without_a_job_id_still_decodes() {
+    let result: agent_server::chat::ToolResult = serde_json::from_value(json!({
+        "call_id": "old",
+        "name": "catalog_lookup",
+        "content": {"ok": true},
+        "is_error": false
+    }))
+    .unwrap();
+    assert_eq!(result.job_id, None);
+    assert!(
+        serde_json::to_value(&result)
+            .unwrap()
+            .get("job_id")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_refused_call_keeps_the_progress_of_the_running_chat() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        lookup_call("running", json!({"query": "q"})),
+        final_response("Done."),
+    ]));
+    let registry = Arc::new(FakeRegistry::with_tools([worker_tool(
+        "catalog_lookup",
+        77,
+        "lookup",
+        false,
+    )]));
+    let workers = Arc::new(BlockingWorkers::default());
+    let service = Arc::new(orchestrator_with_invoker(
+        model,
+        directory.skill_catalog(),
+        registry,
+        workers.clone(),
+        ChatConfig::default(),
+    ));
+    let (progress, callback) = progress_recorder();
+    let running = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .chat_with_progress(
+                    chat_request("chat-running", vec![user_message("look up")]),
+                    callback,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        workers.started.notified(),
+    )
+    .await
+    .expect("the tool job starts");
+
+    for capability in ["guessed".to_owned(), "c".repeat(129)] {
+        assert!(
+            service
+                .resume(ResumeRequest {
+                    chat_id: "chat-running".to_owned(),
+                    call_id: "running".to_owned(),
+                    capability,
+                    approve: true,
+                })
+                .await
+                .is_err()
+        );
+    }
+    let (refused, refused_callback) = progress_recorder();
+    assert!(matches!(
+        service
+            .chat_with_progress(
+                chat_request("chat-running", vec![user_message("again")]),
+                refused_callback,
+            )
+            .await,
+        Err(ChatError::ChatAlreadyActive)
+    ));
+
+    workers.released.notify_one();
+    running.await.unwrap().unwrap();
+    assert!(refused.lock().unwrap().is_empty());
+    assert_eq!(
+        tool_events(&progress),
+        [
+            "call running",
+            "started running catalog_lookup owned-job",
+            "result running"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_later_execution_without_a_callback_sends_nothing_to_an_earlier_one() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        lookup_call("gated", json!({"query": "q"})),
+        final_response("Done."),
+    ]));
+    let registry = Arc::new(FakeRegistry::with_tools([worker_tool(
+        "catalog_lookup",
+        77,
+        "lookup",
+        true,
+    )]));
+    let service = orchestrator(
+        model,
+        directory.skill_catalog(),
+        registry,
+        Arc::new(FakeWorkers::default()),
+    );
+    let (progress, callback) = progress_recorder();
+    let proposal = service
+        .chat_with_progress(
+            chat_request("chat-earlier-callback", vec![user_message("look up")]),
+            callback,
+        )
+        .await
+        .unwrap();
+    let streamed = progress.lock().unwrap().len();
+    let pending = proposal.pending_approval.unwrap();
+
+    let completed = service
+        .resume(ResumeRequest {
+            chat_id: "chat-earlier-callback".to_owned(),
+            call_id: pending.call_id,
+            capability: pending.resume_capability,
+            approve: true,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(completed.status, ChatStatus::Completed);
+    assert_eq!(progress.lock().unwrap().len(), streamed);
 }

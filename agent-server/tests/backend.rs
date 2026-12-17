@@ -201,7 +201,27 @@ impl FakeWorkers {
     }
 }
 
+/// The `publish` tool's definition for `PUT /v1/tools/publish`, with `fields` added or replaced.
+fn publish_tool(fields: Value) -> Value {
+    let mut definition = json!({
+        "description": "Publish a message",
+        "workerId": 75,
+        "method": "publish",
+        "requiresApproval": true
+    });
+    for (name, value) in fields.as_object().expect("definition fields") {
+        definition[name] = value.clone();
+    }
+    definition
+}
+
+/// Resolves every worker's methods to one schema, except the IDs and method below, which fail
+/// the way jobworkerp can.
 struct FakeResolver;
+
+const MISSING_WORKER_ID: i64 = 404;
+const UNREACHABLE_WORKER_ID: i64 = 503;
+const MISSING_METHOD: &str = "missing";
 
 #[async_trait]
 impl WorkerSchemaResolver for FakeResolver {
@@ -210,6 +230,16 @@ impl WorkerSchemaResolver for FakeResolver {
         worker_id: i64,
         using: &str,
     ) -> Result<ResolvedInputSchema, SchemaResolutionError> {
+        match (worker_id, using) {
+            (MISSING_WORKER_ID, _) => return Err(SchemaResolutionError::WorkerNotFound),
+            (UNREACHABLE_WORKER_ID, _) => {
+                return Err(SchemaResolutionError::Unavailable(
+                    "connection refused".to_owned(),
+                ));
+            }
+            (_, MISSING_METHOD) => return Err(SchemaResolutionError::MethodNotFound),
+            _ => {}
+        }
         Ok(ResolvedInputSchema {
             schema: json!({
                 "type": "object",
@@ -350,7 +380,11 @@ async fn response_json(response: axum::response::Response) -> Value {
 }
 
 async fn read_sse_body(response: axum::response::Response) -> String {
-    let mut events = response.into_body().into_data_stream();
+    read_sse_rest(&mut response.into_body().into_data_stream()).await
+}
+
+/// The rest of an SSE body, up to its end.
+async fn read_sse_rest(events: &mut axum::body::BodyDataStream) -> String {
     let mut output = String::new();
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(chunk) = events.next().await {
@@ -386,11 +420,10 @@ fn parse_sse_frame(frame: &[u8]) -> (String, Value) {
 
 /// The envelope of the first event with this name in a whole SSE body.
 fn find_sse_event(output: &str, name: &str) -> Value {
-    let expected = format!("event: {name}");
-    output
-        .split("\n\n")
-        .find(|frame| frame.lines().any(|line| line == expected))
-        .map(|frame| parse_sse_frame(frame.as_bytes()).1)
+    sse_frames(output)
+        .into_iter()
+        .find(|(event, _)| event == name)
+        .map(|(_, envelope)| envelope)
         .unwrap_or_else(|| panic!("no {name} event in {output}"))
 }
 
@@ -451,12 +484,7 @@ async fn admin_routes_project_skills_and_worker_resolved_tool_schemas() {
     assert_eq!(reloaded.status(), StatusCode::OK);
     assert_eq!(response_json(reloaded).await["loadedCount"], 1);
 
-    let definition = json!({
-        "description": "Publish a message",
-        "workerId": 75,
-        "method": "publish",
-        "requiresApproval": true
-    });
+    let definition = publish_tool(json!({}));
     let upsert = test
         .app
         .clone()
@@ -502,6 +530,185 @@ async fn admin_routes_project_skills_and_worker_resolved_tool_schemas() {
         .expect("delete response");
     assert_eq!(deleted.status(), StatusCode::OK);
     assert_eq!(response_json(deleted).await["deleted"], true);
+}
+
+#[tokio::test]
+async fn tool_admin_api_sets_and_lists_the_job_timeout() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = test_app(Arc::new(FakeModel::new([])), directory.path()).await;
+    let put = |timeout_secs: Option<u64>| {
+        let fields = match timeout_secs {
+            Some(timeout_secs) => json!({"timeoutSecs": timeout_secs}),
+            None => json!({}),
+        };
+        test.app
+            .clone()
+            .oneshot(request("PUT", "/v1/tools/publish", publish_tool(fields)))
+    };
+
+    let timed = put(Some(1260)).await.expect("upsert response");
+    assert_eq!(timed.status(), StatusCode::OK);
+    assert_eq!(response_json(timed).await["timeoutSecs"], 1260);
+    assert_eq!(test.registry.list().unwrap()[0].timeout_secs, Some(1260));
+    let listed = test
+        .app
+        .clone()
+        .oneshot(request("GET", "/v1/tools", json!({})))
+        .await
+        .expect("tool list response");
+    assert_eq!(response_json(listed).await["tools"][0]["timeoutSecs"], 1260);
+
+    for timeout in [0, 86_401] {
+        let rejected = put(Some(timeout)).await.expect("rejected upsert response");
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{timeout}");
+    }
+    assert_eq!(test.registry.list().unwrap()[0].timeout_secs, Some(1260));
+
+    let untimed = put(None).await.expect("upsert response");
+    assert_eq!(untimed.status(), StatusCode::OK);
+    assert!(response_json(untimed).await.get("timeoutSecs").is_none());
+    assert_eq!(test.registry.list().unwrap()[0].timeout_secs, None);
+}
+
+#[tokio::test]
+async fn tool_admin_api_sets_and_lists_fixed_arguments() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = test_app(Arc::new(FakeModel::new([])), directory.path()).await;
+    let put = |fixed_arguments: Value| {
+        test.app.clone().oneshot(request(
+            "PUT",
+            "/v1/tools/publish",
+            publish_tool(json!({"fixedArguments": fixed_arguments})),
+        ))
+    };
+
+    let pinned = put(json!({"message": "hello"}))
+        .await
+        .expect("upsert response");
+    assert_eq!(pinned.status(), StatusCode::OK);
+    let pinned = response_json(pinned).await;
+    assert_eq!(pinned["fixedArguments"], json!({"message": "hello"}));
+    assert!(
+        pinned["inputSchema"]["properties"].get("message").is_none(),
+        "{pinned}"
+    );
+    let listed = test
+        .app
+        .clone()
+        .oneshot(request("GET", "/v1/tools", json!({})))
+        .await
+        .expect("tool list response");
+    assert_eq!(
+        response_json(listed).await["tools"][0]["fixedArguments"],
+        json!({"message": "hello"})
+    );
+
+    let oversized = "x".repeat(agent_server::tool_registry::MAX_FIXED_ARGUMENTS_BYTES);
+    for (fixed_arguments, status) in [
+        (json!({"": "hello"}), StatusCode::BAD_REQUEST),
+        (json!({"message": oversized}), StatusCode::BAD_REQUEST),
+        // Only the registry knows the method's schema.
+        (json!({"channel": "general"}), StatusCode::BAD_REQUEST),
+    ] {
+        let rejected = put(fixed_arguments)
+            .await
+            .expect("rejected upsert response");
+        assert_eq!(rejected.status(), status);
+    }
+    assert_eq!(
+        Value::Object(test.registry.list().unwrap()[0].fixed_arguments.clone()),
+        json!({"message": "hello"})
+    );
+
+    let unpinned = put(json!({})).await.expect("upsert response");
+    assert_eq!(unpinned.status(), StatusCode::OK);
+    assert!(
+        response_json(unpinned)
+            .await
+            .get("fixedArguments")
+            .is_none()
+    );
+    assert!(test.registry.list().unwrap()[0].fixed_arguments.is_empty());
+}
+
+#[tokio::test]
+async fn tool_admin_api_returns_why_the_registry_refused_a_definition() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = test_app(Arc::new(FakeModel::new([])), directory.path()).await;
+    let put = |fields: Value| {
+        test.app
+            .clone()
+            .oneshot(request("PUT", "/v1/tools/publish", publish_tool(fields)))
+    };
+    let registered = put(json!({})).await.expect("upsert response");
+    assert_eq!(registered.status(), StatusCode::OK);
+
+    for (fields, reason) in [
+        (
+            json!({"workerId": MISSING_WORKER_ID}),
+            "worker 404 was not found",
+        ),
+        (
+            json!({"method": MISSING_METHOD}),
+            "method \"missing\" was not found on worker 75",
+        ),
+        (
+            json!({"workerId": 1_u64 << 63}),
+            "the Worker ID is outside the supported range",
+        ),
+        (
+            json!({"fixedArguments": {"channel": "general"}}),
+            "fixed argument \"channel\" is not a property",
+        ),
+        (
+            json!({"fixedArguments": {"message": 31_415_926}}),
+            "fixed argument at /message is invalid",
+        ),
+    ] {
+        let refused = put(fields).await.expect("refused upsert response");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{reason}");
+        let body = response_json(refused).await;
+        assert_eq!(body["error"]["code"], "invalid_tool", "{body}");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains(reason), "{message}");
+        // A fixed value may be a secret, so the reason names where it is, not what it is.
+        assert!(!message.contains("31415926"), "{message}");
+    }
+
+    // Agent Server failing to reach jobworkerp is not the caller's mistake.
+    let unreachable = put(json!({"workerId": UNREACHABLE_WORKER_ID}))
+        .await
+        .expect("unreachable upsert response");
+    assert_eq!(unreachable.status(), StatusCode::BAD_GATEWAY);
+    let body = response_json(unreachable).await;
+    assert_eq!(body["error"]["code"], "backend_error");
+    assert!(!body.to_string().contains("connection refused"), "{body}");
+
+    let tools = test.registry.list().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        (tools[0].worker_id, tools[0].using.as_str()),
+        (75, "publish")
+    );
+    assert!(tools[0].fixed_arguments.is_empty());
+}
+
+#[tokio::test]
+async fn tool_admin_api_answers_404_for_deleting_an_unregistered_tool() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = test_app(Arc::new(FakeModel::new([])), directory.path()).await;
+
+    let missing = test
+        .app
+        .oneshot(request("DELETE", "/v1/tools/publish", json!({})))
+        .await
+        .expect("delete response");
+
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(missing).await["error"]["code"],
+        "tool_not_found"
+    );
 }
 
 #[tokio::test]
@@ -1291,6 +1498,22 @@ async fn sse_emits_one_live_tool_result_before_one_completed_terminal() {
     let tool_call = String::from_utf8(tool_call.to_vec()).expect("tool call UTF-8");
     assert!(tool_call.contains("event: tool_call"), "{tool_call}");
     assert!(tool_call.contains("publish-result"));
+    let tool_started = tokio::time::timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("the started job is reported while the Worker waits")
+        .expect("tool started frame")
+        .expect("SSE data");
+    let (event, envelope) = parse_sse_frame(&tool_started);
+    assert_eq!(event, "tool_started");
+    assert_eq!(
+        envelope["event"],
+        json!({
+            "type": "tool_started",
+            "call_id": "publish-result",
+            "name": "publish",
+            "job_id": "owned-job-1"
+        })
+    );
 
     let (next_model_started_tx, next_model_started_rx) = oneshot::channel();
     let (release_next_model_tx, release_next_model_rx) = oneshot::channel();
@@ -1678,6 +1901,160 @@ async fn sse_time_limit_without_a_running_tool_job_still_lists_unfinished_calls(
     let error = find_sse_event(&terminal, "error");
     assert_eq!(error["event"]["code"], "time_limit_exceeded");
     assert_eq!(error["event"]["unfinished_calls"], json!([]), "{terminal}");
+}
+
+fn publish_call(call_id: &str) -> ModelResponse {
+    model_response(
+        Value::Null,
+        vec![ToolCall {
+            call_id: call_id.to_owned(),
+            name: "publish".to_owned(),
+            arguments: json!({"message": "release"}),
+        }],
+    )
+}
+
+/// A chat allowed one model turn whose model calls `publish` once. The model has no second turn
+/// to give, so the chat runs into the turn limit once the call has run.
+async fn turn_limited_app(directory: &Path, requires_approval: bool) -> TestApp {
+    let model = Arc::new(FakeModel::new([publish_call("publish-turn")]));
+    let test = test_app_with_config(
+        model,
+        directory,
+        ChatConfig {
+            max_model_turns: 1,
+            ..ChatConfig::default()
+        },
+    )
+    .await;
+    test.registry
+        .register(
+            ToolRegistration::new("publish", "Publish", 71, "publish")
+                .with_requires_approval(requires_approval),
+        )
+        .await
+        .expect("tool registration");
+    test
+}
+
+fn chat_payload() -> Value {
+    json!({
+        "llmWorkerId": 23,
+        "messages": [{"role": "USER", "content": {"text": "Publish this."}}]
+    })
+}
+
+#[tokio::test]
+async fn nonstream_turn_limit_returns_turn_limit_exceeded() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = turn_limited_app(directory.path(), false).await;
+
+    let response = test
+        .app
+        .oneshot(request("POST", "/v1/chats", chat_payload()))
+        .await
+        .expect("chat response");
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    let body = response_json(response).await;
+    assert_eq!(body["error"]["code"], "turn_limit_exceeded");
+    assert!(body["chatId"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(body.get("cancelCapability").is_none(), "{body}");
+    assert_eq!(test.workers.started.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sse_turn_limit_ends_with_turn_limit_exceeded() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = turn_limited_app(directory.path(), false).await;
+
+    let response = test
+        .app
+        .oneshot(request("POST", "/v1/chats/stream", chat_payload()))
+        .await
+        .expect("SSE response");
+    let terminal = read_sse_body(response).await;
+
+    assert_eq!(sse_event_count(&terminal, "error"), 1, "{terminal}");
+    let error = find_sse_event(&terminal, "error");
+    assert_eq!(error["event"]["code"], "turn_limit_exceeded");
+    assert!(
+        error["event"].get("unfinished_calls").is_none(),
+        "{terminal}"
+    );
+}
+
+#[tokio::test]
+async fn turn_limit_with_an_uncertain_tool_job_returns_the_cancel_capability() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = turn_limited_app(directory.path(), false).await;
+    test.workers.uncertain_next_wait();
+
+    let response = test
+        .app
+        .clone()
+        .oneshot(request("POST", "/v1/chats", chat_payload()))
+        .await
+        .expect("chat response");
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response_json(response).await;
+    assert_eq!(body["error"]["code"], "turn_limit_exceeded");
+    let chat_id = body["chatId"].as_str().expect("chat ID");
+    let capability = body["cancelCapability"]
+        .as_str()
+        .expect("cancel capability for the uncertain job");
+    let cancel = test
+        .app
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/cancel"),
+            json!({"cancelCapability": capability}),
+        ))
+        .await
+        .expect("cancel response");
+    assert_eq!(response_json(cancel).await["cancelled"], true);
+    assert_eq!(
+        test.workers.cancelled.lock().unwrap().as_slice(),
+        ["owned-job-1"]
+    );
+}
+
+#[tokio::test]
+async fn resume_at_the_turn_limit_returns_turn_limit_exceeded() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    // The turn count carries over from the request that asked for approval, so the approved call
+    // runs and the chat stops before another model turn.
+    let test = turn_limited_app(directory.path(), true).await;
+    let initial = test
+        .app
+        .clone()
+        .oneshot(request("POST", "/v1/chats", chat_payload()))
+        .await
+        .expect("chat response");
+    let initial = response_json(initial).await;
+    assert_eq!(initial["status"], "approval_required");
+    let chat_id = initial["chatId"].as_str().expect("chat ID");
+
+    let resumed = test
+        .app
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/resume"),
+            json!({
+                "resumeCapability": initial["resumeCapability"],
+                "decisions": [{"callId": "publish-turn", "decision": "approve"}]
+            }),
+        ))
+        .await
+        .expect("resume response");
+
+    assert_eq!(resumed.status(), StatusCode::BAD_GATEWAY);
+    let body = response_json(resumed).await;
+    assert_eq!(body["error"]["code"], "turn_limit_exceeded");
+    assert_eq!(body["chatId"], chat_id);
+    assert_eq!(test.workers.started.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2715,77 +3092,697 @@ async fn concurrent_restored_resume_conflict_is_logged_with_chat_id() {
     assert_eq!(first.status(), StatusCode::OK);
 }
 
+fn resume_body(capability: &str, call_id: &str, decision: &str) -> Value {
+    json!({
+        "resumeCapability": capability,
+        "decisions": [{"callId": call_id, "decision": decision}]
+    })
+}
+
+/// Every frame of a whole SSE body, in order.
+fn sse_frames(output: &str) -> Vec<(String, Value)> {
+    output
+        .split("\n\n")
+        .filter(|frame| frame.lines().any(|line| line.starts_with("event: ")))
+        .map(|frame| parse_sse_frame(frame.as_bytes()))
+        .collect()
+}
+
+fn event_names(frames: &[(String, Value)]) -> Vec<&str> {
+    frames.iter().map(|(event, _)| event.as_str()).collect()
+}
+
+fn publish_tool_call(call_id: &str) -> ToolCall {
+    ToolCall {
+        call_id: call_id.to_owned(),
+        name: "publish".to_owned(),
+        arguments: json!({"message": "release"}),
+    }
+}
+
+/// Starts a chat whose model proposes these calls of the approval-gated `publish` tool.
+async fn propose_publish(test: &TestApp) -> Value {
+    test.registry
+        .register(ToolRegistration::new("publish", "Publish", 71, "publish"))
+        .await
+        .expect("tool registration");
+    let proposal = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chats",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "Publish this."}}]
+            }),
+        ))
+        .await
+        .expect("chat response");
+    let proposal = response_json(proposal).await;
+    assert_eq!(proposal["status"], "approval_required", "{proposal}");
+    proposal
+}
+
 #[tokio::test]
-async fn stream_chat_progress_callback_failure_is_logged_with_chat_id() {
-    struct FixedCapabilityIssuer(String);
+async fn tool_results_from_jobs_carry_their_job_id_and_clients_may_send_it_back() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(
+            Value::Null,
+            vec![
+                publish_tool_call("publish-1"),
+                ToolCall {
+                    call_id: "skills".to_owned(),
+                    name: "list_skills".to_owned(),
+                    arguments: json!({}),
+                },
+            ],
+        ),
+        model_response(json!("Published."), vec![]),
+        model_response(json!("Again."), vec![]),
+    ]));
+    let test = test_app(model, directory.path()).await;
+    test.registry
+        .register(
+            ToolRegistration::new("publish", "Publish", 71, "publish")
+                .with_requires_approval(false),
+        )
+        .await
+        .expect("tool registration");
 
-    impl agent_server::chat::CapabilityIssuer for FixedCapabilityIssuer {
-        fn issue(&self) -> Result<String, String> {
-            Ok(self.0.clone())
+    let completed = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chats",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "Publish this."}}]
+            }),
+        ))
+        .await
+        .expect("chat response");
+    let completed = response_json(completed).await;
+    assert_eq!(completed["status"], "completed", "{completed}");
+    let tool_message = completed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "TOOL")
+        .expect("tool results")
+        .clone();
+    let results = &tool_message["content"]["toolResults"];
+    assert_eq!(results[0]["callId"], "publish-1");
+    assert_eq!(results[0]["jobId"], "owned-job-1");
+    assert_eq!(results[1]["callId"], "skills");
+    assert!(results[1].get("jobId").is_none(), "{results}");
+
+    let mut history = completed["messages"].as_array().unwrap().clone();
+    history.push(json!({"role": "USER", "content": {"text": "Once more."}}));
+    let continued = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chats",
+            json!({"llmWorkerId": 23, "messages": history}),
+        ))
+        .await
+        .expect("continued chat response");
+    assert_eq!(continued.status(), StatusCode::OK);
+    let continued = response_json(continued).await;
+    assert!(
+        continued["messages"]
+            .to_string()
+            .contains("\"jobId\":\"owned-job-1\""),
+        "{continued}"
+    );
+
+    for job_id in ["", &"7".repeat(65), "12 34", "12\n34"] {
+        let mut history = completed["messages"].as_array().unwrap().clone();
+        for message in &mut history {
+            if message["role"] == "TOOL" {
+                message["content"]["toolResults"][0]["jobId"] = json!(job_id);
+            }
         }
+        history.push(json!({"role": "USER", "content": {"text": "Once more."}}));
+        let refused = test
+            .app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v1/chats",
+                json!({"llmWorkerId": 23, "messages": history}),
+            ))
+            .await
+            .expect("refused chat response");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{job_id:?}");
     }
+}
 
-    struct PreRegisteredCallbackFactory {
-        orchestrator: Arc<ChatOrchestrator>,
+#[tokio::test]
+async fn resume_stream_reports_the_approved_job_and_each_approval_in_turn() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(
+            Value::Null,
+            vec![
+                publish_tool_call("publish-1"),
+                publish_tool_call("publish-2"),
+            ],
+        ),
+        model_response(json!("Both published."), vec![]),
+    ]));
+    let test = test_app(model, directory.path()).await;
+    let proposal = propose_publish(&test).await;
+    let chat_id = proposal["chatId"].as_str().unwrap();
+    let cancel_capability = proposal["cancelCapability"].as_str().unwrap();
+
+    let first = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/resume/stream"),
+            resume_body(
+                proposal["resumeCapability"].as_str().unwrap(),
+                "publish-1",
+                "approve",
+            ),
+        ))
+        .await
+        .expect("resume stream response");
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        first.headers().get("content-type").unwrap(),
+        "text/event-stream"
+    );
+    let frames = sse_frames(&read_sse_body(first).await);
+    // The call still waiting is shown as a tool call before its own approval, as in a chat.
+    assert_eq!(
+        event_names(&frames),
+        [
+            "started",
+            "tool_started",
+            "tool_result",
+            "tool_call",
+            "approval_required"
+        ]
+    );
+    assert_eq!(frames[0].1["chatId"], chat_id);
+    assert_eq!(frames[0].1["event"]["cancelCapability"], cancel_capability);
+    assert_eq!(
+        frames[1].1["event"],
+        json!({
+            "type": "tool_started",
+            "call_id": "publish-1",
+            "name": "publish",
+            "job_id": "owned-job-1"
+        })
+    );
+    assert_eq!(frames[2].1["event"]["call_id"], "publish-1");
+    assert_eq!(frames[3].1["event"]["call_id"], "publish-2");
+    let second_capability = frames[4].1["event"]["resume_capability"]
+        .as_str()
+        .expect("the next approval's capability")
+        .to_owned();
+    assert_eq!(
+        frames[4].1["event"]["pending_calls"][0]["callId"],
+        "publish-2"
+    );
+
+    let second = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/resume/stream"),
+            resume_body(&second_capability, "publish-2", "approve"),
+        ))
+        .await
+        .expect("second resume stream response");
+    let frames = sse_frames(&read_sse_body(second).await);
+    assert_eq!(
+        event_names(&frames),
+        [
+            "started",
+            "tool_started",
+            "tool_result",
+            "text_delta",
+            "completed"
+        ]
+    );
+    assert_eq!(frames[1].1["event"]["call_id"], "publish-2");
+    assert_eq!(frames[3].1["event"]["text"], "Both published.");
+    let messages = frames[4].1["event"]["response"]["messages"].to_string();
+    assert_eq!(messages.matches("\"jobId\":\"owned-job-1\"").count(), 2);
+    assert_eq!(test.workers.started.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn resume_stream_after_a_rejection_reports_no_job() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(Value::Null, vec![publish_tool_call("publish-1")]),
+        model_response(json!("Not published."), vec![]),
+    ]));
+    let test = test_app(model, directory.path()).await;
+    let proposal = propose_publish(&test).await;
+    let chat_id = proposal["chatId"].as_str().unwrap();
+
+    let rejected = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/resume/stream"),
+            resume_body(
+                proposal["resumeCapability"].as_str().unwrap(),
+                "publish-1",
+                "reject",
+            ),
+        ))
+        .await
+        .expect("resume stream response");
+    let frames = sse_frames(&read_sse_body(rejected).await);
+    assert_eq!(
+        event_names(&frames),
+        ["started", "tool_result", "text_delta", "completed"]
+    );
+    assert_eq!(frames[1].1["event"]["is_error"], true);
+    assert!(test.workers.started.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resume_stream_refusals_before_the_claim_are_http_errors_and_leave_the_approval() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(Value::Null, vec![publish_tool_call("publish-1")]),
+        model_response(json!("Published."), vec![]),
+    ]));
+    let test = test_app(model, directory.path()).await;
+    let proposal = propose_publish(&test).await;
+    let chat_id = proposal["chatId"].as_str().unwrap();
+    let capability = proposal["resumeCapability"].as_str().unwrap();
+    let uri = format!("/v1/chats/{chat_id}/resume/stream");
+
+    for (uri, body, status) in [
+        (
+            uri.clone(),
+            resume_body("wrong-capability", "publish-1", "approve"),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            uri.clone(),
+            resume_body(capability, "other-call", "approve"),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "/v1/chats/guessed-chat/resume/stream".to_owned(),
+            resume_body(capability, "publish-1", "approve"),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            uri.clone(),
+            json!({
+                "resumeCapability": capability,
+                "decisions": [
+                    {"callId": "publish-1", "decision": "approve"},
+                    {"callId": "publish-2", "decision": "approve"}
+                ]
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let refused = test
+            .app
+            .clone()
+            .oneshot(request("POST", &uri, body.clone()))
+            .await
+            .expect("refused resume response");
+        assert_eq!(refused.status(), status, "{body}");
+        let refused = response_json(refused).await;
+        assert!(refused.get("cancelCapability").is_none(), "{refused}");
     }
+    assert!(test.workers.started.lock().unwrap().is_empty());
 
-    #[async_trait]
-    impl ChatOrchestratorFactory for PreRegisteredCallbackFactory {
-        async fn create(
-            &self,
-            _llm_worker_id: i64,
-            _options: Option<agent_server::http::ChatOptions>,
-        ) -> Result<Arc<ChatOrchestrator>, String> {
-            Ok(self.orchestrator.clone())
-        }
+    let resumed = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &uri,
+            resume_body(capability, "publish-1", "approve"),
+        ))
+        .await
+        .expect("resume stream response");
+    let frames = sse_frames(&read_sse_body(resumed).await);
+    assert_eq!(event_names(&frames).last(), Some(&"completed"));
+    assert_eq!(test.workers.started.lock().unwrap().len(), 1);
+}
 
-        async fn create_for_resume(&self) -> Result<Arc<ChatOrchestrator>, String> {
-            Ok(self.orchestrator.clone())
-        }
-    }
+#[tokio::test]
+async fn restored_resume_stream_hands_out_its_new_cancel_capability_before_the_job() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(Value::Null, vec![publish_tool_call("publish-1")]),
+        model_response(json!("Cancelled."), vec![]),
+    ]));
+    let test = test_app(model, directory.path()).await;
+    let proposal = propose_publish(&test).await;
+    let chat_id = proposal["chatId"].as_str().unwrap();
+    let restarted = router(
+        HttpConfig::local_no_token("127.0.0.1:9000".parse().unwrap()),
+        Arc::new(AgentBackend::new(
+            test.factory.clone(),
+            test.skills.clone(),
+            test.registry.clone(),
+        )),
+    )
+    .expect("restarted router");
+    let uri = format!("/v1/chats/{chat_id}/resume/stream");
+    let refused = restarted
+        .clone()
+        .oneshot(request(
+            "POST",
+            &uri,
+            resume_body("wrong-capability", "publish-1", "approve"),
+        ))
+        .await
+        .expect("refused resume response");
+    assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
 
+    test.workers.block_next_wait();
+    let resumed = restarted
+        .clone()
+        .oneshot(request(
+            "POST",
+            &uri,
+            resume_body(
+                proposal["resumeCapability"].as_str().unwrap(),
+                "publish-1",
+                "approve",
+            ),
+        ))
+        .await
+        .expect("resume stream response");
+    let mut events = resumed.into_body().into_data_stream();
+    let started = events
+        .next()
+        .await
+        .expect("started frame")
+        .expect("SSE data");
+    let (event, envelope) = parse_sse_frame(&started);
+    assert_eq!(event, "started");
+    let capability = envelope["event"]["cancelCapability"]
+        .as_str()
+        .expect("cancel capability")
+        .to_owned();
+    assert_ne!(capability, proposal["cancelCapability"].as_str().unwrap());
+    tokio::time::timeout(Duration::from_secs(2), test.workers.wait_started.notified())
+        .await
+        .expect("the approved job is waited on");
+
+    let cancelled = restarted
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/cancel"),
+            json!({"cancelCapability": capability}),
+        ))
+        .await
+        .expect("cancel response");
+    assert_eq!(response_json(cancelled).await["cancelled"], true);
+    assert_eq!(
+        test.workers.cancelled.lock().unwrap().as_slice(),
+        ["owned-job-1"]
+    );
+    let frames = sse_frames(&read_sse_rest(&mut events).await);
+    let names = event_names(&frames);
+    assert_eq!(names.first(), Some(&"tool_started"));
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| matches!(**name, "completed" | "error" | "approval_required"))
+            .count(),
+        1,
+        "{names:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_stream_at_the_time_limit_ends_with_the_running_tool_job() {
     let directory = tempfile::tempdir().expect("temporary root");
     let model = Arc::new(FakeModel::new([model_response(
-        Value::String("unused".to_owned()),
-        Vec::new(),
+        Value::Null,
+        vec![publish_tool_call("publish-1")],
     )]));
-    let test = test_app(model, directory.path()).await;
-    let orchestrator = test.factory.build_orchestrator();
-    let fixed_chat_id = "fixed-stream-chat-id";
-    orchestrator
-        .set_progress_callback(fixed_chat_id, Arc::new(|_| {}))
-        .expect("pre-register progress callback");
+    let test = test_app_with_config(
+        model,
+        directory.path(),
+        ChatConfig {
+            max_elapsed: Duration::from_millis(40),
+            ..ChatConfig::default()
+        },
+    )
+    .await;
+    let proposal = propose_publish(&test).await;
+    let chat_id = proposal["chatId"].as_str().unwrap();
+    test.workers.block_next_wait();
 
-    let backend = Arc::new(AgentBackend::with_capability_issuer(
-        Arc::new(PreRegisteredCallbackFactory { orchestrator }),
-        test.skills.clone(),
-        test.registry.clone(),
-        Arc::new(FixedCapabilityIssuer(fixed_chat_id.to_owned())),
-    ));
-    let config = HttpConfig::local_no_token(
-        "127.0.0.1:9000"
-            .parse::<SocketAddr>()
-            .expect("valid test socket"),
+    let resumed = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/resume/stream"),
+            resume_body(
+                proposal["resumeCapability"].as_str().unwrap(),
+                "publish-1",
+                "approve",
+            ),
+        ))
+        .await
+        .expect("resume stream response");
+    let frames = sse_frames(&read_sse_body(resumed).await);
+    assert_eq!(event_names(&frames), ["started", "tool_started", "error"]);
+    assert_eq!(
+        frames[2].1["event"],
+        json!({
+            "type": "error",
+            "code": "time_limit_exceeded",
+            "message": frames[2].1["event"]["message"],
+            "unfinished_calls": [{"callId": "publish-1", "name": "publish", "jobId": "owned-job-1"}]
+        })
     );
-    let app = router(config, backend).expect("router validates");
+    assert!(test.workers.cancelled.lock().unwrap().is_empty());
+}
 
-    let (logs, _guard) = log_capture::capture_logs();
-    let response = app
+#[tokio::test]
+async fn closing_a_resume_stream_does_not_stop_the_resumed_chat() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(Value::Null, vec![publish_tool_call("publish-1")]),
+        model_response(json!("Published."), vec![]),
+    ]));
+    let test = test_app(model.clone(), directory.path()).await;
+    let proposal = propose_publish(&test).await;
+    let chat_id = proposal["chatId"].as_str().unwrap();
+
+    let resumed = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/resume/stream"),
+            resume_body(
+                proposal["resumeCapability"].as_str().unwrap(),
+                "publish-1",
+                "approve",
+            ),
+        ))
+        .await
+        .expect("resume stream response");
+    assert_eq!(resumed.status(), StatusCode::OK);
+    drop(resumed);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while model.invocations.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the resumed chat goes on to the next model turn");
+    assert_eq!(test.workers.started.lock().unwrap().len(), 1);
+    assert!(test.workers.cancelled.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_slow_sse_receiver_still_gets_every_tool_event() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let calls = (0..9)
+        .map(|index| publish_tool_call(&format!("publish-{index}")))
+        .collect::<Vec<_>>();
+    let model = Arc::new(FakeModel::new([
+        model_response(Value::Null, calls),
+        model_response(json!("All published."), vec![]),
+    ]));
+    let test = test_app(model.clone(), directory.path()).await;
+    test.registry
+        .register(
+            ToolRegistration::new("publish", "Publish", 71, "publish")
+                .with_requires_approval(false),
+        )
+        .await
+        .expect("tool registration");
+
+    let response = test
+        .app
         .oneshot(request(
             "POST",
             "/v1/chats/stream",
             json!({
                 "llmWorkerId": 23,
-                "messages": [{"role": "USER", "content": {"text": "hello"}}]
+                "messages": [{"role": "USER", "content": {"text": "Publish nine times."}}]
             }),
         ))
         .await
-        .expect("stream response");
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        .expect("SSE response");
+    let mut events = response.into_body().into_data_stream();
+    let started = events
+        .next()
+        .await
+        .expect("started frame")
+        .expect("SSE data");
+    assert_eq!(parse_sse_frame(&started).0, "started");
+    // Nothing is read while the chat runs to its end, so every event waits in the queue.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while model.finished_stream_invocations.load(Ordering::SeqCst) != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the chat finishes without a reader");
 
-    let logs = logs.contents();
-    assert!(logs.contains("ERROR"), "{logs}");
-    assert!(logs.contains("stream_chat"), "{logs}");
-    assert!(logs.contains(fixed_chat_id), "{logs}");
-    assert!(logs.contains("already has an active execution"), "{logs}");
+    let frames = sse_frames(&read_sse_rest(&mut events).await);
+    let tool_events = frames
+        .iter()
+        .filter(|(event, _)| event.starts_with("tool_"))
+        .map(|(event, envelope)| format!("{event} {}", envelope["event"]["call_id"]))
+        .collect::<Vec<_>>();
+    let expected = (0..9)
+        .flat_map(|index| {
+            ["tool_call", "tool_started", "tool_result"]
+                .map(|event| format!("{event} \"publish-{index}\""))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tool_events, expected);
+    assert_eq!(event_names(&frames).last(), Some(&"completed"));
+}
+
+#[tokio::test]
+async fn a_resume_sent_to_a_running_stream_is_refused_without_taking_its_events() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(Value::Null, vec![publish_tool_call("publish-1")]),
+        model_response(json!("Published."), vec![]),
+    ]));
+    let test = test_app(model, directory.path()).await;
+    test.registry
+        .register(
+            ToolRegistration::new("publish", "Publish", 71, "publish")
+                .with_requires_approval(false),
+        )
+        .await
+        .expect("tool registration");
+    test.workers.block_next_wait_successfully();
+
+    let response = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chats/stream",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "Publish this."}}]
+            }),
+        ))
+        .await
+        .expect("SSE response");
+    let mut events = response.into_body().into_data_stream();
+    let started = events
+        .next()
+        .await
+        .expect("started frame")
+        .expect("SSE data");
+    let chat_id = parse_sse_frame(&started).1["chatId"]
+        .as_str()
+        .expect("chat ID")
+        .to_owned();
+    tokio::time::timeout(Duration::from_secs(2), test.workers.wait_started.notified())
+        .await
+        .expect("the tool job is waited on");
+
+    for route in ["resume", "resume/stream"] {
+        let refused = test
+            .app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/v1/chats/{chat_id}/{route}"),
+                resume_body("guessed-capability", "publish-1", "approve"),
+            ))
+            .await
+            .expect("refused resume response");
+        assert_eq!(refused.status(), StatusCode::BAD_GATEWAY, "{route}");
+    }
+
+    test.workers.release_wait_successfully();
+    let frames = sse_frames(&read_sse_rest(&mut events).await);
+    assert_eq!(
+        event_names(&frames),
+        [
+            "tool_call",
+            "tool_started",
+            "tool_result",
+            "text_delta",
+            "completed"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_answer_that_http_cannot_show_ends_the_resume_stream_as_unsupported() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(Value::Null, vec![publish_tool_call("publish-1")]),
+        model_response(json!({"not": "text"}), vec![]),
+    ]));
+    let test = test_app(model, directory.path()).await;
+    let proposal = propose_publish(&test).await;
+    let chat_id = proposal["chatId"].as_str().unwrap();
+
+    let resumed = test
+        .app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/resume/stream"),
+            resume_body(
+                proposal["resumeCapability"].as_str().unwrap(),
+                "publish-1",
+                "approve",
+            ),
+        ))
+        .await
+        .expect("resume stream response");
+    let frames = sse_frames(&read_sse_body(resumed).await);
+    assert_eq!(
+        event_names(&frames),
+        ["started", "tool_started", "tool_result", "error"]
+    );
+    // The same code as a new stream whose answer HTTP cannot show.
+    assert_eq!(frames[3].1["event"]["code"], "unsupported_chat_output");
 }

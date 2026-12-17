@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ag-ui-front"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "app",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "agent-server"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -227,7 +227,7 @@ checksum = "d301b3b94cb4b2f23d7917810addbbaff90738e0ca2be692bd027e70d7e0330c"
 
 [[package]]
 name = "app"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "app",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "app-wrapper"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "app",
@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "grpc-front"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "app",
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "infra"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3724,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "jobworkerp-base"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "bollard",
@@ -3742,9 +3742,10 @@ dependencies = [
 
 [[package]]
 name = "jobworkerp-main"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "ag-ui-front",
+ "agent-server",
  "anyhow",
  "app",
  "app-wrapper",
@@ -3763,6 +3764,7 @@ dependencies = [
  "proto",
  "rand 0.10.5",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml",
  "tonic",
@@ -3795,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "jobworkerp-runner"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "async-ffi",
@@ -4039,7 +4041,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "legacy_compat_test"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4393,7 +4395,7 @@ checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
 name = "mcp-server"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "app",
@@ -5970,7 +5972,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin_runner_cancel_test"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5983,7 +5985,7 @@ dependencies = [
 
 [[package]]
 name = "plugin_runner_hello"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6006,7 +6008,7 @@ dependencies = [
 
 [[package]]
 name = "plugin_runner_install_test_v1"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "async-trait",
  "jobworkerp-plugin-abi",
@@ -6014,7 +6016,7 @@ dependencies = [
 
 [[package]]
 name = "plugin_runner_install_test_v1_symbol"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "async-trait",
  "jobworkerp-plugin-abi",
@@ -6022,7 +6024,7 @@ dependencies = [
 
 [[package]]
 name = "plugin_runner_install_test_v2"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "async-trait",
  "jobworkerp-plugin-abi",
@@ -6030,7 +6032,7 @@ dependencies = [
 
 [[package]]
 name = "plugin_runner_panic_ctor_test"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "async-trait",
  "jobworkerp-plugin-abi",
@@ -6038,7 +6040,7 @@ dependencies = [
 
 [[package]]
 name = "plugin_runner_test"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6349,7 +6351,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "command-utils",
@@ -8485,7 +8487,7 @@ dependencies = [
 
 [[package]]
 name = "tests-with-worker"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "agent-server",
  "anyhow",
@@ -10113,7 +10115,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "worker-app"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "app",

@@ -20,6 +20,7 @@ use crate::grpc::{
     compile_result_descriptor, decode_job_id_header, decode_result, encode_arguments,
     ensure_result_stream_ended, proto, resolve_method, successful_output,
 };
+use crate::tool_registry::valid_tool_timeout;
 use proto::jobworkerp::data::{JobExecutionOverrides, JobId, ResponseType};
 
 /// The MCP_SERVER runner's result. A tool error (`isError`) is result data, not a failed job.
@@ -79,6 +80,13 @@ impl GrpcWorkerExecutor {
         if tool.schema_revision.trim().is_empty() {
             return Err(WorkerError::StaleSchema);
         }
+        // Zero means no timeout on jobworkerp, and the range keeps the milliseconds from
+        // overflowing.
+        if !valid_tool_timeout(tool.timeout_secs) {
+            return Err(WorkerError::Runtime(
+                "registered tool has an out-of-range job timeout".to_owned(),
+            ));
+        }
 
         let worker = self
             .rpc
@@ -135,6 +143,8 @@ impl GrpcWorkerExecutor {
                 },
             )),
             args,
+            // jobworkerp takes milliseconds.
+            timeout: tool.timeout_secs.map(|secs| secs * 1000),
             using: Some(method.clone()),
             overrides: Some(JobExecutionOverrides {
                 response_type: Some(ResponseType::Direct as i32),

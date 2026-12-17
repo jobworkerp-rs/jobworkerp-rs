@@ -100,6 +100,7 @@ The following features can be enabled via environment variables. For full detail
 |---------------------|-------------|---------|
 | `MCP_ENABLED` | Enable MCP server mode (all-in-one only) | `false` |
 | `AG_UI_ENABLED` | Enable AG-UI server (all-in-one only) | `false` |
+| `AGENT_SERVER_ENABLED` | Run Agent Server in the same process (all-in-one only) | `false` |
 | `JOB_STATUS_RDB_INDEXING` | Persist job status to RDB for querying | `false` |
 | `OTLP_ADDR` | OpenTelemetry gRPC endpoint for distributed tracing/metrics | - (disabled) |
 | `MCP_CONFIG` | Path to MCP server configuration file | `mcp-settings.toml` |

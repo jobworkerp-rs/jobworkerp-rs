@@ -2,19 +2,20 @@
 
 use crate::chat::{
     CapabilityIssuer, ChatError, ChatMessage as DomainMessage, ChatOrchestrator, ChatProgress,
-    ChatRequest as DomainRequest, ChatStatus as DomainStatus, ModelOptions, OsCapabilityIssuer,
-    ResumeRequest as DomainResumeRequest, Role, ToolCall as DomainToolCall,
-    ToolResult as DomainToolResult,
+    ChatRequest as DomainRequest, ChatResponse as DomainResponse, ChatStatus as DomainStatus,
+    ModelOptions, OsCapabilityIssuer, ProgressCallback, ResumeRequest as DomainResumeRequest, Role,
+    ToolCall as DomainToolCall, ToolResult as DomainToolResult,
 };
 use crate::http::{
     self, ApprovalDecision, BackendChatStream, BackendError, CancelRequest, CancelResponse,
-    ChatContent, ChatMessage, ChatOptions, ChatRequest, ChatResponse, ChatStatus, ChatStreamEvent,
-    HttpBackend, MessageRole, PendingCall, ResumeRequest, SkillDetail, SkillDiagnostic,
-    SkillDiagnosticScope, SkillListResponse, SkillReloadResponse, SkillSummary, ToolDeleteResponse,
-    ToolListResponse, ToolRecord, ToolResult, ToolUpsertRequest, UnfinishedCall,
+    ChatContent, ChatEventStream, ChatLimit, ChatMessage, ChatOptions, ChatRequest, ChatResponse,
+    ChatStatus, ChatStreamEvent, HttpBackend, MessageRole, PendingCall, Rejection, ResumeRequest,
+    SkillDetail, SkillDiagnostic, SkillDiagnosticScope, SkillListResponse, SkillReloadResponse,
+    SkillSummary, ToolDeleteResponse, ToolListResponse, ToolRecord, ToolResult, ToolUpsertRequest,
+    UnfinishedCall,
 };
 use crate::skills::SkillCatalog;
-use crate::tool_registry::{ToolRegistration, ToolRegistry};
+use crate::tool_registry::{ToolRegistration, ToolRegistry, ToolRegistryError};
 use async_trait::async_trait;
 use futures_util::stream;
 use serde_json::Value;
@@ -24,7 +25,10 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 
 const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -100,6 +104,20 @@ impl SessionExecutionGuard {
             active_use: Some(active_use),
             armed: true,
         }
+    }
+
+    /// Takes a use of the session for one execution of the chat.
+    fn acquire(
+        sessions: Arc<Mutex<HashMap<String, ChatSession>>>,
+        chat_id: &str,
+        session: &ChatSession,
+    ) -> Self {
+        Self::new(
+            sessions,
+            chat_id.to_owned(),
+            session.clone(),
+            session.acquire_use(),
+        )
     }
 
     fn disarm(&mut self) {
@@ -429,6 +447,67 @@ impl AgentBackend {
         Ok((session, active_use))
     }
 
+    /// Checks a resume request and takes the chat's session for it, restoring the session when
+    /// this process does not hold it. The approval itself is claimed later, by the orchestrator.
+    async fn prepare_resume(
+        &self,
+        operation: &'static str,
+        chat_id: String,
+        request: ResumeRequest,
+    ) -> Result<PreparedResume, BackendError> {
+        let decision = match <[_; 1]>::try_from(request.decisions) {
+            Ok([decision])
+                if !chat_id.trim().is_empty()
+                    && !request.resume_capability.trim().is_empty()
+                    && !decision.call_id.trim().is_empty() =>
+            {
+                decision
+            }
+            _ => {
+                let error = BackendError::new("the resume request is invalid");
+                log_chat_refusal(operation, &chat_id, &error);
+                return Err(error);
+            }
+        };
+        self.ensure_session_sweeper();
+        let (session, active_use, restored) = match self
+            .session_for_resume(&chat_id)
+            .inspect_err(|error| log_chat_refusal(operation, &chat_id, error))?
+        {
+            Some((session, active_use)) => (session, active_use, false),
+            None => {
+                let restored_session = self
+                    .create_resume_session(&chat_id)
+                    .await
+                    .inspect_err(|error| log_backend_failure(operation, error))?;
+                let (session, active_use) = self
+                    .remember_session_for_resume(&chat_id, restored_session)
+                    .inspect_err(|error| log_chat_refusal(operation, &chat_id, error))?;
+                (session, active_use, true)
+            }
+        };
+        let guard = SessionExecutionGuard::new(
+            self.sessions.clone(),
+            chat_id.clone(),
+            session.clone(),
+            active_use,
+        );
+        Ok(PreparedResume {
+            request: DomainResumeRequest {
+                chat_id: chat_id.clone(),
+                call_id: decision.call_id,
+                capability: request.resume_capability,
+                approve: decision.decision == ApprovalDecision::Approve,
+            },
+            chat_id,
+            session,
+            restored,
+            guard,
+            sessions: self.sessions.clone(),
+            approval_ttl: self.approval_ttl,
+        })
+    }
+
     fn lock_sessions(&self) -> MutexGuard<'_, HashMap<String, ChatSession>> {
         self.sessions
             .lock()
@@ -489,6 +568,27 @@ impl AgentBackend {
         }
     }
 
+    /// The HTTP form of a chat's response, after which the session is updated for it. A response
+    /// that cannot be converted is returned as the error and leaves the session to the caller.
+    fn map_successful_response(
+        sessions: &Mutex<HashMap<String, ChatSession>>,
+        chat_id: &str,
+        session: &ChatSession,
+        approval_ttl: Duration,
+        response: DomainResponse,
+    ) -> Result<ChatResponse, BackendError> {
+        let status = response.status;
+        let mapped = domain_response_to_http(response, chat_id, &session.cancel_capability)?;
+        Self::update_session_after_successful_response(
+            sessions,
+            chat_id,
+            session,
+            status,
+            approval_ttl,
+        );
+        Ok(mapped)
+    }
+
     fn update_session_after_successful_response(
         sessions: &Mutex<HashMap<String, ChatSession>>,
         chat_id: &str,
@@ -540,12 +640,8 @@ impl HttpBackend for AgentBackend {
             .create_session(&request, false)
             .await
             .inspect_err(|error| log_backend_failure("start_chat", error))?;
-        let mut execution_guard = SessionExecutionGuard::new(
-            self.sessions.clone(),
-            chat_id.clone(),
-            session.clone(),
-            session.acquire_use(),
-        );
+        let mut execution_guard =
+            SessionExecutionGuard::acquire(self.sessions.clone(), &chat_id, &session);
         let result = session
             .orchestrator
             .chat(DomainRequest {
@@ -559,35 +655,27 @@ impl HttpBackend for AgentBackend {
             log_chat_failure("start_chat", &chat_id, error);
         }
         let output = match result {
-            Ok(response) => {
-                let status = response.status;
-                match domain_response_to_http(response, &chat_id, &session.cancel_capability) {
-                    Ok(mapped) => {
-                        Self::update_session_after_successful_response(
-                            &self.sessions,
-                            &chat_id,
-                            &session,
-                            status,
-                            self.approval_ttl,
-                        );
-                        Ok(mapped)
-                    }
-                    Err(error) => {
-                        log_backend_failure("start_chat", &error);
-                        let recoverable = session.orchestrator.has_pending_jobs(&chat_id);
-                        Self::finish_session(&self.sessions, &chat_id, &session);
-                        if recoverable {
-                            Err(BackendError::with_chat_cancel(
-                                error.to_string(),
-                                chat_id,
-                                session.cancel_capability.clone(),
-                            ))
-                        } else {
-                            Err(error)
-                        }
-                    }
+            Ok(response) => Self::map_successful_response(
+                &self.sessions,
+                &chat_id,
+                &session,
+                self.approval_ttl,
+                response,
+            )
+            .map_err(|error| {
+                log_backend_failure("start_chat", &error);
+                let recoverable = session.orchestrator.has_pending_jobs(&chat_id);
+                Self::finish_session(&self.sessions, &chat_id, &session);
+                if recoverable {
+                    BackendError::with_chat_cancel(
+                        error.to_string(),
+                        chat_id.clone(),
+                        session.cancel_capability.clone(),
+                    )
+                } else {
+                    error
                 }
-            }
+            }),
             Err(error) => {
                 let recoverable = session.orchestrator.has_pending_jobs(&chat_id);
                 Self::finish_session(&self.sessions, &chat_id, &session);
@@ -600,7 +688,7 @@ impl HttpBackend for AgentBackend {
                 } else {
                     BackendError::new(error.to_string())
                 };
-                Err(with_time_limit(failure, &error, &chat_id))
+                Err(mark_chat_limit(failure, &error, &chat_id))
             }
         };
         execution_guard.disarm();
@@ -613,58 +701,9 @@ impl HttpBackend for AgentBackend {
             .await
             .inspect_err(|error| log_backend_failure("stream_chat", error))?;
         let input_message_count = history.len();
-        let (sender, receiver) = mpsc::channel(16);
-        let progress_sender = sender.clone();
-        let streamed_text_turns = Arc::new(Mutex::new(HashMap::<usize, StreamedTextTurn>::new()));
-        let progress_streamed_text_turns = streamed_text_turns.clone();
-        if let Err(error) = session.orchestrator.set_progress_callback(
-            &chat_id,
-            Arc::new(move |progress| {
-                let event = match progress {
-                    ChatProgress::TextDelta { turn, text } => {
-                        let mut streamed = progress_streamed_text_turns
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let delivery = streamed.entry(turn).or_default();
-                        if !delivery.stopped {
-                            if progress_sender
-                                .try_send(Ok(ChatStreamEvent::TextDelta { text: text.clone() }))
-                                .is_ok()
-                            {
-                                delivery.delivered_prefix.push_str(&text);
-                            } else {
-                                // Once any delta is missed, later deltas cannot be delivered
-                                // without creating a gap. Final response reconciliation resumes
-                                // from the last successfully queued prefix instead.
-                                delivery.stopped = true;
-                            }
-                        }
-                        return;
-                    }
-                    ChatProgress::ToolCall(call) => ChatStreamEvent::ToolCall {
-                        call_id: call.call_id,
-                        name: call.name,
-                        arguments: call.arguments,
-                    },
-                    ChatProgress::ToolResult(result) => ChatStreamEvent::ToolResult {
-                        call_id: result.call_id,
-                        result: result.content,
-                        is_error: result.is_error,
-                    },
-                };
-                let _ = progress_sender.try_send(Ok(event));
-            }),
-        ) {
-            tracing::error!(
-                operation = "stream_chat",
-                chat_id = %chat_id,
-                error = %error,
-                "Agent Server chat request failed"
-            );
-            Self::remove_session(&self.sessions, &chat_id);
-            return Err(BackendError::new(error.to_string()));
-        }
+        let (progress, events) = StreamProgress::new();
         let execution = StreamExecution {
+            guard: SessionExecutionGuard::acquire(self.sessions.clone(), &chat_id, &session),
             orchestrator: session.orchestrator.clone(),
             sessions: self.sessions.clone(),
             chat_id: chat_id.clone(),
@@ -674,19 +713,17 @@ impl HttpBackend for AgentBackend {
             options,
             history,
             input_message_count,
-            streamed_text_turns,
-            sender,
+            progress,
         };
 
         // Keep orchestration independent of the response body's lifetime: closing an SSE
         // connection is not a cancellation request.
         tokio::spawn(run_stream_execution(execution));
-        let events = stream::unfold(receiver, |mut receiver| async move {
-            receiver.recv().await.map(|event| (event, receiver))
-        });
-        let backend_stream =
-            BackendChatStream::new(chat_id, session.cancel_capability, Box::pin(events));
-        Ok(backend_stream)
+        Ok(BackendChatStream::new(
+            chat_id,
+            session.cancel_capability,
+            events,
+        ))
     }
 
     async fn resume_chat(
@@ -694,105 +731,30 @@ impl HttpBackend for AgentBackend {
         chat_id: String,
         request: ResumeRequest,
     ) -> Result<ChatResponse, BackendError> {
-        if chat_id.trim().is_empty()
-            || request.resume_capability.trim().is_empty()
-            || request.decisions.len() != 1
-        {
-            let error = BackendError::new("the resume request is invalid");
-            log_chat_refusal("resume_chat", &chat_id, &error);
-            return Err(error);
+        let prepared = self.prepare_resume("resume_chat", chat_id, request).await?;
+        let result = prepared.resume().await;
+        prepared.complete("resume_chat", result)
+    }
+
+    async fn resume_chat_stream(
+        &self,
+        chat_id: String,
+        request: ResumeRequest,
+    ) -> Result<BackendChatStream, BackendError> {
+        const OPERATION: &str = "resume_chat_stream";
+        let prepared = self.prepare_resume(OPERATION, chat_id, request).await?;
+        let (progress, events, accepted) = StreamProgress::for_resume();
+        let chat_id = prepared.chat_id.clone();
+        let cancel_capability = prepared.session.cancel_capability.clone();
+        // As for a new stream, the resumed chat runs on even if the client goes away.
+        tokio::spawn(run_resume_stream(prepared, progress));
+        match accepted.await {
+            Ok(Ok(())) => Ok(BackendChatStream::new(chat_id, cancel_capability, events)),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(BackendError::new(
+                "the resumed chat stopped before its approval was accepted",
+            )),
         }
-        let decision = request.decisions.into_iter().next().ok_or_else(|| {
-            let error = BackendError::new("the resume request is invalid");
-            log_chat_refusal("resume_chat", &chat_id, &error);
-            error
-        })?;
-        if decision.call_id.trim().is_empty() {
-            let error = BackendError::new("the resume request is invalid");
-            log_chat_refusal("resume_chat", &chat_id, &error);
-            return Err(error);
-        }
-        self.ensure_session_sweeper();
-        let (session, active_use, restored) = match self
-            .session_for_resume(&chat_id)
-            .inspect_err(|error| log_chat_refusal("resume_chat", &chat_id, error))?
-        {
-            Some((session, active_use)) => (session, active_use, false),
-            None => {
-                let restored_session = self
-                    .create_resume_session(&chat_id)
-                    .await
-                    .inspect_err(|error| log_backend_failure("resume_chat", error))?;
-                let (session, active_use) = self
-                    .remember_session_for_resume(&chat_id, restored_session)
-                    .inspect_err(|error| log_chat_refusal("resume_chat", &chat_id, error))?;
-                (session, active_use, true)
-            }
-        };
-        let mut execution_guard = SessionExecutionGuard::new(
-            self.sessions.clone(),
-            chat_id.clone(),
-            session.clone(),
-            active_use,
-        );
-        let result = session
-            .orchestrator
-            .resume(DomainResumeRequest {
-                chat_id: chat_id.clone(),
-                call_id: decision.call_id,
-                capability: request.resume_capability,
-                approve: decision.decision == ApprovalDecision::Approve,
-            })
-            .await;
-        if let Err(error) = &result {
-            log_chat_failure("resume_chat", &chat_id, error);
-        }
-        let output = match result {
-            Ok(response) => {
-                let status = response.status;
-                match domain_response_to_http(response, &chat_id, &session.cancel_capability) {
-                    Ok(mapped) => {
-                        Self::update_session_after_successful_response(
-                            &self.sessions,
-                            &chat_id,
-                            &session,
-                            status,
-                            self.approval_ttl,
-                        );
-                        Ok(mapped)
-                    }
-                    Err(error) => {
-                        log_backend_failure("resume_chat", &error);
-                        Self::finish_session(&self.sessions, &chat_id, &session);
-                        Err(error)
-                    }
-                }
-            }
-            Err(error) => {
-                let failure = if session.orchestrator.has_pending_jobs(&chat_id) {
-                    Self::finish_session(&self.sessions, &chat_id, &session);
-                    if restored {
-                        BackendError::with_cancel_capability(
-                            error.to_string(),
-                            session.cancel_capability.clone(),
-                        )
-                    } else {
-                        BackendError::new(error.to_string())
-                    }
-                } else {
-                    if restored {
-                        // A restored session is registered before awaiting resume so it can be
-                        // cancelled safely if the request future is dropped. An invalid or
-                        // otherwise terminal resume has no live job to retain in that cache.
-                        Self::remove_session_if_same(&self.sessions, &chat_id, &session);
-                    }
-                    BackendError::new(error.to_string())
-                };
-                Err(with_time_limit(failure, &error, &chat_id))
-            }
-        };
-        execution_guard.disarm();
-        output
     }
 
     async fn cancel_chat(
@@ -898,14 +860,20 @@ impl HttpBackend for AgentBackend {
         name: String,
         request: ToolUpsertRequest,
     ) -> Result<ToolRecord, BackendError> {
-        let worker_id = i64::try_from(request.worker_id)
-            .map_err(|_| BackendError::new("the Worker ID is outside the supported range"))?;
+        let worker_id = i64::try_from(request.worker_id).map_err(|_| {
+            BackendError::rejected(
+                Rejection::InvalidTool,
+                "the Worker ID is outside the supported range",
+            )
+        })?;
         let registration = ToolRegistration {
             name: name.clone(),
             description: request.description,
             worker_id,
             using: request.method,
             requires_approval: request.requires_approval,
+            timeout_secs: request.timeout_secs,
+            fixed_arguments: request.fixed_arguments,
         };
         let exists = self
             .tools
@@ -914,16 +882,17 @@ impl HttpBackend for AgentBackend {
             .iter()
             .any(|current| current.name == name);
         if exists {
-            self.tools
-                .update(registration)
-                .await
-                .map_err(|error| BackendError::new(error.to_string()))?;
+            self.tools.update(registration).await
         } else {
-            self.tools
-                .register(registration)
-                .await
-                .map_err(|error| BackendError::new(error.to_string()))?;
+            self.tools.register(registration).await
         }
+        .map_err(|error| {
+            if error.is_invalid_registration() {
+                BackendError::rejected(Rejection::InvalidTool, error.to_string())
+            } else {
+                BackendError::new(error.to_string())
+            }
+        })?;
         let snapshot = self
             .tools
             .snapshot_for_request()
@@ -936,9 +905,12 @@ impl HttpBackend for AgentBackend {
     }
 
     async fn delete_tool(&self, name: String) -> Result<ToolDeleteResponse, BackendError> {
-        self.tools
-            .remove(&name)
-            .map_err(|error| BackendError::new(error.to_string()))?;
+        self.tools.remove(&name).map_err(|error| match error {
+            ToolRegistryError::ToolNotFound { .. } => {
+                BackendError::rejected(Rejection::ToolNotFound, error.to_string())
+            }
+            _ => BackendError::new(error.to_string()),
+        })?;
         Ok(ToolDeleteResponse {
             name,
             deleted: true,
@@ -946,29 +918,30 @@ impl HttpBackend for AgentBackend {
     }
 }
 
-/// A chat stopped by its time limit is reported as such, with the tool jobs it left running.
-fn with_time_limit(failure: BackendError, error: &ChatError, chat_id: &str) -> BackendError {
-    match time_limit_calls(error) {
-        Some(unfinished_calls) => failure.with_time_limit(chat_id.to_owned(), unfinished_calls),
+/// A chat stopped by one of its limits is reported as such.
+fn mark_chat_limit(failure: BackendError, error: &ChatError, chat_id: &str) -> BackendError {
+    match chat_limit(error) {
+        Some(limit) => failure.with_chat_limit(chat_id.to_owned(), limit),
         None => failure,
     }
 }
 
-/// The tool jobs a chat left running, when it stopped at its time limit.
-fn time_limit_calls(error: &ChatError) -> Option<Vec<UnfinishedCall>> {
-    let ChatError::TimeLimitExceeded { unfinished_calls } = error else {
-        return None;
-    };
-    Some(
-        unfinished_calls
-            .iter()
-            .map(|call| UnfinishedCall {
-                call_id: call.call_id.clone(),
-                name: call.name.clone(),
-                job_id: call.job_id.clone(),
-            })
-            .collect(),
-    )
+/// The limit a chat stopped at, with the tool jobs it left running at the time limit.
+fn chat_limit(error: &ChatError) -> Option<ChatLimit> {
+    match error {
+        ChatError::TimeLimitExceeded { unfinished_calls } => Some(ChatLimit::Time {
+            unfinished_calls: unfinished_calls
+                .iter()
+                .map(|call| UnfinishedCall {
+                    call_id: call.call_id.clone(),
+                    name: call.name.clone(),
+                    job_id: call.job_id.clone(),
+                })
+                .collect(),
+        }),
+        ChatError::TurnLimitExceeded => Some(ChatLimit::Turns),
+        _ => None,
+    }
 }
 
 // HTTP clients only get a generic error, so the backend keeps the reason in the log. Only
@@ -1008,7 +981,298 @@ fn log_backend_failure(operation: &'static str, error: &dyn std::fmt::Display) {
     tracing::error!(operation, error = %error, "Agent Server chat request failed");
 }
 
+/// A resume that holds its chat's session until the resumed execution has been handled.
+struct PreparedResume {
+    chat_id: String,
+    session: ChatSession,
+    restored: bool,
+    guard: SessionExecutionGuard,
+    request: DomainResumeRequest,
+    sessions: Arc<Mutex<HashMap<String, ChatSession>>>,
+    approval_ttl: Duration,
+}
+
+impl PreparedResume {
+    async fn resume(&self) -> Result<DomainResponse, ChatError> {
+        self.session.orchestrator.resume(self.request.clone()).await
+    }
+
+    async fn resume_with_progress(
+        &self,
+        progress: ProgressCallback,
+    ) -> Result<DomainResponse, ChatError> {
+        self.session
+            .orchestrator
+            .resume_with_progress(self.request.clone(), progress)
+            .await
+    }
+
+    fn complete(
+        self,
+        operation: &'static str,
+        result: Result<DomainResponse, ChatError>,
+    ) -> Result<ChatResponse, BackendError> {
+        let output = match result {
+            Ok(response) => self.map_response(response).inspect_err(|error| {
+                log_backend_failure(operation, error);
+                self.finish_session();
+            }),
+            Err(error) => Err(self.fail(operation, error)),
+        };
+        self.release();
+        output
+    }
+
+    /// Converts the resumed chat's response for HTTP, then finishes the session or keeps it for
+    /// the next approval, as the response's status says.
+    fn map_response(&self, response: DomainResponse) -> Result<ChatResponse, BackendError> {
+        AgentBackend::map_successful_response(
+            &self.sessions,
+            &self.chat_id,
+            &self.session,
+            self.approval_ttl,
+            response,
+        )
+    }
+
+    /// The error for a failed resume. A session still owning a job is finished but kept for its
+    /// cancellation, and a restored one hands out its capability, which the caller has not seen.
+    fn fail(&self, operation: &'static str, error: ChatError) -> BackendError {
+        let (chat_id, session) = (self.chat_id.as_str(), &self.session);
+        log_chat_failure(operation, chat_id, &error);
+        let owns_jobs = session.orchestrator.has_pending_jobs(chat_id);
+        if owns_jobs {
+            self.finish_session();
+        } else if self.restored {
+            // A restored session is registered before awaiting resume so it can be cancelled
+            // safely if the request future is dropped. A resume with no live job has nothing to
+            // retain in that cache.
+            AgentBackend::remove_session_if_same(&self.sessions, chat_id, session);
+        }
+        let failure = if owns_jobs && self.restored {
+            BackendError::with_cancel_capability(
+                error.to_string(),
+                session.cancel_capability.clone(),
+            )
+        } else {
+            BackendError::new(error.to_string())
+        };
+        mark_chat_limit(failure, &error, chat_id)
+    }
+
+    fn finish_session(&self) {
+        AgentBackend::finish_session(&self.sessions, &self.chat_id, &self.session);
+    }
+
+    /// Ends the resume's hold on the session, so that the chat can be resumed again.
+    fn release(mut self) {
+        self.guard.disarm();
+    }
+}
+
+/// How many events may wait unread before text deltas are dropped.
+const TEXT_DELTA_QUEUE_LIMIT: usize = 16;
+
+/// The events of one SSE response. Tool events and the final events are always queued: a client
+/// recovering after Agent Server stops relies on them, and the chat's turn and output limits
+/// bound their number and size. Text deltas are dropped once the client falls behind; the final
+/// events send the text they missed.
+#[derive(Clone)]
+struct EventQueue {
+    sender: mpsc::UnboundedSender<Result<ChatStreamEvent, BackendError>>,
+    unread: Arc<AtomicUsize>,
+}
+
+impl EventQueue {
+    fn new() -> (Self, ChatEventStream) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let unread = Arc::new(AtomicUsize::new(0));
+        let events = stream::unfold(
+            (receiver, unread.clone()),
+            |(mut receiver, unread)| async move {
+                let event = receiver.recv().await?;
+                unread.fetch_sub(1, Ordering::AcqRel);
+                Some((event, (receiver, unread)))
+            },
+        );
+        (Self { sender, unread }, Box::pin(events))
+    }
+
+    /// False once the client has gone away.
+    fn push(&self, event: ChatStreamEvent) -> bool {
+        self.unread.fetch_add(1, Ordering::AcqRel);
+        if self.sender.send(Ok(event)).is_err() {
+            self.unread.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    fn push_text(&self, event: ChatStreamEvent) -> bool {
+        self.unread.load(Ordering::Acquire) < TEXT_DELTA_QUEUE_LIMIT && self.push(event)
+    }
+}
+
+/// Turns a chat's progress into the events of its SSE response.
+#[derive(Clone)]
+struct StreamProgress {
+    queue: EventQueue,
+    streamed_text_turns: Arc<Mutex<HashMap<usize, StreamedTextTurn>>>,
+    resume: Arc<Mutex<ResumeAcceptance>>,
+}
+
+#[derive(Default)]
+struct ResumeAcceptance {
+    prior_message_count: Option<usize>,
+    waiting: Option<oneshot::Sender<Result<(), BackendError>>>,
+}
+
+impl StreamProgress {
+    fn new() -> (Self, ChatEventStream) {
+        let (queue, events) = EventQueue::new();
+        let progress = Self {
+            queue,
+            streamed_text_turns: Arc::default(),
+            resume: Arc::default(),
+        };
+        (progress, events)
+    }
+
+    /// For a resume: the receiver resolves once the approval is accepted, or with the error that
+    /// ended the resume before that.
+    fn for_resume() -> (
+        Self,
+        ChatEventStream,
+        oneshot::Receiver<Result<(), BackendError>>,
+    ) {
+        let (progress, events) = Self::new();
+        let (sender, receiver) = oneshot::channel();
+        progress.lock_resume().waiting = Some(sender);
+        (progress, events, receiver)
+    }
+
+    fn callback(&self) -> ProgressCallback {
+        let progress = self.clone();
+        Arc::new(move |event| progress.observe(event))
+    }
+
+    fn observe(&self, progress: ChatProgress) {
+        let event = match progress {
+            ChatProgress::TextDelta { turn, text } => return self.push_text_delta(turn, text),
+            ChatProgress::ResumeAccepted {
+                prior_message_count,
+            } => return self.accept_resume(prior_message_count),
+            ChatProgress::ToolCall(call) => ChatStreamEvent::ToolCall {
+                call_id: call.call_id,
+                name: call.name,
+                arguments: call.arguments,
+            },
+            ChatProgress::ToolStarted {
+                call_id,
+                name,
+                job_id,
+            } => ChatStreamEvent::ToolStarted {
+                call_id,
+                name,
+                job_id,
+            },
+            ChatProgress::ToolResult(result) => ChatStreamEvent::ToolResult {
+                call_id: result.call_id,
+                result: result.content,
+                is_error: result.is_error,
+            },
+        };
+        self.queue.push(event);
+    }
+
+    fn push_text_delta(&self, turn: usize, text: String) {
+        let mut streamed = self
+            .streamed_text_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let delivery = streamed.entry(turn).or_default();
+        if delivery.stopped {
+            return;
+        }
+        if self
+            .queue
+            .push_text(ChatStreamEvent::TextDelta { text: text.clone() })
+        {
+            delivery.delivered_prefix.push_str(&text);
+        } else {
+            // Once any delta is missed, later deltas cannot be delivered without creating a gap.
+            // The final events resume from the last successfully queued prefix instead.
+            delivery.stopped = true;
+        }
+    }
+
+    fn accept_resume(&self, prior_message_count: usize) {
+        let mut resume = self.lock_resume();
+        resume.prior_message_count = Some(prior_message_count);
+        if let Some(waiting) = resume.waiting.take() {
+            let _ = waiting.send(Ok(()));
+        }
+    }
+
+    fn refuse_resume(&self, error: BackendError) {
+        if let Some(waiting) = self.lock_resume().waiting.take() {
+            let _ = waiting.send(Err(error));
+        }
+    }
+
+    fn accepted_prior_message_count(&self) -> Option<usize> {
+        self.lock_resume().prior_message_count
+    }
+
+    fn lock_resume(&self) -> MutexGuard<'_, ResumeAcceptance> {
+        self.resume
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The events that end the stream: the text deltas missed and the final event, or the error
+    /// event. Fails when the response cannot be shown as events.
+    fn final_events(
+        &self,
+        outcome: Result<ChatResponse, BackendError>,
+        input_message_count: usize,
+    ) -> Result<Vec<ChatStreamEvent>, BackendError> {
+        match outcome {
+            Ok(response) => {
+                let streamed_text_turns = self
+                    .streamed_text_turns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                response_events(response, input_message_count, &streamed_text_turns)
+            }
+            Err(error) => Ok(vec![
+                error
+                    .chat_limit()
+                    .map(|failure| ChatStreamEvent::limit(&failure.limit))
+                    .unwrap_or_else(|| {
+                        ChatStreamEvent::failure(
+                            "orchestration_failed",
+                            "the Agent Server could not complete the chat",
+                        )
+                    }),
+            ]),
+        }
+    }
+
+    fn push_all(&self, events: Vec<ChatStreamEvent>) {
+        for event in events {
+            if !self.queue.push(event) {
+                break;
+            }
+        }
+    }
+}
+
 struct StreamExecution {
+    /// Holds the session while the chat runs, so that a resume of the same chat is refused
+    /// instead of running alongside it.
+    guard: SessionExecutionGuard,
     orchestrator: Arc<ChatOrchestrator>,
     sessions: Arc<Mutex<HashMap<String, ChatSession>>>,
     chat_id: String,
@@ -1018,90 +1282,107 @@ struct StreamExecution {
     options: ModelOptions,
     history: Vec<DomainMessage>,
     input_message_count: usize,
-    streamed_text_turns: Arc<Mutex<HashMap<usize, StreamedTextTurn>>>,
-    sender: mpsc::Sender<Result<ChatStreamEvent, BackendError>>,
+    progress: StreamProgress,
 }
 
 async fn run_stream_execution(execution: StreamExecution) {
+    const OPERATION: &str = "stream_chat";
     let result = execution
         .orchestrator
-        .chat(DomainRequest {
-            chat_id: execution.chat_id.clone(),
-            llm_worker_id: execution.llm_worker_id,
-            options: execution.options,
-            history: execution.history,
-        })
+        .chat_with_progress(
+            DomainRequest {
+                chat_id: execution.chat_id.clone(),
+                llm_worker_id: execution.llm_worker_id,
+                options: execution.options,
+                history: execution.history,
+            },
+            execution.progress.callback(),
+        )
         .await;
     if let Err(error) = &result {
-        log_chat_failure("stream_chat", &execution.chat_id, error);
+        log_chat_failure(OPERATION, &execution.chat_id, error);
     }
-    match result {
-        Ok(response) => {
-            let status = response.status;
-            let mapped = domain_response_to_http(
-                response,
-                &execution.chat_id,
-                &execution.session.cancel_capability,
-            );
-            match mapped {
-                Ok(response) => {
-                    AgentBackend::update_session_after_successful_response(
-                        &execution.sessions,
-                        &execution.chat_id,
-                        &execution.session,
-                        status,
-                        execution.approval_ttl,
-                    );
-                    let streamed_text_turns = execution
-                        .streamed_text_turns
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    match response_events(
-                        response,
-                        execution.input_message_count,
-                        &streamed_text_turns,
-                    ) {
-                        Ok(events) => send_events(&execution.sender, events).await,
-                        Err(error) => {
-                            log_backend_failure("stream_chat", &error);
-                            let _ = execution.sender.send(Ok(unsupported_chat_output())).await;
-                            AgentBackend::finish_session(
-                                &execution.sessions,
-                                &execution.chat_id,
-                                &execution.session,
-                            );
-                        }
-                    }
-                }
-                Err(error) => {
-                    log_backend_failure("stream_chat", &error);
-                    AgentBackend::finish_session(
-                        &execution.sessions,
-                        &execution.chat_id,
-                        &execution.session,
-                    );
-                    let _ = execution.sender.send(Ok(unsupported_chat_output())).await;
-                }
-            }
-        }
+    let finish_session = || {
+        AgentBackend::finish_session(&execution.sessions, &execution.chat_id, &execution.session);
+    };
+    let progress = &execution.progress;
+    let events = match result {
+        Ok(response) => AgentBackend::map_successful_response(
+            &execution.sessions,
+            &execution.chat_id,
+            &execution.session,
+            execution.approval_ttl,
+            response,
+        )
+        .and_then(|response| progress.final_events(Ok(response), execution.input_message_count)),
         Err(error) => {
-            AgentBackend::finish_session(
-                &execution.sessions,
-                &execution.chat_id,
-                &execution.session,
-            );
-            let event = time_limit_calls(&error)
-                .map(ChatStreamEvent::time_limit)
-                .unwrap_or_else(|| {
-                    ChatStreamEvent::failure(
-                        "orchestration_failed",
-                        "the Agent Server could not complete the chat",
-                    )
-                });
-            let _ = execution.sender.send(Ok(event)).await;
+            finish_session();
+            progress.final_events(
+                Err(mark_chat_limit(
+                    BackendError::new(error.to_string()),
+                    &error,
+                    &execution.chat_id,
+                )),
+                execution.input_message_count,
+            )
         }
+    };
+    let events =
+        events.unwrap_or_else(|error| unrepresentable_events(OPERATION, &error, finish_session));
+    // The session is given back before the final events, so that a client can resume the chat
+    // as soon as it reads them.
+    let mut guard = execution.guard;
+    guard.disarm();
+    progress.push_all(events);
+}
+
+async fn run_resume_stream(prepared: PreparedResume, progress: StreamProgress) {
+    const OPERATION: &str = "resume_chat_stream";
+    let result = prepared.resume_with_progress(progress.callback()).await;
+    let Some(prior) = progress.accepted_prior_message_count() else {
+        let outcome = prepared.complete(OPERATION, result);
+        progress.refuse_resume(outcome.err().unwrap_or_else(|| {
+            BackendError::new("the resumed chat ended without accepting its approval")
+        }));
+        return;
+    };
+    // The client already has the history from before the resume; only what follows is streamed.
+    let events = match result {
+        Ok(response) => prior_http_message_count(&response.history, prior).and_then(|count| {
+            let response = prepared.map_response(response)?;
+            progress.final_events(Ok(response), count)
+        }),
+        Err(error) => progress.final_events(Err(prepared.fail(OPERATION, error)), 0),
     }
+    .unwrap_or_else(|error| {
+        unrepresentable_events(OPERATION, &error, || prepared.finish_session())
+    });
+    // The session is given back before the final events, so that a client can resume the chat
+    // again as soon as it reads them.
+    prepared.release();
+    progress.push_all(events);
+}
+
+/// Ends a stream whose response cannot be shown as events with an error event saying so.
+fn unrepresentable_events(
+    operation: &'static str,
+    error: &BackendError,
+    finish_session: impl FnOnce(),
+) -> Vec<ChatStreamEvent> {
+    log_backend_failure(operation, error);
+    finish_session();
+    vec![unsupported_chat_output()]
+}
+
+/// How many HTTP messages the first `prior` domain messages of a history become.
+fn prior_http_message_count(
+    history: &[DomainMessage],
+    prior: usize,
+) -> Result<usize, BackendError> {
+    let prior_history = history.get(..prior).ok_or_else(|| {
+        BackendError::new("the orchestrator removed messages from the conversation history")
+    })?;
+    Ok(domain_history_to_http(prior_history)?.len())
 }
 
 fn unsupported_chat_output() -> ChatStreamEvent {
@@ -1109,17 +1390,6 @@ fn unsupported_chat_output() -> ChatStreamEvent {
         "unsupported_chat_output",
         "the orchestration result could not be represented by the HTTP contract",
     )
-}
-
-async fn send_events(
-    sender: &mpsc::Sender<Result<ChatStreamEvent, BackendError>>,
-    events: Vec<ChatStreamEvent>,
-) {
-    for event in events {
-        if sender.send(Ok(event)).await.is_err() {
-            break;
-        }
-    }
 }
 
 fn request_to_domain(
@@ -1224,6 +1494,7 @@ fn request_to_domain(
                         name: result.name.clone().unwrap_or_else(|| expected_name.clone()),
                         content: result.result.clone(),
                         is_error: result.is_error,
+                        job_id: result.job_id.clone(),
                     });
                 }
                 if seen.len() != expected.len() {
@@ -1433,6 +1704,7 @@ fn domain_message_to_http(message: &DomainMessage) -> Result<Option<ChatMessage>
                     name: Some(result.name.clone()),
                     result: result.content.clone(),
                     is_error: result.is_error,
+                    job_id: result.job_id.clone(),
                 })
                 .collect();
             (
@@ -1535,6 +1807,8 @@ fn registration_to_record(
         method: registration.using.clone(),
         requires_approval: registration.requires_approval,
         input_schema,
+        timeout_secs: registration.timeout_secs,
+        fixed_arguments: registration.fixed_arguments.clone(),
     })
 }
 

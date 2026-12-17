@@ -181,6 +181,34 @@ fn chat_time_limit_defaults_to_a_minute_and_accepts_bounded_seconds() {
 }
 
 #[test]
+fn max_model_turns_defaults_to_twelve_and_accepts_bounded_counts() {
+    let env = loopback_no_token_env();
+    assert_eq!(AgentServerConfig::parse(&env).unwrap().max_model_turns, 12);
+
+    for (value, expected) in [("1", 1), ("30", 30), ("1000", 1000)] {
+        let mut env = loopback_no_token_env();
+        env.insert("AGENT_SERVER_MAX_MODEL_TURNS".to_owned(), value.to_owned());
+        assert_eq!(
+            AgentServerConfig::parse(&env).unwrap().max_model_turns,
+            expected
+        );
+    }
+    for value in ["0", "1001", "-1", "1.5", "", "abc"] {
+        let mut env = loopback_no_token_env();
+        env.insert("AGENT_SERVER_MAX_MODEL_TURNS".to_owned(), value.to_owned());
+        let Err(error) = AgentServerConfig::parse(&env) else {
+            panic!("turn limit {value:?} should be rejected");
+        };
+        assert!(
+            error
+                .to_string()
+                .starts_with("AGENT_SERVER_MAX_MODEL_TURNS"),
+            "{value:?}: {error}"
+        );
+    }
+}
+
+#[test]
 fn external_mode_requires_and_preserves_explicit_host_and_origin_allowlists() {
     let env = external_env();
     let config = AgentServerConfig::parse(&env).expect("valid external config");

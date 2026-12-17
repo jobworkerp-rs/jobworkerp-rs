@@ -56,6 +56,7 @@ MySQL は手動適用です。復旧用スキーマ追加前の既存 MySQL に�
 | | MCP_ADDR | MCPサーバーバインドアドレス | 127.0.0.1:8000 |
 | | AG_UI_ENABLED | AG-UIサーバーの有効化 (all-in-oneモード時) | false |
 | | AG_UI_ADDR | AG-UIサーバーバインドアドレス | 127.0.0.1:8001 |
+| | AGENT_SERVER_ENABLED | Agent Server を all-in-one のプロセスの中で起動する (all-in-oneモード時。`true`/`1` か `false`/`0`、それ以外の値は起動を止める)。設定は `agent-server/README.md` の `AGENT_SERVER_*` を読む。`AGENT_SERVER_GRPC_ENDPOINT` がなければこのプロセスの gRPC サーバーに接続し、そのとき `AGENT_SERVER_GRPC_AUTH_TOKEN` がなければ `AUTH_TOKEN` を送る（`AGENT_SERVER_GRPC_ENDPOINT` を書いたときは `AUTH_TOKEN` を送らない）。ほかのサービスが失敗したときも、Agent Server が失敗したときも、プロセス全体が止まる | false |
 | **ジョブステータス** | JOB_STATUS_RDB_INDEXING | ジョブステータスのRDBインデックス有効化（検索可能にする） | false |
 | | JOB_STATUS_CLEANUP_INTERVAL_HOURS | クリーンアップ間隔（時間） | 1 |
 | | JOB_STATUS_RETENTION_HOURS | 削除済みレコード保持期間（時間） | 24 |

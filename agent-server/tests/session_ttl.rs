@@ -146,6 +146,8 @@ fn registered_tool(name: &str) -> RegisteredTool {
             "required": ["message"],
             "additionalProperties": false
         }),
+        timeout_secs: None,
+        fixed_arguments: Default::default(),
     }
 }
 
@@ -559,6 +561,7 @@ async fn streamed_approval_expires_from_memory_and_restores_on_resume() {
             ChatStreamEvent::Started { .. }
             | ChatStreamEvent::TextDelta { .. }
             | ChatStreamEvent::ToolCall { .. }
+            | ChatStreamEvent::ToolStarted { .. }
             | ChatStreamEvent::ToolResult { .. } => {}
         }
     }

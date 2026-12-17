@@ -7,8 +7,9 @@ FROM node:26-slim AS ui-builder
 
 WORKDIR /app
 
-# Use the pnpm version pinned in packageManager (admin-ui/package.json)
-RUN corepack enable
+# Use the pnpm version pinned in packageManager (admin-ui/package.json).
+# Node.js 25 and later no longer bundle corepack, so install it first.
+RUN npm install -g corepack && corepack enable
 
 # Copy admin-ui package files
 COPY admin-ui/package.json admin-ui/pnpm-lock.yaml admin-ui/pnpm-workspace.yaml ./

@@ -81,17 +81,50 @@ pub struct ToolResult {
     pub name: String,
     pub content: Value,
     pub is_error: bool,
+    /// The jobworkerp job that produced the result, for the caller to follow the job. Results
+    /// saved before this field existed have none, as do results without a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
 }
 
-/// Validated, in-flight events for HTTP SSE; final chat history remains authoritative.
+impl ToolResult {
+    fn of_job(self, job_id: &str) -> Self {
+        Self {
+            job_id: Some(job_id.to_owned()),
+            ..self
+        }
+    }
+}
+
+/// Validated, in-flight events of an execution, for HTTP SSE; final chat history remains
+/// authoritative. `ResumeAccepted` is not an event of its own: it tells a stream where the resumed
+/// history starts and that the resume can no longer be refused before it runs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatProgress {
-    TextDelta { turn: usize, text: String },
+    /// `turn` counts the model turns of this execution (a chat or a resume) from 0.
+    TextDelta {
+        turn: usize,
+        text: String,
+    },
     ToolCall(ToolCall),
+    /// A tool's job was enqueued: sent before its result so that the caller can follow the job
+    /// even if Agent Server stops before the result.
+    ToolStarted {
+        call_id: String,
+        name: String,
+        job_id: String,
+    },
     ToolResult(ToolResult),
+    /// A resumed approval passed its checks and is about to be decided. The first
+    /// `prior_message_count` messages of the returned history were there before this execution.
+    ResumeAccepted {
+        prior_message_count: usize,
+    },
 }
 
-type ProgressCallback = Arc<dyn Fn(ChatProgress) + Send + Sync>;
+/// Receives an execution's progress. It must not wait for SSE delivery: a slow or disconnected
+/// client cannot stall execution or imply cancellation.
+pub type ProgressCallback = Arc<dyn Fn(ChatProgress) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,6 +245,14 @@ pub struct RegisteredTool {
     #[serde(default)]
     pub schema_revision: String,
     pub input_schema: Value,
+    /// Not part of what an approval covers: it bounds how long the job runs, not what runs, so
+    /// a dispatch uses the current registration's value.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Arguments the registration decides instead of the model; `input_schema` no longer lists
+    /// them. Part of what an approval covers, since they change what runs.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fixed_arguments: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -251,6 +292,8 @@ impl ToolRegistryAdapter {
             requires_approval: registration.requires_approval,
             schema_revision,
             input_schema,
+            timeout_secs: registration.timeout_secs,
+            fixed_arguments: registration.fixed_arguments.clone(),
         }
     }
 }
@@ -562,6 +605,8 @@ struct TrackedChat {
     active: bool,
     cancel_requested: bool,
     jobs: HashMap<String, TrackedJob>,
+    /// The progress callback of the running execution, set in `begin` and cleared in `finish`.
+    progress: Option<ProgressCallback>,
 }
 
 impl ExecutionTracker {
@@ -589,8 +634,9 @@ impl ExecutionTracker {
         &mut self,
         chat_id: &str,
         capability_issuer: &dyn CapabilityIssuer,
+        progress: Option<ProgressCallback>,
     ) -> Result<String, ChatError> {
-        if self.chats.get(chat_id).is_some_and(|entry| entry.active) {
+        if self.is_active(chat_id) {
             return Err(ChatError::ChatAlreadyActive);
         }
         let capability = self.capability(chat_id, capability_issuer)?;
@@ -605,6 +651,7 @@ impl ExecutionTracker {
         }
         entry.prepared = false;
         entry.active = true;
+        entry.progress = progress;
         Ok(capability)
     }
 
@@ -613,7 +660,16 @@ impl ExecutionTracker {
             entry.active = false;
             entry.prepared = false;
             entry.cancel_requested = false;
+            entry.progress = None;
         }
+    }
+
+    fn progress(&self, chat_id: &str) -> Option<ProgressCallback> {
+        self.chats.get(chat_id)?.progress.clone()
+    }
+
+    fn is_active(&self, chat_id: &str) -> bool {
+        self.chats.get(chat_id).is_some_and(|entry| entry.active)
     }
 
     fn prepare(&mut self, chat_id: &str) {
@@ -756,29 +812,6 @@ impl Drop for ExecutionFinishGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .finish(&self.chat_id);
-    }
-}
-
-struct ProgressCallbackCleanupGuard<'a> {
-    progress: &'a Mutex<HashMap<String, ProgressCallback>>,
-    chat_id: String,
-}
-
-impl<'a> ProgressCallbackCleanupGuard<'a> {
-    fn new(progress: &'a Mutex<HashMap<String, ProgressCallback>>, chat_id: &str) -> Self {
-        Self {
-            progress,
-            chat_id: chat_id.to_owned(),
-        }
-    }
-}
-
-impl Drop for ProgressCallbackCleanupGuard<'_> {
-    fn drop(&mut self) {
-        self.progress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.chat_id);
     }
 }
 
@@ -970,7 +1003,6 @@ pub struct ChatOrchestrator {
     capability_issuer: Arc<dyn CapabilityIssuer>,
     config: ChatConfig,
     executions: Arc<Mutex<ExecutionTracker>>,
-    progress: Mutex<HashMap<String, ProgressCallback>>,
 }
 
 impl ChatOrchestrator {
@@ -1011,7 +1043,6 @@ impl ChatOrchestrator {
             capability_issuer,
             config,
             executions: Arc::new(Mutex::new(ExecutionTracker::default())),
-            progress: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1045,48 +1076,43 @@ impl ChatOrchestrator {
             .has_owned_jobs(chat_id)
     }
 
-    /// Install a non-blocking progress sink before starting this chat. The sink must not wait for
-    /// SSE delivery: a slow/disconnected client cannot stall execution or imply cancellation.
-    pub fn set_progress_callback(
-        &self,
-        chat_id: &str,
-        callback: Arc<dyn Fn(ChatProgress) + Send + Sync>,
-    ) -> Result<(), ChatError> {
-        self.validate_chat_id(chat_id)?;
-        let mut callbacks = self
-            .progress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if callbacks.contains_key(chat_id) {
-            return Err(ChatError::ChatAlreadyActive);
-        }
-        callbacks.insert(chat_id.to_owned(), callback);
-        Ok(())
-    }
-
     fn emit_progress(&self, chat_id: &str, event: ChatProgress) {
-        let callback = self
-            .progress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(chat_id)
-            .cloned();
-        if let Some(callback) = callback {
+        if let Some(callback) = self.progress_callback(chat_id) {
             callback(event);
         }
     }
 
-    pub async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, ChatError> {
-        let chat_id = request.chat_id.clone();
-        let _progress_cleanup = ProgressCallbackCleanupGuard::new(&self.progress, &chat_id);
-        self.chat_registered(request).await
+    fn progress_callback(&self, chat_id: &str) -> Option<ProgressCallback> {
+        self.executions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .progress(chat_id)
     }
 
-    async fn chat_registered(&self, request: ChatRequest) -> Result<ChatResponse, ChatError> {
+    pub async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, ChatError> {
+        self.run_chat(request, None).await
+    }
+
+    /// Like `chat`, sending the execution's progress to `progress` while it runs. The callback
+    /// belongs to this execution only: a call refused because the chat is busy never reaches the
+    /// running execution's callback.
+    pub async fn chat_with_progress(
+        &self,
+        request: ChatRequest,
+        progress: ProgressCallback,
+    ) -> Result<ChatResponse, ChatError> {
+        self.run_chat(request, Some(progress)).await
+    }
+
+    async fn run_chat(
+        &self,
+        request: ChatRequest,
+        progress: Option<ProgressCallback>,
+    ) -> Result<ChatResponse, ChatError> {
         self.validate_chat_id(&request.chat_id)?;
         validate_model_request(&request)?;
         self.validate_configuration()?;
-        let cancel_capability = self.begin_execution(&request.chat_id)?;
+        let cancel_capability = self.begin_execution(&request.chat_id, progress)?;
         let chat_id = request.chat_id.clone();
         let _execution_finish = ExecutionFinishGuard::new(self.executions.clone(), &chat_id);
         self.run_new_chat(request, cancel_capability).await
@@ -1095,13 +1121,30 @@ impl ChatOrchestrator {
     /// Resume exactly one server-stored proposal. No client-provided arguments or target are
     /// accepted; the pending state is claimed before current registry checks or execution.
     pub async fn resume(&self, request: ResumeRequest) -> Result<ChatResponse, ChatError> {
+        self.run_resume(request, None).await
+    }
+
+    /// Like `resume`, sending the execution's progress to `progress` as `chat_with_progress` does.
+    pub async fn resume_with_progress(
+        &self,
+        request: ResumeRequest,
+        progress: ProgressCallback,
+    ) -> Result<ChatResponse, ChatError> {
+        self.run_resume(request, Some(progress)).await
+    }
+
+    async fn run_resume(
+        &self,
+        request: ResumeRequest,
+        progress: Option<ProgressCallback>,
+    ) -> Result<ChatResponse, ChatError> {
         self.validate_chat_id(&request.chat_id)?;
         self.validate_call_id(&request.call_id)?;
         if request.capability.is_empty() || request.capability.len() > 128 {
             return Err(ChatError::ApprovalNotFound);
         }
         self.validate_configuration()?;
-        let cancel_capability = self.begin_execution(&request.chat_id)?;
+        let cancel_capability = self.begin_execution(&request.chat_id, progress)?;
         let chat_id = request.chat_id.clone();
         let _execution_finish = ExecutionFinishGuard::new(self.executions.clone(), &chat_id);
         self.resume_claimed(request, cancel_capability).await
@@ -1259,9 +1302,8 @@ impl ChatOrchestrator {
             return Err(ChatError::ApprovalNotFound);
         }
         let mut state = decode_continuation(&pending.continuation_history)?;
-        if !continuation_contains_call(&state.history, &pending) {
-            return Err(ChatError::InvalidContinuation);
-        }
+        let model_arguments =
+            proposed_arguments(&state, &pending).ok_or(ChatError::InvalidContinuation)?;
         if request.approve {
             let tool =
                 match timeout_at(deadline, self.registry.current_tool(&pending.tool_name)).await {
@@ -1277,13 +1319,13 @@ impl ChatOrchestrator {
             if tool.worker_id != pending.worker_id
                 || tool.method != pending.method
                 || !same_target(offered, &tool)
-                || input_schema::validate_arguments(&pending.arguments, &offered.input_schema)
-                    .is_err()
+                || input_schema::validate_arguments(model_arguments, &offered.input_schema).is_err()
             {
                 return Err(ChatError::StaleApproval);
             }
-            input_schema::validate_arguments(&pending.arguments, &tool.input_schema)
+            input_schema::validate_arguments(model_arguments, &tool.input_schema)
                 .map_err(|_| ChatError::StaleApproval)?;
+            self.accept_resume(&request.chat_id, &state);
             let result = self
                 .execute_worker(
                     &request.chat_id,
@@ -1296,6 +1338,7 @@ impl ChatOrchestrator {
                 .await?;
             self.append_result(&request.chat_id, &mut state, result)?;
         } else {
+            self.accept_resume(&request.chat_id, &state);
             self.append_result(
                 &request.chat_id,
                 &mut state,
@@ -1332,6 +1375,15 @@ impl ChatOrchestrator {
             .await
     }
 
+    fn accept_resume(&self, chat_id: &str, state: &ContinuationState) {
+        self.emit_progress(
+            chat_id,
+            ChatProgress::ResumeAccepted {
+                prior_message_count: state.history.len(),
+            },
+        );
+    }
+
     async fn run_loop(
         &self,
         chat_id: String,
@@ -1339,6 +1391,8 @@ impl ChatOrchestrator {
         cancel_capability: String,
         deadline: TokioInstant,
     ) -> Result<ChatResponse, ChatError> {
+        // The turn limit counts the whole chat, but progress numbers the turns of this execution.
+        let first_turn = state.turns;
         loop {
             self.ensure_not_cancelled(&chat_id)?;
             if state.turns >= self.config.max_model_turns {
@@ -1362,14 +1416,8 @@ impl ChatOrchestrator {
                 is_auto_calling: false,
                 function_set_name: None,
             };
-            let progress_callback = self
-                .progress
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&chat_id)
-                .cloned();
-            let invocation = if let Some(progress_callback) = progress_callback {
-                let turn = state.turns;
+            let invocation = if let Some(progress_callback) = self.progress_callback(&chat_id) {
+                let turn = state.turns - first_turn;
                 let text_delta_callback: ModelTextDeltaCallback = Arc::new(move |text| {
                     progress_callback(ChatProgress::TextDelta {
                         turn,
@@ -1520,22 +1568,39 @@ impl ChatOrchestrator {
                             )?;
                             continue;
                         }
-                        if let Err(reason) =
-                            input_schema::validate_arguments(&call.arguments, &current.input_schema)
-                        {
-                            self.append_result(
-                                chat_id,
-                                state,
-                                tool_error(&call.call_id, &call.name, &reason),
-                            )?;
-                            continue;
-                        }
+                        let arguments = match input_schema::validate_arguments(
+                            &call.arguments,
+                            &current.input_schema,
+                        )
+                        .and_then(|()| {
+                            input_schema::with_fixed_arguments(
+                                &call.arguments,
+                                &current.fixed_arguments,
+                            )
+                        }) {
+                            Ok(arguments) => arguments,
+                            Err(reason) => {
+                                self.append_result(
+                                    chat_id,
+                                    state,
+                                    tool_error(&call.call_id, &call.name, &reason),
+                                )?;
+                                continue;
+                            }
+                        };
+                        // What is approved and run includes the fixed arguments; the history
+                        // keeps what the model wrote.
+                        let dispatched = ToolCall {
+                            call_id: call.call_id.clone(),
+                            name: call.name.clone(),
+                            arguments,
+                        };
                         if current.requires_approval {
                             let capability = self.issue_capability()?;
                             let remaining_calls = calls[index + 1..].to_vec();
                             self.save_approval(
                                 chat_id,
-                                call,
+                                &dispatched,
                                 &current,
                                 state,
                                 remaining_calls,
@@ -1546,9 +1611,9 @@ impl ChatOrchestrator {
                             .await?;
                             self.ensure_not_cancelled(chat_id)?;
                             return Ok(Some(PendingToolApproval {
-                                call_id: call.call_id.clone(),
-                                name: call.name.clone(),
-                                arguments: call.arguments.clone(),
+                                call_id: dispatched.call_id,
+                                name: dispatched.name,
+                                arguments: dispatched.arguments,
                                 resume_capability: capability,
                             }));
                         }
@@ -1556,7 +1621,7 @@ impl ChatOrchestrator {
                             chat_id,
                             &call.call_id,
                             &current,
-                            call.arguments.clone(),
+                            dispatched.arguments,
                             deadline,
                             false,
                         )
@@ -1600,6 +1665,7 @@ impl ChatOrchestrator {
                 name: call.name.clone(),
                 content,
                 is_error: false,
+                job_id: None,
             },
             Err(error) => tool_error(&call.call_id, &call.name, &error),
         })
@@ -1628,6 +1694,16 @@ impl ChatOrchestrator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .add_job(chat_id, job.job_id.clone(), TrackedJobKind::Worker);
+        // Reported even when the job is cancelled at once: the cancellation can fail, and the
+        // caller then needs the ID to follow the job.
+        self.emit_progress(
+            chat_id,
+            ChatProgress::ToolStarted {
+                call_id: call_id.to_owned(),
+                name: tool.name.clone(),
+                job_id: job.job_id.clone(),
+            },
+        );
         if cancellation_requested {
             let mut cancellation_claim =
                 CancellationClaimGuard::new(self.executions.clone(), chat_id, &job.job_id);
@@ -1665,10 +1741,10 @@ impl ChatOrchestrator {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .forget_job(chat_id, &job.job_id);
-                Ok(tool_error(call_id, &tool.name, &error.to_string()))
+                Ok(tool_error(call_id, &tool.name, &error.to_string()).of_job(&job.job_id))
             }
             Ok(Err(WorkerWaitError::Uncertain(error))) => {
-                Ok(tool_error(call_id, &tool.name, &error.to_string()))
+                Ok(tool_error(call_id, &tool.name, &error.to_string()).of_job(&job.job_id))
             }
             Ok(Ok(output)) => {
                 self.executions
@@ -1680,6 +1756,7 @@ impl ChatOrchestrator {
                     name: tool.name.clone(),
                     content: output.content,
                     is_error: output.is_error,
+                    job_id: Some(job.job_id),
                 })
             }
         }
@@ -1998,11 +2075,15 @@ impl ChatOrchestrator {
         Ok(by_name.into_values().collect())
     }
 
-    fn begin_execution(&self, chat_id: &str) -> Result<String, ChatError> {
+    fn begin_execution(
+        &self,
+        chat_id: &str,
+        progress: Option<ProgressCallback>,
+    ) -> Result<String, ChatError> {
         self.executions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin(chat_id, self.capability_issuer.as_ref())
+            .begin(chat_id, self.capability_issuer.as_ref(), progress)
     }
 
     fn ensure_not_cancelled(&self, chat_id: &str) -> Result<(), ChatError> {
@@ -2123,6 +2204,7 @@ fn same_target(offered: &RegisteredTool, current: &RegisteredTool) -> bool {
         && offered.requires_approval == current.requires_approval
         && offered.schema_revision == current.schema_revision
         && offered.input_schema == current.input_schema
+        && offered.fixed_arguments == current.fixed_arguments
 }
 
 fn tool_error(call_id: &str, name: &str, message: &str) -> ToolResult {
@@ -2131,6 +2213,7 @@ fn tool_error(call_id: &str, name: &str, message: &str) -> ToolResult {
         name: name.to_owned(),
         content: json!({"error": message}),
         is_error: true,
+        job_id: None,
     }
 }
 
@@ -2148,15 +2231,30 @@ fn decode_continuation(values: &[Value]) -> Result<ContinuationState, ChatError>
     Ok(state)
 }
 
-fn continuation_contains_call(history: &[ChatMessage], pending: &PendingApproval) -> bool {
-    history.iter().any(|message| {
-        message.role == Role::Assistant
-            && message.tool_calls.iter().any(|call| {
-                call.call_id == pending.call_id
-                    && call.name == pending.tool_name
-                    && call.arguments == pending.arguments
-            })
-    })
+/// The model's arguments of the call an approval is for. The approval holds them with the fixed
+/// arguments of the tool as offered, so the two have to agree.
+fn proposed_arguments<'a>(
+    state: &'a ContinuationState,
+    pending: &PendingApproval,
+) -> Option<&'a Value> {
+    let empty = Map::new();
+    let fixed = state
+        .offered_tools
+        .iter()
+        .find(|tool| tool.name == pending.tool_name)
+        .map_or(&empty, |tool| &tool.fixed_arguments);
+    state
+        .history
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| &message.tool_calls)
+        .find(|call| {
+            call.call_id == pending.call_id
+                && call.name == pending.tool_name
+                && input_schema::with_fixed_arguments(&call.arguments, fixed).as_ref()
+                    == Ok(&pending.arguments)
+        })
+        .map(|call| &call.arguments)
 }
 
 fn scoped_approval_key(chat_id: &str, call_id: &str, capability: &str) -> String {

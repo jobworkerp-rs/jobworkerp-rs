@@ -104,6 +104,9 @@ macOS 版は ad-hoc 署名のみで notarize していません。ブラウザ�
 ### ビルドと起動
 
 ```shell
+# submodule を取得する（cargo のビルドにも Docker の image にも要る）
+$ git submodule update --init --recursive
+
 # prepare .env file
 $ cp dot.env .env
 

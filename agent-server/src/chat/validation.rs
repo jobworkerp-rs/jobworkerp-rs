@@ -1,4 +1,7 @@
 use super::{ChatError, ChatMessage, ChatRequest, ModelOptions, RegisteredTool, Role, ToolCall};
+use crate::tool_registry::{
+    INVALID_FIXED_ARGUMENTS, INVALID_TOOL_TIMEOUT, valid_fixed_arguments, valid_tool_timeout,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -55,6 +58,21 @@ pub(super) fn validate_registered_tool(tool: &RegisteredTool) -> Result<(), Chat
     if !tool.input_schema.is_object() {
         return Err(ChatError::InvalidToolDefinition(
             "tool input schema must be a JSON object".to_owned(),
+        ));
+    }
+    if !valid_tool_timeout(tool.timeout_secs) {
+        return Err(ChatError::InvalidToolDefinition(
+            INVALID_TOOL_TIMEOUT.to_owned(),
+        ));
+    }
+    if !valid_fixed_arguments(&tool.fixed_arguments) {
+        return Err(ChatError::InvalidToolDefinition(
+            INVALID_FIXED_ARGUMENTS.to_owned(),
+        ));
+    }
+    if crate::input_schema::offers_fixed_arguments(&tool.input_schema, &tool.fixed_arguments) {
+        return Err(ChatError::InvalidToolDefinition(
+            "a fixed argument must not be offered to the model".to_owned(),
         ));
     }
     Ok(())

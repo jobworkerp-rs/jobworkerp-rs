@@ -55,6 +55,7 @@ before upgrading an existing database.
 | | MCP_ADDR | MCP server bind address | 127.0.0.1:8000 |
 | | AG_UI_ENABLED | Enable AG-UI server (all-in-one mode only) | false |
 | | AG_UI_ADDR | AG-UI server bind address | 127.0.0.1:8001 |
+| | AGENT_SERVER_ENABLED | Run Agent Server in the all-in-one process (all-in-one mode only; `true`/`1` or `false`/`0`, any other value stops startup). It reads the `AGENT_SERVER_*` settings of `agent-server/README.md`; without `AGENT_SERVER_GRPC_ENDPOINT` it connects to this process's gRPC server, sending `AUTH_TOKEN` unless `AGENT_SERVER_GRPC_AUTH_TOKEN` is set (with `AGENT_SERVER_GRPC_ENDPOINT` set, `AUTH_TOKEN` is never sent). When Agent Server or another service of the process fails, the whole process stops | false |
 | **Job Status** | JOB_STATUS_RDB_INDEXING | Enable RDB indexing for job status (allows querying) | false |
 | | JOB_STATUS_CLEANUP_INTERVAL_HOURS | Cleanup task interval (hours) | 1 |
 | | JOB_STATUS_RETENTION_HOURS | Retention period for deleted records (hours) | 24 |

@@ -688,6 +688,21 @@ pub(crate) fn encode_arguments(schema: &MethodSchema, arguments: &Value) -> Resu
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("method args_proto defines no protobuf message"))?;
+    // protobuf takes a field's name or its JSON name and keeps the last value given, so a second
+    // key for one field would silently override the first, a fixed argument included.
+    if let Some(fields) = arguments.as_object() {
+        let mut named = HashMap::new();
+        for key in fields.keys() {
+            let field = message
+                .get_field_by_json_name(key)
+                .or_else(|| message.get_field_by_name(key));
+            if let Some(field) = field
+                && let Some(other) = named.insert(field.number(), key)
+            {
+                bail!("arguments {other:?} and {key:?} set the same field");
+            }
+        }
+    }
     let json = serde_json::to_string(arguments).context("serialize tool arguments as JSON")?;
     ProtobufDescriptor::json_to_message(message, &json, false)
         .context("convert tool arguments to protobuf bytes")

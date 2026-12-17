@@ -113,6 +113,19 @@ impl InProcessJobworkerp {
         self.create_direct_worker(name, runner_id, Vec::new()).await
     }
 
+    /// A Direct-response COMMAND worker that stores its successful results, so that they can be
+    /// read later by job ID.
+    pub async fn create_command_worker_storing_results(&self, name: &str) -> Result<WorkerId> {
+        let runner_id = runner_id_by_name(&self.app, "COMMAND").await?;
+        self.app
+            .worker_app
+            .create(&WorkerData {
+                store_success: true,
+                ..direct_worker(name, runner_id, Vec::new())
+            })
+            .await
+    }
+
     /// An MCP_SERVER runner for the Streamable HTTP server at `url`, and a Direct worker of it.
     pub async fn create_mcp_server_worker(&self, name: &str, url: &str) -> Result<WorkerId> {
         // The runner's `sse` transport connects with the Streamable HTTP client.
@@ -138,13 +151,7 @@ impl InProcessJobworkerp {
     ) -> Result<WorkerId> {
         self.app
             .worker_app
-            .create(&WorkerData {
-                name: name.to_owned(),
-                runner_id: Some(runner_id),
-                runner_settings,
-                response_type: ResponseType::Direct as i32,
-                ..Default::default()
-            })
+            .create(&direct_worker(name, runner_id, runner_settings))
             .await
     }
 
@@ -155,6 +162,16 @@ impl InProcessJobworkerp {
         if let Some(worker) = self.worker.take() {
             worker.shutdown().await;
         }
+    }
+}
+
+fn direct_worker(name: &str, runner_id: RunnerId, runner_settings: Vec<u8>) -> WorkerData {
+    WorkerData {
+        name: name.to_owned(),
+        runner_id: Some(runner_id),
+        runner_settings,
+        response_type: ResponseType::Direct as i32,
+        ..Default::default()
     }
 }
 
