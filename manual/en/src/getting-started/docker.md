@@ -8,6 +8,9 @@ $ docker-compose up
 
 # Launch with scalable configuration (for production)
 $ docker-compose -f docker-compose-scalable.yml up --scale jobworkerp-worker=3
+
+# Add Agent Server in its own container (see agent-server/README.md for the tokens)
+$ docker-compose -f docker-compose-scalable.yml --profile agent up
 ```
 
 ## Building Docker Image Locally

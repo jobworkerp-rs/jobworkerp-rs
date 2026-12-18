@@ -1,6 +1,6 @@
-//! Runs a built server binary (all-in-one, grpc-front) as a child process in
-//! a temporary directory with Standalone storage, for the integration tests
-//! of the binary crates.
+//! Runs a built server binary (all-in-one, grpc-front, agent-server) as a
+//! child process in a temporary directory with Standalone storage, for
+//! integration tests.
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,13 @@ impl ServerProcess {
     /// [`Self::start`]s `binary` and waits until its gRPC port accepts
     /// connections.
     pub fn spawn(binary: &Path, envs: &[(&str, &str)]) -> Self {
-        let mut process = Self::start(binary, envs);
+        Self::spawn_listening_at(binary, "GRPC_ADDR", envs)
+    }
+
+    /// Like [`Self::spawn`], for a server that reads its listening address
+    /// from `addr_variable` (e.g. `AGENT_SERVER_ADDR`) instead of `GRPC_ADDR`.
+    pub fn spawn_listening_at(binary: &Path, addr_variable: &str, envs: &[(&str, &str)]) -> Self {
+        let mut process = Self::start_listening_at(binary, addr_variable, envs);
         process.wait_until_listening();
         process
     }
@@ -34,6 +40,10 @@ impl ServerProcess {
     /// sets `MYSQL_URL`: the binary reads SQLite settings first, and a MySQL
     /// build cannot use them.
     pub fn start(binary: &Path, envs: &[(&str, &str)]) -> Self {
+        Self::start_listening_at(binary, "GRPC_ADDR", envs)
+    }
+
+    fn start_listening_at(binary: &Path, addr_variable: &str, envs: &[(&str, &str)]) -> Self {
         let workspace = tempfile::tempdir().expect("create workspace");
         // The binaries search parent directories for a .env when there is none.
         std::fs::write(workspace.path().join(".env"), "").expect("write empty .env");
@@ -46,7 +56,7 @@ impl ServerProcess {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("STORAGE_TYPE", "Standalone")
-            .env("GRPC_ADDR", addr.to_string());
+            .env(addr_variable, addr.to_string());
         if !envs.iter().any(|(name, _)| *name == "MYSQL_URL") {
             command.env(
                 "SQLITE_URL",
@@ -143,6 +153,25 @@ impl Drop for ServerProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A binary of another workspace package, built by `cargo build` of the
+/// workspace. Only a test's own package has `CARGO_BIN_EXE_*` variables, so
+/// this looks in the profile directory, an ancestor of the test's executable
+/// (how deep depends on the cargo version's build directory layout).
+pub fn workspace_binary(name: &str) -> PathBuf {
+    let test = std::env::current_exe().expect("test executable");
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    test.ancestors()
+        .skip(1)
+        .map(|directory| directory.join(&file))
+        .find(|binary| binary.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "no {file} above {}: run `cargo build --workspace` before the tests",
+                test.display()
+            )
+        })
 }
 
 /// A port that was free when asked; the OS does not hand it out again at once.

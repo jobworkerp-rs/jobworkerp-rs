@@ -331,12 +331,15 @@ pub struct BackendError {
     cancel_chat_id: Option<String>,
     cancel_capability: Option<String>,
     kind: Option<FailureKind>,
+    /// The history up to where a started chat stopped, returned with the error.
+    history: Option<Vec<ChatMessage>>,
 }
 
 /// What a failure means to the client beyond its generic error; the two never come together.
 #[derive(Clone)]
 enum FailureKind {
-    Limit(ChatLimitFailure),
+    // Boxed to keep `BackendError` small: it is the error type of most backend calls.
+    Limit(Box<ChatLimitFailure>),
     Rejected(Rejection),
 }
 
@@ -421,6 +424,7 @@ impl fmt::Debug for BackendError {
             )
             .field("limit", &self.chat_limit().map(|failure| &failure.limit))
             .field("rejection", &self.rejection())
+            .field("history_messages", &self.history.as_ref().map(Vec::len))
             .finish()
     }
 }
@@ -432,6 +436,7 @@ impl BackendError {
             cancel_chat_id: None,
             cancel_capability: None,
             kind: None,
+            history: None,
         }
     }
 
@@ -453,10 +458,8 @@ impl BackendError {
     /// Only a resumed request which actually started and retained a job may receive this bearer.
     pub fn with_cancel_capability(message: impl Into<String>, capability: String) -> Self {
         Self {
-            message: message.into(),
-            cancel_chat_id: None,
             cancel_capability: Some(capability),
-            kind: None,
+            ..Self::new(message)
         }
     }
 
@@ -467,22 +470,35 @@ impl BackendError {
         capability: String,
     ) -> Self {
         Self {
-            message: message.into(),
             cancel_chat_id: Some(chat_id),
             cancel_capability: Some(capability),
-            kind: None,
+            ..Self::new(message)
         }
     }
 
     /// Marks the failure as one of the chat's limits, so the client gets a distinct code.
     pub fn with_chat_limit(mut self, chat_id: String, limit: ChatLimit) -> Self {
-        self.kind = Some(FailureKind::Limit(ChatLimitFailure { chat_id, limit }));
+        self.kind = Some(FailureKind::Limit(Box::new(ChatLimitFailure {
+            chat_id,
+            limit,
+        })));
         self
+    }
+
+    /// Returns the history up to where the chat stopped along with the error, so that the client
+    /// can answer the calls left without a result and send it again as a new chat.
+    pub fn with_history(mut self, history: Vec<ChatMessage>) -> Self {
+        self.history = Some(history);
+        self
+    }
+
+    pub fn history(&self) -> Option<&[ChatMessage]> {
+        self.history.as_deref()
     }
 
     pub fn chat_limit(&self) -> Option<&ChatLimitFailure> {
         match &self.kind {
-            Some(FailureKind::Limit(failure)) => Some(failure),
+            Some(FailureKind::Limit(failure)) => Some(failure.as_ref()),
             _ => None,
         }
     }
@@ -770,6 +786,10 @@ pub enum ChatStreamEvent {
     ApprovalRequired {
         pending_calls: Vec<PendingCall>,
         resume_capability: String,
+        /// The history up to the pending call, as `ChatResponse.messages`. The pending call and
+        /// the calls after it in the same response have no result yet.
+        #[serde(default)]
+        messages: Vec<ChatMessage>,
     },
     Completed {
         response: Option<ChatResponse>,
@@ -781,6 +801,10 @@ pub enum ChatStreamEvent {
         /// `unfinishedCalls` is in the 504 body.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unfinished_calls: Option<Vec<UnfinishedCall>>,
+        /// The history up to where a started chat stopped; calls whose result did not arrive have
+        /// none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages: Option<Vec<ChatMessage>>,
     },
 }
 
@@ -790,6 +814,7 @@ impl ChatStreamEvent {
             code: code.to_owned(),
             message: message.to_owned(),
             unfinished_calls: None,
+            messages: None,
         }
     }
 
@@ -799,6 +824,30 @@ impl ChatStreamEvent {
             code: code.to_owned(),
             message: message.to_owned(),
             unfinished_calls: limit.unfinished_calls().map(<[UnfinishedCall]>::to_vec),
+            messages: None,
+        }
+    }
+
+    /// The terminal event of a chat that stopped with `error`: its limit or a generic failure,
+    /// with the history up to where it stopped.
+    pub fn stopped(error: BackendError) -> Self {
+        let (code, message, unfinished_calls) = match error.chat_limit() {
+            Some(failure) => {
+                let (code, message) = failure.limit.code_and_message();
+                let unfinished_calls = failure.limit.unfinished_calls().map(<[_]>::to_vec);
+                (code, message, unfinished_calls)
+            }
+            None => (
+                "orchestration_failed",
+                "the Agent Server could not complete the chat",
+                None,
+            ),
+        };
+        Self::Error {
+            code: code.to_owned(),
+            message: message.to_owned(),
+            unfinished_calls,
+            messages: error.history,
         }
     }
 
@@ -978,50 +1027,77 @@ async fn start_chat(
     };
     match state.backend.start_chat(request).await {
         Ok(response) => security::no_store(Json(response).into_response()),
-        Err(error) => {
-            if let Some(failure) = error.chat_limit() {
-                return limit_response(failure, error.cancel_capability());
-            }
-            if let (Some(chat_id), Some(capability)) =
-                (error.cancel_chat_id(), error.cancel_capability())
-                && valid_capability(chat_id)
-                && valid_capability(capability)
-            {
-                return security::no_store(
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        Json(serde_json::json!({
-                            "error": {
-                                "code": "backend_error",
-                                "message": "the Agent Server backend could not complete the request"
-                            },
-                            "chatId": chat_id,
-                            "cancelCapability": capability,
-                        })),
-                    )
-                        .into_response(),
-                );
-            }
-            ApiError::backend().into_response()
-        }
+        Err(error) => chat_failure(&error),
     }
 }
 
-/// A limit gets its own code instead of the generic error. The cancel capability is included
-/// only while the chat still owns a job the caller may need to cancel.
-fn limit_response(failure: &ChatLimitFailure, cancel_capability: Option<&str>) -> Response {
-    let (code, message) = failure.limit.code_and_message();
-    let mut body = serde_json::json!({
-        "error": {"code": code, "message": message},
-        "chatId": failure.chat_id,
-    });
-    if let Some(unfinished_calls) = failure.limit.unfinished_calls() {
-        body["unfinishedCalls"] = serde_json::json!(unfinished_calls);
-    }
-    if let Some(capability) = cancel_capability.filter(|value| valid_capability(value)) {
-        body["cancelCapability"] = Value::from(capability);
-    }
-    security::no_store((failure.limit.status(), Json(body)).into_response())
+/// The response for a failed chat or resume: its limit or the generic error, without the backend's
+/// error text. It adds the cancellation context the backend allows (a chat still owning a job;
+/// a restored resume's new capability, which the caller has not seen) and the history up to where
+/// the chat stopped. A limit's cancel capability is included only while the chat still owns a job.
+fn chat_failure(error: &BackendError) -> Response {
+    let capability = error
+        .cancel_capability()
+        .filter(|value| valid_capability(value));
+    let (status, body) = match error.chat_limit() {
+        Some(failure) => {
+            let (code, message) = failure.limit.code_and_message();
+            (
+                failure.limit.status(),
+                ChatFailureBody {
+                    error: ErrorBody {
+                        code,
+                        message: Cow::Borrowed(message),
+                    },
+                    chat_id: Some(&failure.chat_id),
+                    unfinished_calls: failure.limit.unfinished_calls(),
+                    cancel_capability: capability,
+                    messages: error.history(),
+                },
+            )
+        }
+        None => {
+            let (chat_id, cancel_capability) = match (error.cancel_chat_id(), capability) {
+                (Some(chat_id), Some(capability)) if valid_capability(chat_id) => {
+                    (Some(chat_id), Some(capability))
+                }
+                (None, capability) => (None, capability),
+                _ => (None, None),
+            };
+            let ApiError {
+                status,
+                code,
+                message,
+            } = ApiError::backend();
+            (
+                status,
+                ChatFailureBody {
+                    error: ErrorBody { code, message },
+                    chat_id,
+                    unfinished_calls: None,
+                    cancel_capability,
+                    messages: error.history(),
+                },
+            )
+        }
+    };
+    security::no_store((status, Json(body)).into_response())
+}
+
+/// Serialized straight from the failure, without an intermediate JSON tree: the history can be
+/// as large as the request body.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatFailureBody<'a> {
+    error: ErrorBody,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unfinished_calls: Option<&'a [UnfinishedCall]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancel_capability: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages: Option<&'a [ChatMessage]>,
 }
 
 /// The client gets only a generic error; the reason goes to the log. `BackendError` displays only
@@ -1099,7 +1175,7 @@ async fn resume_chat(
     };
     match state.backend.resume_chat(chat_id, request).await {
         Ok(response) => security::no_store(Json(response).into_response()),
-        Err(error) => resume_failure(&error),
+        Err(error) => chat_failure(&error),
     }
 }
 
@@ -1114,7 +1190,7 @@ async fn resume_chat_stream(
     };
     match state.backend.resume_chat_stream(chat_id, request).await {
         Ok(stream) => chat_stream_response("resume_chat_stream", stream),
-        Err(error) => resume_failure(&error),
+        Err(error) => chat_failure(&error),
     }
 }
 
@@ -1134,32 +1210,6 @@ fn resume_request(
         ));
     }
     Ok(request)
-}
-
-fn resume_failure(error: &BackendError) -> Response {
-    if let Some(failure) = error.chat_limit() {
-        return limit_response(failure, error.cancel_capability());
-    }
-    if let Some(capability) = error
-        .cancel_capability()
-        .filter(|value| valid_capability(value))
-    {
-        // This bearer is returned only when a valid resume claimed its stored proposal,
-        // started a job, and failed to cancel that job. Never reveal backend error text.
-        let response = (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({
-                "error": {
-                    "code": "backend_error",
-                    "message": "the Agent Server backend could not complete the request"
-                },
-                "cancelCapability": capability,
-            })),
-        )
-            .into_response();
-        return security::no_store(response);
-    }
-    ApiError::backend().into_response()
 }
 
 async fn cancel_chat(

@@ -35,6 +35,32 @@ services:
       - "${DOCKER_SOCKET_GID:?Set DOCKER_SOCKET_GID to the numeric group ID of /var/run/docker.sock}"
     user: jobworkerp
     restart: on-failure
+  # Agent Server in its own container (agent-server/README.md), started only
+  # with `--profile agent`. Set AGENT_SERVER_CHAT_TOKEN and
+  # AGENT_SERVER_ADMIN_TOKEN (two different random values) in the shell or .env.
+  jobworkerp-agent-server:
+    image: ghcr.io/jobworkerp-rs/agent-server:latest
+    platform: linux/amd64
+    profiles:
+      - agent
+    environment:
+      AGENT_SERVER_GRPC_ENDPOINT: http://jobworkerp-grpc:9000
+      AGENT_SERVER_AUTH_MODE: external
+      AGENT_SERVER_CHAT_TOKEN:
+      AGENT_SERVER_ADMIN_TOKEN:
+      AGENT_SERVER_ALLOWED_HOSTS: localhost,127.0.0.1
+      AGENT_SERVER_ALLOWED_ORIGINS: http://localhost:8181
+      # Pending approvals are kept in Redis.
+      STORAGE_TYPE: Scalable
+      REDIS_URL: redis://redis:6379
+    volumes:
+      - agent-server-data:/home/jobworkerp/data
+    ports:
+      - 127.0.0.1:8181:8181
+    depends_on:
+      - jobworkerp-grpc
+      - redis
+    restart: on-failure
   redis:
     hostname: 127.0.0.1
     image: redis:8
@@ -58,3 +84,4 @@ services:
 
 volumes:
   mysql-volume:
+  agent-server-data:

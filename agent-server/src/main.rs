@@ -8,6 +8,7 @@ use command_utils::util::tracing::{
 
 #[tokio::main]
 async fn main() {
+    jobworkerp_base::exit_if_version_requested!();
     // Without LOG_* variables this logs to stdout only, so the server never writes files itself.
     if let Err(error) = tracing_init(load_tracing_config_from_env().unwrap_or_default()).await {
         // No logger exists yet, so this is the only place that can report the failure.

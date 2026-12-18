@@ -19,8 +19,8 @@ use tokio::time::{Instant as TokioInstant, timeout_at};
 
 mod validation;
 use validation::{
-    sanitize_history, validate_exact_arguments, validate_model_parameters, validate_model_request,
-    validate_registered_tool, validate_tool_call_list,
+    sanitize_history, validate_call_id, validate_exact_arguments, validate_model_parameters,
+    validate_model_request, validate_registered_tool, validate_tool_call_list,
 };
 
 const RESERVED_TOOL_NAMES: [&str; 3] = ["list_skills", "search_skills", "activate_skill"];
@@ -520,6 +520,47 @@ pub struct UnfinishedToolCall {
     pub call_id: String,
     pub name: String,
     pub job_id: String,
+}
+
+/// A chat that stopped with an error. Once the chat has started, the error carries the history
+/// up to that point: the request's history and every message added since, the server's
+/// instruction included. A client keeping the conversation can then answer the calls left without
+/// a result and go on, instead of losing what the chat did. Errors before the chat starts (a
+/// refused request, an approval that cannot be claimed) carry none.
+#[derive(Debug)]
+pub struct ChatFailure {
+    pub error: ChatError,
+    pub history: Option<Vec<ChatMessage>>,
+}
+
+impl ChatFailure {
+    fn stopped(error: ChatError, history: Vec<ChatMessage>) -> Self {
+        Self {
+            error,
+            history: Some(history),
+        }
+    }
+}
+
+impl From<ChatError> for ChatFailure {
+    fn from(error: ChatError) -> Self {
+        Self {
+            error,
+            history: None,
+        }
+    }
+}
+
+impl std::fmt::Display for ChatFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ChatFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 /// Produces bearer capabilities. Production uses OS randomness; deterministic issuers are useful
@@ -1089,7 +1130,7 @@ impl ChatOrchestrator {
             .progress(chat_id)
     }
 
-    pub async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, ChatError> {
+    pub async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, ChatFailure> {
         self.run_chat(request, None).await
     }
 
@@ -1100,7 +1141,7 @@ impl ChatOrchestrator {
         &self,
         request: ChatRequest,
         progress: ProgressCallback,
-    ) -> Result<ChatResponse, ChatError> {
+    ) -> Result<ChatResponse, ChatFailure> {
         self.run_chat(request, Some(progress)).await
     }
 
@@ -1108,7 +1149,7 @@ impl ChatOrchestrator {
         &self,
         request: ChatRequest,
         progress: Option<ProgressCallback>,
-    ) -> Result<ChatResponse, ChatError> {
+    ) -> Result<ChatResponse, ChatFailure> {
         self.validate_chat_id(&request.chat_id)?;
         validate_model_request(&request)?;
         self.validate_configuration()?;
@@ -1120,7 +1161,7 @@ impl ChatOrchestrator {
 
     /// Resume exactly one server-stored proposal. No client-provided arguments or target are
     /// accepted; the pending state is claimed before current registry checks or execution.
-    pub async fn resume(&self, request: ResumeRequest) -> Result<ChatResponse, ChatError> {
+    pub async fn resume(&self, request: ResumeRequest) -> Result<ChatResponse, ChatFailure> {
         self.run_resume(request, None).await
     }
 
@@ -1129,7 +1170,7 @@ impl ChatOrchestrator {
         &self,
         request: ResumeRequest,
         progress: ProgressCallback,
-    ) -> Result<ChatResponse, ChatError> {
+    ) -> Result<ChatResponse, ChatFailure> {
         self.run_resume(request, Some(progress)).await
     }
 
@@ -1137,11 +1178,11 @@ impl ChatOrchestrator {
         &self,
         request: ResumeRequest,
         progress: Option<ProgressCallback>,
-    ) -> Result<ChatResponse, ChatError> {
+    ) -> Result<ChatResponse, ChatFailure> {
         self.validate_chat_id(&request.chat_id)?;
-        self.validate_call_id(&request.call_id)?;
+        validate_call_id(&request.call_id)?;
         if request.capability.is_empty() || request.capability.len() > 128 {
-            return Err(ChatError::ApprovalNotFound);
+            return Err(ChatError::ApprovalNotFound.into());
         }
         self.validate_configuration()?;
         let cancel_capability = self.begin_execution(&request.chat_id, progress)?;
@@ -1257,7 +1298,7 @@ impl ChatOrchestrator {
         &self,
         request: ChatRequest,
         cancel_capability: String,
-    ) -> Result<ChatResponse, ChatError> {
+    ) -> Result<ChatResponse, ChatFailure> {
         let ChatRequest {
             chat_id,
             llm_worker_id,
@@ -1266,7 +1307,7 @@ impl ChatOrchestrator {
         } = request;
         let sanitized = sanitize_history(request_history)?;
         if sanitized.is_empty() {
-            return Err(ChatError::EmptyHistory);
+            return Err(ChatError::EmptyHistory.into());
         }
         let mut history = Vec::with_capacity(sanitized.len() + 1);
         history.push(ChatMessage::new(
@@ -1274,22 +1315,41 @@ impl ChatOrchestrator {
             Value::String(AGENT_SERVER_INSTRUCTION.to_owned()),
         ));
         history.extend(sanitized);
-        let state = ContinuationState::new(llm_worker_id, options, history);
-        self.run_loop(
-            chat_id,
-            state,
-            cancel_capability,
-            TokioInstant::now() + self.config.max_elapsed,
-        )
-        .await
+        let mut state = ContinuationState::new(llm_worker_id, options, history);
+        let deadline = TokioInstant::now() + self.config.max_elapsed;
+        self.run_loop(&chat_id, &mut state, &cancel_capability, deadline)
+            .await
+            .map_err(|error| ChatFailure::stopped(error, state.history))
     }
 
     async fn resume_claimed(
         &self,
         request: ResumeRequest,
         cancel_capability: String,
-    ) -> Result<ChatResponse, ChatError> {
+    ) -> Result<ChatResponse, ChatFailure> {
         let deadline = TokioInstant::now() + self.config.max_elapsed;
+        let (mut state, pending, approved_tool) = self.claim_resume(&request, deadline).await?;
+        // From here the chat goes on, so a failure carries its history.
+        self.accept_resume(&request.chat_id, &state);
+        self.continue_resume(
+            &request.chat_id,
+            &mut state,
+            pending,
+            approved_tool,
+            &cancel_capability,
+            deadline,
+        )
+        .await
+        .map_err(|error| ChatFailure::stopped(error, state.history))
+    }
+
+    /// Claims the approval and checks that it can still be resumed. Returns the chat's state, the
+    /// claimed approval, and the tool to run when the call was approved.
+    async fn claim_resume(
+        &self,
+        request: &ResumeRequest,
+        deadline: TokioInstant,
+    ) -> Result<(ContinuationState, PendingApproval, Option<RegisteredTool>), ChatError> {
         let pending = self
             .claim_approval(
                 &request.chat_id,
@@ -1301,77 +1361,80 @@ impl ChatOrchestrator {
         if pending.chat_id != request.chat_id || pending.call_id != request.call_id {
             return Err(ChatError::ApprovalNotFound);
         }
-        let mut state = decode_continuation(&pending.continuation_history)?;
+        let state = decode_continuation(&pending.continuation_history)?;
         let model_arguments =
             proposed_arguments(&state, &pending).ok_or(ChatError::InvalidContinuation)?;
-        if request.approve {
-            let tool =
-                match timeout_at(deadline, self.registry.current_tool(&pending.tool_name)).await {
-                    Err(_) => return Err(ChatError::time_limit_reached()),
-                    Ok(Err(_)) | Ok(Ok(None)) => return Err(ChatError::StaleApproval),
-                    Ok(Ok(Some(tool))) => tool,
-                };
-            let offered = state
-                .offered_tools
-                .iter()
-                .find(|offered| offered.name == pending.tool_name)
-                .ok_or(ChatError::StaleApproval)?;
-            if tool.worker_id != pending.worker_id
-                || tool.method != pending.method
-                || !same_target(offered, &tool)
-                || input_schema::validate_arguments(model_arguments, &offered.input_schema).is_err()
-            {
-                return Err(ChatError::StaleApproval);
-            }
-            input_schema::validate_arguments(model_arguments, &tool.input_schema)
-                .map_err(|_| ChatError::StaleApproval)?;
-            self.accept_resume(&request.chat_id, &state);
-            let result = self
-                .execute_worker(
-                    &request.chat_id,
+        if !request.approve {
+            return Ok((state, pending, None));
+        }
+        let tool = match timeout_at(deadline, self.registry.current_tool(&pending.tool_name)).await
+        {
+            Err(_) => return Err(ChatError::time_limit_reached()),
+            Ok(Err(_)) | Ok(Ok(None)) => return Err(ChatError::StaleApproval),
+            Ok(Ok(Some(tool))) => tool,
+        };
+        let offered = state
+            .offered_tools
+            .iter()
+            .find(|offered| offered.name == pending.tool_name)
+            .ok_or(ChatError::StaleApproval)?;
+        if tool.worker_id != pending.worker_id
+            || tool.method != pending.method
+            || !same_target(offered, &tool)
+            || input_schema::validate_arguments(model_arguments, &offered.input_schema).is_err()
+        {
+            return Err(ChatError::StaleApproval);
+        }
+        input_schema::validate_arguments(model_arguments, &tool.input_schema)
+            .map_err(|_| ChatError::StaleApproval)?;
+        Ok((state, pending, Some(tool)))
+    }
+
+    /// Runs or rejects the claimed call, then the rest of its model turn, then further turns.
+    async fn continue_resume(
+        &self,
+        chat_id: &str,
+        state: &mut ContinuationState,
+        pending: PendingApproval,
+        approved_tool: Option<RegisteredTool>,
+        cancel_capability: &str,
+        deadline: TokioInstant,
+    ) -> Result<ChatResponse, ChatError> {
+        let result = match approved_tool {
+            Some(tool) => {
+                self.execute_worker(
+                    chat_id,
                     &pending.call_id,
                     &tool,
                     pending.arguments,
                     deadline,
                     true,
                 )
-                .await?;
-            self.append_result(&request.chat_id, &mut state, result)?;
-        } else {
-            self.accept_resume(&request.chat_id, &state);
-            self.append_result(
-                &request.chat_id,
-                &mut state,
-                tool_error(
-                    &pending.call_id,
-                    &pending.tool_name,
-                    "approval was rejected",
-                ),
-            )?;
-        }
+                .await?
+            }
+            None => tool_error(
+                &pending.call_id,
+                &pending.tool_name,
+                "approval was rejected",
+            ),
+        };
+        self.append_result(chat_id, state, result)?;
 
         let skill_snapshot = self.skills.snapshot();
         let tail = std::mem::take(&mut state.remaining_calls);
         let offered = state.offered_tools.clone();
         if let Some(pending) = self
-            .process_tool_calls(
-                &request.chat_id,
-                &mut state,
-                &tail,
-                &offered,
-                &skill_snapshot,
-                deadline,
-            )
+            .process_tool_calls(chat_id, state, &tail, &offered, &skill_snapshot, deadline)
             .await?
         {
             return Ok(self.approval_response(
-                request.chat_id,
-                state.history,
-                cancel_capability,
+                chat_id.to_owned(),
+                std::mem::take(&mut state.history),
+                cancel_capability.to_owned(),
                 pending,
             ));
         }
-        self.run_loop(request.chat_id, state, cancel_capability, deadline)
+        self.run_loop(chat_id, state, cancel_capability, deadline)
             .await
     }
 
@@ -1384,17 +1447,19 @@ impl ChatOrchestrator {
         );
     }
 
+    /// Runs model turns until the chat completes or stops for approval. On an error, `state`
+    /// keeps the history up to that point for the caller to return.
     async fn run_loop(
         &self,
-        chat_id: String,
-        mut state: ContinuationState,
-        cancel_capability: String,
+        chat_id: &str,
+        state: &mut ContinuationState,
+        cancel_capability: &str,
         deadline: TokioInstant,
     ) -> Result<ChatResponse, ChatError> {
         // The turn limit counts the whole chat, but progress numbers the turns of this execution.
         let first_turn = state.turns;
         loop {
-            self.ensure_not_cancelled(&chat_id)?;
+            self.ensure_not_cancelled(chat_id)?;
             if state.turns >= self.config.max_model_turns {
                 return Err(ChatError::TurnLimitExceeded);
             }
@@ -1405,7 +1470,7 @@ impl ChatOrchestrator {
             let observer = Arc::new(ChatModelJobObserver::new(
                 self.executions.clone(),
                 self.model.clone(),
-                &chat_id,
+                chat_id,
                 self.config.max_elapsed,
             ));
             let invocation = ModelInvocation {
@@ -1416,7 +1481,7 @@ impl ChatOrchestrator {
                 is_auto_calling: false,
                 function_set_name: None,
             };
-            let invocation = if let Some(progress_callback) = self.progress_callback(&chat_id) {
+            let invocation = if let Some(progress_callback) = self.progress_callback(chat_id) {
                 let turn = state.turns - first_turn;
                 let text_delta_callback: ModelTextDeltaCallback = Arc::new(move |text| {
                     progress_callback(ChatProgress::TextDelta {
@@ -1441,30 +1506,31 @@ impl ChatOrchestrator {
             });
             let response = match response {
                 Err(Some((job_id, kind))) => {
-                    return Err(self
-                        .cancel_after_wait_timeout(&chat_id, &job_id, kind)
-                        .await);
+                    return Err(self.cancel_after_wait_timeout(chat_id, &job_id, kind).await);
                 }
                 Err(None) => return Err(ChatError::time_limit_reached()),
                 Ok(Err(error)) => {
                     if let Some(error) = observer.take_cancellation_error() {
                         return Err(ChatError::Cancellation(error));
                     }
-                    self.ensure_not_cancelled(&chat_id)?;
+                    self.ensure_not_cancelled(chat_id)?;
                     if let Some(job_id) = observer.observed_job_id()
                         && let Some(cleanup_error) = self
-                            .cancel_after_model_invocation_failure(&chat_id, &job_id)
+                            .cancel_after_model_invocation_failure(chat_id, &job_id)
                             .await
                     {
                         return Err(cleanup_error);
                     }
-                    self.ensure_not_cancelled(&chat_id)?;
+                    self.ensure_not_cancelled(chat_id)?;
                     return Err(ChatError::Model(error));
                 }
                 Ok(Ok(response)) => response,
             };
-            self.ensure_not_cancelled(&chat_id)?;
-            self.add_output_bytes(&mut state, &response)?;
+            self.ensure_not_cancelled(chat_id)?;
+            self.add_output_bytes(state, &response)?;
+            // Before the turn joins the history: a failed chat returns its history, and a client
+            // cannot send back one holding tool calls the HTTP API refuses.
+            validate_tool_call_list(&response.tool_calls)?;
             state.turns = state.turns.saturating_add(1);
             state.history.push(ChatMessage {
                 role: Role::Assistant,
@@ -1475,19 +1541,18 @@ impl ChatOrchestrator {
             });
             if response.tool_calls.is_empty() {
                 return Ok(ChatResponse {
-                    chat_id,
+                    chat_id: chat_id.to_owned(),
                     status: ChatStatus::Completed,
-                    history: state.history,
-                    cancel_capability,
+                    history: std::mem::take(&mut state.history),
+                    cancel_capability: cancel_capability.to_owned(),
                     pending_approval: None,
                 });
             }
-            validate_tool_call_list(&response.tool_calls)?;
             state.offered_tools = offered_tools.clone();
             if let Some(pending) = self
                 .process_tool_calls(
-                    &chat_id,
-                    &mut state,
+                    chat_id,
+                    state,
                     &response.tool_calls,
                     &offered_tools,
                     &skill_snapshot,
@@ -1496,9 +1561,9 @@ impl ChatOrchestrator {
                 .await?
             {
                 return Ok(self.approval_response(
-                    chat_id,
-                    state.history,
-                    cancel_capability,
+                    chat_id.to_owned(),
+                    std::mem::take(&mut state.history),
+                    cancel_capability.to_owned(),
                     pending,
                 ));
             }
@@ -2102,14 +2167,6 @@ impl ChatOrchestrator {
     fn validate_chat_id(&self, chat_id: &str) -> Result<(), ChatError> {
         if chat_id.is_empty() || chat_id.len() > 128 {
             Err(ChatError::InvalidChatId)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn validate_call_id(&self, call_id: &str) -> Result<(), ChatError> {
-        if call_id.is_empty() || call_id.len() > 128 {
-            Err(ChatError::InvalidCallId)
         } else {
             Ok(())
         }

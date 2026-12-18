@@ -534,6 +534,106 @@ mod omlx_real {
 
     const PROMPT: &str = "What is 1+1? Answer with a single number.";
 
+    /// The history Agent Server sends after a client answered the calls of a chat that stopped
+    /// (an approval that expired, a time limit): tool results with nothing after them, or
+    /// followed directly by a user message with no assistant answer between. Chat templates that
+    /// require the roles to alternate may refuse the second.
+    fn answered_tool_call_args(follow_up: Option<&str>) -> LlmChatArgs {
+        use jobworkerp_runner::jobworkerp::runner::llm::llm_chat_args::FunctionOptions;
+        use message_content::{ToolCall, ToolCalls, ToolResult, ToolResults};
+        let message = |role: ChatRole, content: message_content::Content| ChatMessage {
+            role: role as i32,
+            body: Some(ChatMessageBody::Content(MessageContent {
+                content: Some(content),
+            })),
+        };
+        let mut messages = vec![
+            message(
+                ChatRole::User,
+                message_content::Content::Text("Check the disk usage of host-a.".to_string()),
+            ),
+            message(
+                ChatRole::Assistant,
+                message_content::Content::ToolCalls(ToolCalls {
+                    calls: vec![ToolCall {
+                        call_id: "call-1".to_string(),
+                        fn_name: "check_disk".to_string(),
+                        fn_arguments: r#"{"host":"host-a"}"#.to_string(),
+                    }],
+                }),
+            ),
+            message(
+                ChatRole::Tool,
+                message_content::Content::ToolResults(ToolResults {
+                    results: vec![ToolResult {
+                        call_id: "call-1".to_string(),
+                        fn_name: "check_disk".to_string(),
+                        content: r#"{"error":"the approval expired; the call did not run"}"#
+                            .to_string(),
+                        is_error: true,
+                    }],
+                }),
+            ),
+        ];
+        if let Some(text) = follow_up {
+            messages.push(message(
+                ChatRole::User,
+                message_content::Content::Text(text.to_string()),
+            ));
+        }
+        LlmChatArgs {
+            messages,
+            options: Some(LlmOptions {
+                max_tokens: Some(400),
+                ..Default::default()
+            }),
+            function_options: Some(FunctionOptions {
+                use_function_calling: true,
+                is_auto_calling: Some(false),
+                client_tools_json: Some(
+                    serde_json::json!([{
+                        "type": "function",
+                        "function": {
+                            "name": "check_disk",
+                            "description": "Report the disk usage of a host.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"host": {"type": "string"}},
+                                "required": ["host"]
+                            }
+                        }
+                    }])
+                    .to_string(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real omlx server (OMLX_TEST_BASE_URL / OMLX_TEST_MODEL)"]
+    fn omlx_real_accepts_answered_tool_calls_with_or_without_a_following_user_message() -> Result<()>
+    {
+        TEST_RUNTIME.block_on(async {
+            let Some(t) = target() else { return Ok(()) };
+            let mut runner = genai_runner(
+                format!("omlx::{}", t.model),
+                &t.base_url,
+                CancellationToken::new(),
+            )
+            .await?;
+            for follow_up in [None, Some("Never mind. Check host-b instead.")] {
+                let args = answered_tool_call_args(follow_up);
+                let (content, _) = run_chat(&mut runner, &args).await?;
+                println!("follow_up={follow_up:?}: content={content:?}");
+                let (content, _) = run_chat_stream(&mut runner, &args).await?;
+                println!("follow_up={follow_up:?} stream: content={content:?}");
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     #[ignore = "requires a real omlx server (OMLX_TEST_BASE_URL / OMLX_TEST_MODEL)"]
     fn omlx_real_default_keeps_reasoning() -> Result<()> {

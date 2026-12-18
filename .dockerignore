@@ -49,6 +49,7 @@ target/release/*
 !target/release/all-in-one
 !target/release/grpc-front
 !target/release/mcp-http
+!target/release/agent-server
 # A local install would overwrite the one made inside the image.
 admin-ui/node_modules
 admin-ui/dist

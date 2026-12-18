@@ -80,7 +80,7 @@ SQLite 版 (スタンドアロン構成) です。MySQL を使う場合は `--fe
 
 PLUGIN runner が plugin を `dlopen` で読み込むため、Linux 版はシステムの glibc を動的リンクしています。plugin は同じか古い glibc の環境でビルドしてください。古いディストリビューションではコンテナイメージを使うか、ソースからビルドしてください。
 
-各アーカイブには、バイナリ (`all-in-one`, `worker`, `grpc-front`, `mcp-http`, `mcp-stdio`, `ag-ui-http`, `ag-ui-http-async`)、`LICENSE-MIT`、`LICENSE-APACHE`、`THIRD-PARTY-LICENSES.txt`、README、設定例の `dot.env` が入っています。同じ Release の `SHA256SUMS` でダウンロードを検証し、必要に応じて GitHub CLI でビルドの provenance も検証できます。
+各アーカイブには、バイナリ (`all-in-one`, `worker`, `grpc-front`, `mcp-http`, `mcp-stdio`, `ag-ui-http`, `ag-ui-http-async`, `agent-server`)、`LICENSE-MIT`、`LICENSE-APACHE`、`THIRD-PARTY-LICENSES.txt`、README、設定例の `dot.env` が入っています。同じ Release の `SHA256SUMS` でダウンロードを検証し、必要に応じて GitHub CLI でビルドの provenance も検証できます。
 
 ```text
 sha256sum --ignore-missing -c SHA256SUMS
@@ -135,6 +135,9 @@ $ docker-compose up
 
 # スケーラブル構成で起動（本番環境向け）
 $ docker-compose -f docker-compose-scalable.yml up --scale worker=3
+
+# Agent Server を別のコンテナで加える（token の設定は agent-server/README.md を参照）
+$ docker-compose -f docker-compose-scalable.yml --profile agent up
 ```
 
 ### ローカルでのDockerイメージビルド

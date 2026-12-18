@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use app::app::plugin_install::PluginInstallContext;
 use app::module::AppModule;
 use app::module::test::create_plugin_install_test_app;
@@ -19,7 +19,7 @@ use jobworkerp_runner::jobworkerp::runner::llm::llm_runner_settings::{
 };
 use prost::Message;
 use proto::jobworkerp::data::{
-    ResponseType, RunnerId, RunnerType, StorageType, WorkerData, WorkerId,
+    JobId, JobResult, ResponseType, RunnerId, RunnerType, StorageType, WorkerData, WorkerId,
 };
 
 use crate::{TestWorkerHandle, runner_id_by_name, start_test_worker};
@@ -152,6 +152,33 @@ impl InProcessJobworkerp {
         self.app
             .worker_app
             .create(&direct_worker(name, runner_id, runner_settings))
+            .await
+    }
+
+    /// The stored result of a job, once its worker has stored it (`store_success` /
+    /// `store_failure`), within `timeout`.
+    pub async fn wait_for_stored_result(
+        &self,
+        job_id: i64,
+        timeout: Duration,
+    ) -> Result<JobResult> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(result) = self.stored_results(job_id).await?.into_iter().next() {
+                    return Ok(result);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("the job result was not stored")?
+    }
+
+    /// The results stored so far for a job.
+    pub async fn stored_results(&self, job_id: i64) -> Result<Vec<JobResult>> {
+        self.app
+            .job_result_app
+            .find_job_result_list_by_job_id(&JobId { value: job_id })
             .await
     }
 

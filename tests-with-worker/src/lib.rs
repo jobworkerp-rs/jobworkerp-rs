@@ -17,6 +17,7 @@ use worker_app::worker::dispatcher::JobDispatcher;
 pub mod jobworkerp_server;
 pub mod mock_llm_provider;
 pub mod mock_mcp_server;
+pub mod sse;
 
 /// The id of the runner named `name`, which must be registered.
 pub async fn runner_id_by_name(

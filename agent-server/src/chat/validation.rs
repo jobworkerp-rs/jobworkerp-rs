@@ -78,12 +78,20 @@ pub(super) fn validate_registered_tool(tool: &RegisteredTool) -> Result<(), Chat
     Ok(())
 }
 
+/// Rejects a blank ID too: the HTTP API refuses one in a history, so a turn holding it would
+/// leave a history the client cannot send back.
+pub(super) fn validate_call_id(call_id: &str) -> Result<(), ChatError> {
+    if call_id.trim().is_empty() || call_id.len() > 128 {
+        Err(ChatError::InvalidCallId)
+    } else {
+        Ok(())
+    }
+}
+
 pub(super) fn validate_tool_call_list(calls: &[ToolCall]) -> Result<(), ChatError> {
     let mut ids = HashSet::new();
     for call in calls {
-        if call.call_id.is_empty() || call.call_id.len() > 128 {
-            return Err(ChatError::InvalidCallId);
-        }
+        validate_call_id(&call.call_id)?;
         if call.name.trim().is_empty() {
             return Err(ChatError::InvalidModelToolCalls(
                 "tool name must be non-empty".to_owned(),

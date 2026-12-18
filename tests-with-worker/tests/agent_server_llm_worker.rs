@@ -11,13 +11,14 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use infra_utils::infra::test::TEST_RUNTIME;
-use proto::jobworkerp::data::{JobId, ResultStatus};
+use proto::jobworkerp::data::ResultStatus;
 use serde_json::{Value, json};
 use tests_with_worker::jobworkerp_server::InProcessJobworkerp;
 use tests_with_worker::mock_llm_provider::{
     MOCK_GENAI_MODEL, MockLlmProvider, ScriptedReply, ScriptedToolCall,
 };
 use tests_with_worker::mock_mcp_server::{MockMcpServer, MockTool, ToolBehavior};
+use tests_with_worker::sse::sse_events;
 use tower::ServiceExt;
 
 const HOST: &str = "127.0.0.1:8181";
@@ -195,21 +196,6 @@ fn approval_of(pending: &Value) -> Value {
             "decision": "approve"
         }]
     })
-}
-
-/// `(event name, event payload)` for each SSE frame.
-fn sse_events(body: &[u8]) -> Vec<(String, Value)> {
-    String::from_utf8_lossy(body)
-        .split("\n\n")
-        .filter_map(|frame| {
-            let name = frame
-                .lines()
-                .find_map(|line| line.strip_prefix("event: "))?;
-            let data = frame.lines().find_map(|line| line.strip_prefix("data: "))?;
-            let envelope: Value = serde_json::from_str(data).ok()?;
-            Some((name.to_owned(), envelope["event"].clone()))
-        })
-        .collect()
 }
 
 fn last_assistant_text(response: &Value) -> Option<&str> {
@@ -951,24 +937,10 @@ fn a_tool_job_is_reported_before_its_result_and_its_stored_result_is_found_by_th
         );
 
         // The worker stores its results, so the job's result can be read by the reported ID.
-        let stored = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let results = harness
-                    .jobworkerp
-                    .app
-                    .job_result_app
-                    .find_job_result_list_by_job_id(&JobId {
-                        value: job_id_value,
-                    })
-                    .await?;
-                if let Some(result) = results.into_iter().next() {
-                    return anyhow::Ok(result);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .context("the job result was not stored")??;
+        let stored = harness
+            .jobworkerp
+            .wait_for_stored_result(job_id_value, std::time::Duration::from_secs(10))
+            .await?;
         assert_eq!(
             stored.data.map(|data| data.status),
             Some(ResultStatus::Success as i32)

@@ -541,6 +541,7 @@ async fn streamed_approval_expires_from_memory_and_restores_on_resume() {
             ChatStreamEvent::ApprovalRequired {
                 pending_calls,
                 resume_capability,
+                ..
             } => {
                 terminal_count += 1;
                 resume_request = Some(ResumeRequest {

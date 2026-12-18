@@ -41,6 +41,8 @@ tonic-reflection = { workspace = true }
 
 [dev-dependencies]
 agent-server = { path = "../agent-server" }
+# HTTP client of the Agent Server running as its own process.
+reqwest = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 infra = { path = "../infra", features = ["stream-subscription-test-hook"] }

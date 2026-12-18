@@ -3573,8 +3573,14 @@ async fn resume_stream_at_the_time_limit_ends_with_the_running_tool_job() {
             "type": "error",
             "code": "time_limit_exceeded",
             "message": frames[2].1["event"]["message"],
-            "unfinished_calls": [{"callId": "publish-1", "name": "publish", "jobId": "owned-job-1"}]
+            "unfinished_calls": [{"callId": "publish-1", "name": "publish", "jobId": "owned-job-1"}],
+            "messages": frames[2].1["event"]["messages"]
         })
+    );
+    // The whole history, as `completed` would carry it, with the running call unanswered.
+    assert_eq!(
+        message_roles(&frames[2].1["event"]["messages"]),
+        ["USER", "ASSISTANT"]
     );
     assert!(test.workers.cancelled.lock().unwrap().is_empty());
 }
@@ -3785,4 +3791,429 @@ async fn a_resumed_answer_that_http_cannot_show_ends_the_resume_stream_as_unsupp
     );
     // The same code as a new stream whose answer HTTP cannot show.
     assert_eq!(frames[3].1["event"]["code"], "unsupported_chat_output");
+}
+
+// ---------------------------------------------------------------------------
+// The history so far, returned when a chat stops for approval or fails, so that a client keeping
+// the conversation can answer the unanswered calls and go on.
+// ---------------------------------------------------------------------------
+
+fn message_roles(messages: &Value) -> Vec<&str> {
+    messages
+        .as_array()
+        .unwrap_or_else(|| panic!("messages is not an array: {messages}"))
+        .iter()
+        .map(|message| message["role"].as_str().expect("message role"))
+        .collect()
+}
+
+fn call_ids<'a>(message: &'a Value, field: &str) -> Vec<&'a str> {
+    message["content"][field]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {field} in {message}"))
+        .iter()
+        .map(|entry| entry["callId"].as_str().expect("call ID"))
+        .collect()
+}
+
+/// Sends the usual chat over SSE and returns its `error` event and the whole body.
+async fn stream_error_event(test: TestApp) -> (Value, String) {
+    let response = test
+        .app
+        .oneshot(request("POST", "/v1/chats/stream", chat_payload()))
+        .await
+        .expect("SSE response");
+    let output = tokio::time::timeout(Duration::from_secs(2), read_sse_body(response))
+        .await
+        .expect("terminal event arrives");
+    (find_sse_event(&output, "error"), output)
+}
+
+/// Sends the usual chat to `/v1/chats` and returns its status and body.
+async fn chat_error_body(test: TestApp) -> (StatusCode, Value) {
+    let response = test
+        .app
+        .oneshot(request("POST", "/v1/chats", chat_payload()))
+        .await
+        .expect("chat response");
+    (response.status(), response_json(response).await)
+}
+
+fn check_call(call_id: &str) -> ToolCall {
+    ToolCall {
+        call_id: call_id.to_owned(),
+        name: "check".to_owned(),
+        arguments: json!({"message": "status"}),
+    }
+}
+
+/// An app whose model answers once with a `check` call, run at once, and a `publish` call,
+/// which needs approval; then the given answers.
+async fn check_then_publish_app(directory: &Path, later: Vec<ModelResponse>) -> TestApp {
+    let mut outputs = vec![model_response(
+        Value::Null,
+        vec![check_call("check-1"), publish_tool_call("publish-1")],
+    )];
+    outputs.extend(later);
+    let test = test_app(Arc::new(FakeModel::new(outputs)), directory).await;
+    test.registry
+        .register(
+            ToolRegistration::new("check", "Check", 72, "check").with_requires_approval(false),
+        )
+        .await
+        .expect("check registration");
+    test.registry
+        .register(ToolRegistration::new("publish", "Publish", 71, "publish"))
+        .await
+        .expect("publish registration");
+    test
+}
+
+#[tokio::test]
+async fn sse_approval_required_carries_the_history_up_to_the_pending_call() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = check_then_publish_app(directory.path(), vec![]).await;
+
+    let response = test
+        .app
+        .oneshot(request("POST", "/v1/chats/stream", chat_payload()))
+        .await
+        .expect("SSE response");
+    let output = read_sse_body(response).await;
+
+    let approval = find_sse_event(&output, "approval_required");
+    let messages = &approval["event"]["messages"];
+    assert_eq!(
+        message_roles(messages),
+        ["USER", "ASSISTANT", "TOOL"],
+        "{output}"
+    );
+    assert_eq!(
+        call_ids(&messages[1], "toolCalls"),
+        ["check-1", "publish-1"]
+    );
+    // The pending call has no result yet; the client answers it if the approval is lost.
+    assert_eq!(call_ids(&messages[2], "toolResults"), ["check-1"]);
+}
+
+#[tokio::test]
+async fn an_approval_history_with_its_calls_answered_is_accepted_as_a_new_chat() {
+    for follow_up in [None, Some("Publish it to staging instead.")] {
+        let directory = tempfile::tempdir().expect("temporary root");
+        let model_answer = model_response(json!("Understood."), vec![]);
+        let test = check_then_publish_app(directory.path(), vec![model_answer]).await;
+        let proposal = test
+            .app
+            .clone()
+            .oneshot(request("POST", "/v1/chats/stream", chat_payload()))
+            .await
+            .expect("SSE response");
+        let proposal = read_sse_body(proposal).await;
+        let mut messages =
+            find_sse_event(&proposal, "approval_required")["event"]["messages"].clone();
+        messages[2]["content"]["toolResults"]
+            .as_array_mut()
+            .expect("tool results")
+            .push(json!({
+                "callId": "publish-1",
+                "name": "publish",
+                "result": {"error": "the approval expired"},
+                "isError": true
+            }));
+        if let Some(text) = follow_up {
+            messages
+                .as_array_mut()
+                .expect("messages")
+                .push(json!({"role": "USER", "content": {"text": text}}));
+        }
+
+        let response = test
+            .app
+            .oneshot(request(
+                "POST",
+                "/v1/chats/stream",
+                json!({"llmWorkerId": 23, "messages": messages}),
+            ))
+            .await
+            .expect("SSE response");
+        let output = read_sse_body(response).await;
+
+        let completed = find_sse_event(&output, "completed");
+        assert_eq!(
+            completed["event"]["response"]["status"], "completed",
+            "{output}"
+        );
+        let invocations = test.factory.model.invocations.lock().unwrap();
+        let last = invocations.last().expect("the model was asked again");
+        let expected_last_role = if follow_up.is_some() {
+            Role::User
+        } else {
+            Role::Tool
+        };
+        assert_eq!(
+            last.history.last().expect("history").role,
+            expected_last_role,
+            "{follow_up:?}"
+        );
+    }
+}
+
+/// A chat whose `publish` call, run without approval, is still running at the time limit.
+async fn time_limited_app(directory: &Path) -> TestApp {
+    let model = Arc::new(FakeModel::new([publish_call("publish-timeout")]));
+    let test = test_app_with_config(
+        model,
+        directory,
+        ChatConfig {
+            max_elapsed: Duration::from_millis(40),
+            ..ChatConfig::default()
+        },
+    )
+    .await;
+    test.registry
+        .register(
+            ToolRegistration::new("publish", "Publish", 71, "publish")
+                .with_requires_approval(false),
+        )
+        .await
+        .expect("tool registration");
+    test.workers.block_next_wait();
+    test
+}
+
+#[tokio::test]
+async fn the_time_limit_returns_the_history_with_the_running_call_unanswered() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let (error, output) = stream_error_event(time_limited_app(directory.path()).await).await;
+    assert_eq!(error["event"]["code"], "time_limit_exceeded");
+    let messages = &error["event"]["messages"];
+    assert_eq!(message_roles(messages), ["USER", "ASSISTANT"], "{output}");
+    assert_eq!(call_ids(&messages[1], "toolCalls"), ["publish-timeout"]);
+
+    let directory = tempfile::tempdir().expect("temporary root");
+    let (status, body) = chat_error_body(time_limited_app(directory.path()).await).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        message_roles(&body["messages"]),
+        ["USER", "ASSISTANT"],
+        "{body}"
+    );
+    assert_eq!(
+        body["unfinishedCalls"][0]["callId"], "publish-timeout",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn the_turn_limit_returns_the_history_with_the_last_results() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let (error, output) = stream_error_event(turn_limited_app(directory.path(), false).await).await;
+    assert_eq!(error["event"]["code"], "turn_limit_exceeded");
+    let messages = &error["event"]["messages"];
+    assert_eq!(
+        message_roles(messages),
+        ["USER", "ASSISTANT", "TOOL"],
+        "{output}"
+    );
+    assert_eq!(call_ids(&messages[2], "toolResults"), ["publish-turn"]);
+
+    let directory = tempfile::tempdir().expect("temporary root");
+    let (_, body) = chat_error_body(turn_limited_app(directory.path(), false).await).await;
+    assert_eq!(body["error"]["code"], "turn_limit_exceeded");
+    assert_eq!(
+        message_roles(&body["messages"]),
+        ["USER", "ASSISTANT", "TOOL"],
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_model_call_returns_the_history_without_its_reason() {
+    let reason = "provider said: quota exceeded";
+    let directory = tempfile::tempdir().expect("temporary root");
+    let (error, output) =
+        stream_error_event(test_app(failing_model(reason), directory.path()).await).await;
+    assert_eq!(error["event"]["code"], "orchestration_failed");
+    assert_eq!(
+        message_roles(&error["event"]["messages"]),
+        ["USER"],
+        "{output}"
+    );
+    assert!(!output.contains("quota exceeded"), "{output}");
+
+    let directory = tempfile::tempdir().expect("temporary root");
+    let (status, body) =
+        chat_error_body(test_app(failing_model(reason), directory.path()).await).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"]["code"], "backend_error");
+    assert_eq!(message_roles(&body["messages"]), ["USER"], "{body}");
+    assert!(!body.to_string().contains("quota exceeded"), "{body}");
+}
+
+#[tokio::test]
+async fn a_turn_with_invalid_tool_calls_is_left_out_of_the_history() {
+    let blank_name = ToolCall {
+        name: " ".to_owned(),
+        ..publish_tool_call("blank-name")
+    };
+    let invalid_turns = [
+        vec![publish_tool_call("same"), publish_tool_call("same")],
+        vec![publish_tool_call("")],
+        vec![publish_tool_call(" ")],
+        vec![blank_name],
+    ];
+    for tool_calls in invalid_turns {
+        let directory = tempfile::tempdir().expect("temporary root");
+        let model = Arc::new(FakeModel::new([model_response(Value::Null, tool_calls)]));
+        let (error, output) = stream_error_event(test_app(model, directory.path()).await).await;
+        // The client can only send a history back if every message in it is accepted.
+        assert_eq!(
+            message_roles(&error["event"]["messages"]),
+            ["USER"],
+            "{output}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_output_limit_returns_the_history() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([model_response(
+        json!("an answer longer than the limit"),
+        vec![],
+    )]));
+    let test = test_app_with_config(
+        model,
+        directory.path(),
+        ChatConfig {
+            max_output_bytes: 8,
+            ..ChatConfig::default()
+        },
+    )
+    .await;
+    let (error, output) = stream_error_event(test).await;
+    assert_eq!(error["event"]["code"], "orchestration_failed");
+    assert_eq!(
+        message_roles(&error["event"]["messages"]),
+        ["USER"],
+        "{output}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_chat_returns_the_history() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([publish_call("publish-pending")]));
+    let test = test_app(model, directory.path()).await;
+    test.registry
+        .register(
+            ToolRegistration::new("publish", "Publish", 71, "publish")
+                .with_requires_approval(false),
+        )
+        .await
+        .expect("tool registration");
+    test.workers.block_next_wait();
+    let response = test
+        .app
+        .clone()
+        .oneshot(request("POST", "/v1/chats/stream", chat_payload()))
+        .await
+        .expect("SSE response");
+    let mut events = response.into_body().into_data_stream();
+    let start = events.next().await.expect("start frame").expect("SSE data");
+    let (_, start) = parse_sse_frame(&start);
+    let chat_id = start["chatId"].as_str().expect("chat ID").to_owned();
+    let capability = start["event"]["cancelCapability"]
+        .as_str()
+        .expect("cancel capability")
+        .to_owned();
+    test.workers.wait_started.notified().await;
+
+    let cancel = test
+        .app
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/cancel"),
+            json!({"cancelCapability": capability}),
+        ))
+        .await
+        .expect("cancel response");
+    assert_eq!(response_json(cancel).await["cancelled"], true);
+    let output = tokio::time::timeout(Duration::from_secs(2), read_sse_rest(&mut events))
+        .await
+        .expect("terminal event arrives");
+    let error = find_sse_event(&output, "error");
+    assert_eq!(error["event"]["code"], "orchestration_failed");
+    // The cancelled job's failure is its result.
+    let messages = &error["event"]["messages"];
+    assert_eq!(
+        message_roles(messages),
+        ["USER", "ASSISTANT", "TOOL"],
+        "{output}"
+    );
+    assert_eq!(call_ids(&messages[2], "toolResults"), ["publish-pending"]);
+}
+
+#[tokio::test]
+async fn a_failure_after_a_resume_returns_the_whole_history() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = turn_limited_app(directory.path(), true).await;
+    let initial = test
+        .app
+        .clone()
+        .oneshot(request("POST", "/v1/chats", chat_payload()))
+        .await
+        .expect("chat response");
+    let initial = response_json(initial).await;
+    let chat_id = initial["chatId"].as_str().expect("chat ID");
+
+    let resumed = test
+        .app
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/resume"),
+            resume_body(
+                initial["resumeCapability"].as_str().expect("capability"),
+                "publish-turn",
+                "approve",
+            ),
+        ))
+        .await
+        .expect("resume response");
+    let body = response_json(resumed).await;
+    assert_eq!(body["error"]["code"], "turn_limit_exceeded");
+    let messages = &body["messages"];
+    assert_eq!(
+        message_roles(messages),
+        ["USER", "ASSISTANT", "TOOL"],
+        "{body}"
+    );
+    assert_eq!(call_ids(&messages[2], "toolResults"), ["publish-turn"]);
+}
+
+#[tokio::test]
+async fn a_refused_resume_returns_no_history() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = turn_limited_app(directory.path(), true).await;
+    let initial = test
+        .app
+        .clone()
+        .oneshot(request("POST", "/v1/chats", chat_payload()))
+        .await
+        .expect("chat response");
+    let initial = response_json(initial).await;
+    let chat_id = initial["chatId"].as_str().expect("chat ID");
+
+    let resumed = test
+        .app
+        .oneshot(request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/resume"),
+            resume_body(&"0".repeat(64), "publish-turn", "approve"),
+        ))
+        .await
+        .expect("resume response");
+    assert_eq!(resumed.status(), StatusCode::BAD_GATEWAY);
+    let body = response_json(resumed).await;
+    assert!(body.get("messages").is_none(), "{body}");
 }

@@ -1,9 +1,10 @@
 use agent_server::approval::MemoryPendingApprovalStore;
 use agent_server::chat::{
-    ChatConfig, ChatError, ChatMessage, ChatOrchestrator, ChatProgress, ChatRequest, ChatResponse,
-    ChatStatus, ChatToolRegistry, ModelInvocation, ModelInvoker, ModelJobObserver, ModelOptions,
-    ModelResponse, ProgressCallback, RegisteredTool, RegistryError, ResumeRequest, Role, ToolCall,
-    UnfinishedToolCall, WorkerError, WorkerExecutor, WorkerJob, WorkerOutput, WorkerWaitError,
+    ChatConfig, ChatError, ChatFailure, ChatMessage, ChatOrchestrator, ChatProgress, ChatRequest,
+    ChatResponse, ChatStatus, ChatToolRegistry, ModelInvocation, ModelInvoker, ModelJobObserver,
+    ModelOptions, ModelResponse, ProgressCallback, RegisteredTool, RegistryError, ResumeRequest,
+    Role, ToolCall, UnfinishedToolCall, WorkerError, WorkerExecutor, WorkerJob, WorkerOutput,
+    WorkerWaitError,
 };
 use agent_server::model::ModelTextDeltaCallback;
 use agent_server::skills::SkillCatalog;
@@ -15,6 +16,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Notify;
+
+/// The error of a chat or resume, for asserts that do not look at the history it carries.
+fn chat_error<T>(result: &Result<T, ChatFailure>) -> Result<&T, &ChatError> {
+    result.as_ref().map_err(|failure| &failure.error)
+}
 
 #[derive(Default)]
 struct FakeModel {
@@ -1293,7 +1299,10 @@ async fn a_registered_tool_with_an_out_of_range_timeout_is_refused() {
         .await;
 
     assert!(
-        matches!(result, Err(ChatError::InvalidToolDefinition(_))),
+        matches!(
+            chat_error(&result),
+            Err(ChatError::InvalidToolDefinition(_))
+        ),
         "{result:?}"
     );
     assert!(model.invocations.lock().unwrap().is_empty());
@@ -1556,7 +1565,7 @@ async fn changing_a_fixed_argument_after_the_proposal_makes_the_approval_stale()
         .await;
 
     assert!(
-        matches!(resumed, Err(ChatError::StaleApproval)),
+        matches!(chat_error(&resumed), Err(ChatError::StaleApproval)),
         "{resumed:?}"
     );
     assert!(workers.calls.lock().unwrap().is_empty());
@@ -1610,7 +1619,10 @@ async fn a_registered_tool_with_unusable_fixed_arguments_is_refused() {
             .await;
 
         assert!(
-            matches!(result, Err(ChatError::InvalidToolDefinition(_))),
+            matches!(
+                chat_error(&result),
+                Err(ChatError::InvalidToolDefinition(_))
+            ),
             "{tool:?}: {result:?}"
         );
         assert!(model.invocations.lock().unwrap().is_empty());
@@ -1662,7 +1674,10 @@ async fn approval_resume_rejects_a_schema_revision_changed_since_the_proposal() 
         })
         .await;
 
-    assert!(matches!(resumed, Err(ChatError::StaleApproval)));
+    assert!(matches!(
+        chat_error(&resumed),
+        Err(ChatError::StaleApproval)
+    ));
     assert!(workers.calls.lock().unwrap().is_empty());
 }
 
@@ -1706,11 +1721,11 @@ async fn assert_schema_lookup_failure_invalidates_approval(chat_id: &str, reason
     };
 
     assert!(matches!(
-        service.resume(resume.clone()).await,
+        chat_error(&service.resume(resume.clone()).await),
         Err(ChatError::StaleApproval)
     ));
     assert!(matches!(
-        service.resume(resume).await,
+        chat_error(&service.resume(resume).await),
         Err(ChatError::ApprovalNotFound)
     ));
     assert!(workers.calls.lock().unwrap().is_empty());
@@ -1776,11 +1791,11 @@ async fn approved_schema_drift_between_registry_check_and_start_is_stale_and_con
     let (progress, callback) = progress_recorder();
 
     assert!(matches!(
-        service.resume_with_progress(resume.clone(), callback).await,
+        chat_error(&service.resume_with_progress(resume.clone(), callback).await),
         Err(ChatError::StaleApproval)
     ));
     assert!(matches!(
-        service.resume(resume).await,
+        chat_error(&service.resume(resume).await),
         Err(ChatError::ApprovalNotFound)
     ));
     assert_eq!(workers.start_attempts.load(Ordering::Relaxed), 1);
@@ -2045,12 +2060,14 @@ async fn model_turn_time_and_output_limits_stop_the_loop() {
         config,
     );
     assert!(matches!(
-        service
-            .chat(chat_request(
-                "chat-turn-limit",
-                vec![user_message("List available skills")],
-            ))
-            .await,
+        chat_error(
+            &service
+                .chat(chat_request(
+                    "chat-turn-limit",
+                    vec![user_message("List available skills")],
+                ))
+                .await
+        ),
         Err(ChatError::TurnLimitExceeded)
     ));
     assert_eq!(model.invocations.lock().unwrap().len(), 1);
@@ -2070,12 +2087,14 @@ async fn model_turn_time_and_output_limits_stop_the_loop() {
         config,
     );
     assert!(matches!(
-        service
-            .chat(chat_request(
-                "chat-output-limit",
-                vec![user_message("Respond")],
-            ))
-            .await,
+        chat_error(
+            &service
+                .chat(chat_request(
+                    "chat-output-limit",
+                    vec![user_message("Respond")],
+                ))
+                .await
+        ),
         Err(ChatError::OutputLimitExceeded)
     ));
 
@@ -2095,12 +2114,14 @@ async fn model_turn_time_and_output_limits_stop_the_loop() {
         config,
     );
     assert!(matches!(
-        service
-            .chat(chat_request(
-                "chat-time-limit",
-                vec![user_message("Respond")],
-            ))
-            .await,
+        chat_error(
+            &service
+                .chat(chat_request(
+                    "chat-time-limit",
+                    vec![user_message("Respond")],
+                ))
+                .await
+        ),
         Err(ChatError::TimeLimitExceeded { .. })
     ));
 }
@@ -2165,7 +2186,10 @@ async fn cancellation_requires_the_prepared_chat_capability_and_an_owned_job_id(
             .await
             .unwrap()
     );
-    assert!(matches!(chat.await.unwrap(), Err(ChatError::Cancelled)));
+    assert!(matches!(
+        chat_error(&chat.await.unwrap()),
+        Err(ChatError::Cancelled)
+    ));
     assert_eq!(workers.cancelled.lock().unwrap().as_slice(), ["owned-job"]);
 }
 
@@ -2260,7 +2284,7 @@ struct GatedToolChat {
     service: Arc<ChatOrchestrator>,
     workers: Arc<GatedDeleteWorkers>,
     capability: String,
-    chat: tokio::task::JoinHandle<Result<ChatResponse, ChatError>>,
+    chat: tokio::task::JoinHandle<Result<ChatResponse, ChatFailure>>,
 }
 
 /// Returns once the tool call is waiting. The Delete gate is set by the caller afterwards, since
@@ -2449,7 +2473,7 @@ async fn a_slow_cancel_of_a_just_started_tool_job_is_a_cancellation_failure_not_
     let result = chat.await.unwrap();
 
     assert!(
-        matches!(result, Err(ChatError::Cancellation(_))),
+        matches!(chat_error(&result), Err(ChatError::Cancellation(_))),
         "{result:?}"
     );
     assert!(service.has_pending_jobs(chat_id));
@@ -2623,7 +2647,7 @@ async fn a_tool_job_claimed_by_a_user_cancel_is_left_to_that_cancel_at_the_time_
     let result = chat.await.unwrap();
 
     assert!(
-        matches!(&result, Err(ChatError::TimeLimitExceeded { unfinished_calls }) if unfinished_calls.is_empty()),
+        matches!(chat_error(&result), Err(ChatError::TimeLimitExceeded { unfinished_calls }) if unfinished_calls.is_empty()),
         "{result:?}"
     );
     assert!(workers.detached.lock().unwrap().is_empty());
@@ -2662,12 +2686,14 @@ async fn cancellation_before_the_first_job_prevents_the_chat_from_starting() {
     );
 
     assert!(matches!(
-        service
-            .chat(chat_request(
-                "chat-cancel-before-start",
-                vec![user_message("This request must not reach the model")],
-            ))
-            .await,
+        chat_error(
+            &service
+                .chat(chat_request(
+                    "chat-cancel-before-start",
+                    vec![user_message("This request must not reach the model")],
+                ))
+                .await
+        ),
         Err(ChatError::Cancelled)
     ));
     assert!(model.invocations.lock().unwrap().is_empty());
@@ -2715,7 +2741,10 @@ async fn cancellation_can_stop_an_owned_llm_job_before_its_result_arrives() {
             .unwrap()
     );
 
-    assert!(matches!(chat.await.unwrap(), Err(ChatError::Cancelled)));
+    assert!(matches!(
+        chat_error(&chat.await.unwrap()),
+        Err(ChatError::Cancelled)
+    ));
     assert_eq!(
         model.cancellation_attempts.lock().unwrap().as_slice(),
         [501]
@@ -2783,7 +2812,10 @@ async fn concurrent_cancellation_requests_do_not_delete_the_same_llm_job_twice()
     model.release_cancel.notify_one();
 
     assert!(cancellation.await.unwrap().unwrap());
-    assert!(matches!(chat.await.unwrap(), Err(ChatError::Cancelled)));
+    assert!(matches!(
+        chat_error(&chat.await.unwrap()),
+        Err(ChatError::Cancelled)
+    ));
     assert_eq!(
         model.cancellation_attempts.lock().unwrap().as_slice(),
         [504]
@@ -2833,7 +2865,10 @@ async fn cancellation_requested_during_llm_enqueue_is_applied_as_soon_as_the_job
     assert!(model.cancellation_attempts.lock().unwrap().is_empty());
     model.release_job_id.notify_one();
 
-    assert!(matches!(chat.await.unwrap(), Err(ChatError::Cancelled)));
+    assert!(matches!(
+        chat_error(&chat.await.unwrap()),
+        Err(ChatError::Cancelled)
+    ));
     assert_eq!(
         model.cancellation_attempts.lock().unwrap().as_slice(),
         [502]
@@ -2877,9 +2912,9 @@ async fn tool_wait_timeout_leaves_the_job_running_and_reports_it_to_the_caller()
         ))
         .await;
 
-    match result {
+    match chat_error(&result) {
         Err(ChatError::TimeLimitExceeded { unfinished_calls }) => assert_eq!(
-            unfinished_calls,
+            unfinished_calls.as_slice(),
             [UnfinishedToolCall {
                 call_id: "timeout-call".to_owned(),
                 name: "catalog_lookup".to_owned(),
@@ -2933,7 +2968,7 @@ async fn assert_a_failed_user_cancel_keeps_the_tool_job_at_the_time_limit(route:
     let result = chat.await.unwrap();
 
     assert!(
-        matches!(&result, Err(ChatError::TimeLimitExceeded { unfinished_calls }) if unfinished_calls.is_empty()),
+        matches!(chat_error(&result), Err(ChatError::TimeLimitExceeded { unfinished_calls }) if unfinished_calls.is_empty()),
         "{result:?}"
     );
     assert!(workers.detached.lock().unwrap().is_empty());
@@ -3024,12 +3059,14 @@ async fn llm_wait_timeout_cancels_the_model_job_and_keeps_failed_cleanup_retryab
     let capability = service.prepare_chat_execution("chat-llm-timeout").unwrap();
 
     assert!(matches!(
-        service
-            .chat(chat_request(
-                "chat-llm-timeout",
-                vec![user_message("wait for the slow model")],
-            ))
-            .await,
+        chat_error(
+            &service
+                .chat(chat_request(
+                    "chat-llm-timeout",
+                    vec![user_message("wait for the slow model")],
+                ))
+                .await
+        ),
         Err(ChatError::Cancellation(_))
     ));
     assert_eq!(
@@ -3076,7 +3113,10 @@ async fn stream_callback_error_cancels_live_model_job_and_keeps_failed_cleanup_r
         )
         .await;
 
-    assert!(matches!(result, Err(ChatError::Cancellation(_))));
+    assert!(matches!(
+        chat_error(&result),
+        Err(ChatError::Cancellation(_))
+    ));
     assert_eq!(
         progress.lock().unwrap().as_slice(),
         [ChatProgress::TextDelta {
@@ -3129,7 +3169,7 @@ async fn stream_error_with_successful_cleanup_returns_model_error_without_pendin
         .await;
 
     assert!(
-        matches!(result, Err(ChatError::Model(message)) if message.contains("callback failed"))
+        matches!(chat_error(&result), Err(ChatError::Model(message)) if message.contains("callback failed"))
     );
     assert_eq!(
         model.cancellation_attempts.lock().unwrap().as_slice(),
@@ -3174,14 +3214,16 @@ async fn aborting_a_chat_future_preserves_owned_job_for_cleanup_and_releases_act
     assert!(service.has_pending_jobs("chat-aborted-future"));
     // The aborted execution no longer holds the chat: a new one starts and finds no approval.
     assert!(matches!(
-        service
-            .resume(ResumeRequest {
-                chat_id: "chat-aborted-future".to_owned(),
-                call_id: "none".to_owned(),
-                capability: "none".to_owned(),
-                approve: true,
-            })
-            .await,
+        chat_error(
+            &service
+                .resume(ResumeRequest {
+                    chat_id: "chat-aborted-future".to_owned(),
+                    call_id: "none".to_owned(),
+                    capability: "none".to_owned(),
+                    approve: true,
+                })
+                .await
+        ),
         Err(ChatError::ApprovalNotFound)
     ));
     assert!(
@@ -3298,10 +3340,12 @@ async fn timed_out_late_enqueue_releases_cancellation_claim_for_cancel_all_retry
         .unwrap();
 
     assert!(matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), chat)
-            .await
-            .unwrap()
-            .unwrap(),
+        chat_error(
+            &tokio::time::timeout(std::time::Duration::from_secs(1), chat)
+                .await
+                .unwrap()
+                .unwrap()
+        ),
         Err(ChatError::Cancellation(_))
     ));
     assert!(service.has_pending_jobs("chat-llm-cancel-timeout-race"));
@@ -3724,12 +3768,14 @@ async fn a_refused_call_keeps_the_progress_of_the_running_chat() {
     }
     let (refused, refused_callback) = progress_recorder();
     assert!(matches!(
-        service
-            .chat_with_progress(
-                chat_request("chat-running", vec![user_message("again")]),
-                refused_callback,
-            )
-            .await,
+        chat_error(
+            &service
+                .chat_with_progress(
+                    chat_request("chat-running", vec![user_message("again")]),
+                    refused_callback,
+                )
+                .await
+        ),
         Err(ChatError::ChatAlreadyActive)
     ));
 

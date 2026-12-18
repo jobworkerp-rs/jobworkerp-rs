@@ -86,7 +86,7 @@ loads plugins with `dlopen`; build plugins against the same or an older glibc.
 On older distributions, use the container images or build from source.
 
 Each archive contains the binaries (`all-in-one`, `worker`, `grpc-front`,
-`mcp-http`, `mcp-stdio`, `ag-ui-http`, `ag-ui-http-async`), `LICENSE-MIT`,
+`mcp-http`, `mcp-stdio`, `ag-ui-http`, `ag-ui-http-async`, `agent-server`), `LICENSE-MIT`,
 `LICENSE-APACHE`, `THIRD-PARTY-LICENSES.txt`, the READMEs, and `dot.env` as a
 configuration example. Verify the download with `SHA256SUMS` from the same
 release, and optionally verify its build provenance with the GitHub CLI:
@@ -146,6 +146,9 @@ $ docker-compose up
 
 # Launch with scalable configuration (for production)
 $ docker-compose -f docker-compose-scalable.yml up --scale worker=3
+
+# Add Agent Server in its own container (see agent-server/README.md for the tokens)
+$ docker-compose -f docker-compose-scalable.yml --profile agent up
 ```
 
 #### Building Docker Image Locally

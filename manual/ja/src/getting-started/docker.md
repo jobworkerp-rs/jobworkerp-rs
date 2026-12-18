@@ -8,6 +8,9 @@ $ docker-compose up
 
 # スケーラブル構成で起動（本番環境向け）
 $ docker-compose -f docker-compose-scalable.yml up --scale jobworkerp-worker=3
+
+# Agent Server を別のコンテナで加える（token の設定は agent-server/README.md を参照）
+$ docker-compose -f docker-compose-scalable.yml --profile agent up
 ```
 
 ## ローカルでのDockerイメージビルド

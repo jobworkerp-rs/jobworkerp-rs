@@ -1,10 +1,11 @@
 //! Production adapter between the HTTP contract and the model-independent orchestrator.
 
 use crate::chat::{
-    CapabilityIssuer, ChatError, ChatMessage as DomainMessage, ChatOrchestrator, ChatProgress,
-    ChatRequest as DomainRequest, ChatResponse as DomainResponse, ChatStatus as DomainStatus,
-    ModelOptions, OsCapabilityIssuer, ProgressCallback, ResumeRequest as DomainResumeRequest, Role,
-    ToolCall as DomainToolCall, ToolResult as DomainToolResult,
+    CapabilityIssuer, ChatError, ChatFailure, ChatMessage as DomainMessage, ChatOrchestrator,
+    ChatProgress, ChatRequest as DomainRequest, ChatResponse as DomainResponse,
+    ChatStatus as DomainStatus, ModelOptions, OsCapabilityIssuer, ProgressCallback,
+    ResumeRequest as DomainResumeRequest, Role, ToolCall as DomainToolCall,
+    ToolResult as DomainToolResult,
 };
 use crate::http::{
     self, ApprovalDecision, BackendChatStream, BackendError, CancelRequest, CancelResponse,
@@ -651,8 +652,8 @@ impl HttpBackend for AgentBackend {
                 history,
             })
             .await;
-        if let Err(error) = &result {
-            log_chat_failure("start_chat", &chat_id, error);
+        if let Err(failure) = &result {
+            log_chat_failure("start_chat", &chat_id, &failure.error);
         }
         let output = match result {
             Ok(response) => Self::map_successful_response(
@@ -688,7 +689,7 @@ impl HttpBackend for AgentBackend {
                 } else {
                     BackendError::new(error.to_string())
                 };
-                Err(mark_chat_limit(failure, &error, &chat_id))
+                Err(with_stop_context(failure, error, &chat_id))
             }
         };
         execution_guard.disarm();
@@ -918,10 +919,20 @@ impl HttpBackend for AgentBackend {
     }
 }
 
-/// A chat stopped by one of its limits is reported as such.
-fn mark_chat_limit(failure: BackendError, error: &ChatError, chat_id: &str) -> BackendError {
-    match chat_limit(error) {
+/// Adds what the client learns about a chat that stopped: the limit it reached, if any, and the
+/// history up to where it stopped. A history HTTP cannot show is left out (and logged): the error
+/// itself still reaches the client.
+fn with_stop_context(failure: BackendError, error: ChatFailure, chat_id: &str) -> BackendError {
+    let failure = match chat_limit(&error.error) {
         Some(limit) => failure.with_chat_limit(chat_id.to_owned(), limit),
+        None => failure,
+    };
+    match error.history.as_deref().map(domain_history_to_http) {
+        Some(Ok(history)) => failure.with_history(history),
+        Some(Err(conversion)) => {
+            log_backend_failure("with_stop_context", &conversion);
+            failure
+        }
         None => failure,
     }
 }
@@ -993,14 +1004,14 @@ struct PreparedResume {
 }
 
 impl PreparedResume {
-    async fn resume(&self) -> Result<DomainResponse, ChatError> {
+    async fn resume(&self) -> Result<DomainResponse, ChatFailure> {
         self.session.orchestrator.resume(self.request.clone()).await
     }
 
     async fn resume_with_progress(
         &self,
         progress: ProgressCallback,
-    ) -> Result<DomainResponse, ChatError> {
+    ) -> Result<DomainResponse, ChatFailure> {
         self.session
             .orchestrator
             .resume_with_progress(self.request.clone(), progress)
@@ -1010,7 +1021,7 @@ impl PreparedResume {
     fn complete(
         self,
         operation: &'static str,
-        result: Result<DomainResponse, ChatError>,
+        result: Result<DomainResponse, ChatFailure>,
     ) -> Result<ChatResponse, BackendError> {
         let output = match result {
             Ok(response) => self.map_response(response).inspect_err(|error| {
@@ -1037,9 +1048,9 @@ impl PreparedResume {
 
     /// The error for a failed resume. A session still owning a job is finished but kept for its
     /// cancellation, and a restored one hands out its capability, which the caller has not seen.
-    fn fail(&self, operation: &'static str, error: ChatError) -> BackendError {
+    fn fail(&self, operation: &'static str, error: ChatFailure) -> BackendError {
         let (chat_id, session) = (self.chat_id.as_str(), &self.session);
-        log_chat_failure(operation, chat_id, &error);
+        log_chat_failure(operation, chat_id, &error.error);
         let owns_jobs = session.orchestrator.has_pending_jobs(chat_id);
         if owns_jobs {
             self.finish_session();
@@ -1057,7 +1068,7 @@ impl PreparedResume {
         } else {
             BackendError::new(error.to_string())
         };
-        mark_chat_limit(failure, &error, chat_id)
+        with_stop_context(failure, error, chat_id)
     }
 
     fn finish_session(&self) {
@@ -1246,17 +1257,7 @@ impl StreamProgress {
                     .clone();
                 response_events(response, input_message_count, &streamed_text_turns)
             }
-            Err(error) => Ok(vec![
-                error
-                    .chat_limit()
-                    .map(|failure| ChatStreamEvent::limit(&failure.limit))
-                    .unwrap_or_else(|| {
-                        ChatStreamEvent::failure(
-                            "orchestration_failed",
-                            "the Agent Server could not complete the chat",
-                        )
-                    }),
-            ]),
+            Err(error) => Ok(vec![ChatStreamEvent::stopped(error)]),
         }
     }
 
@@ -1299,8 +1300,8 @@ async fn run_stream_execution(execution: StreamExecution) {
             execution.progress.callback(),
         )
         .await;
-    if let Err(error) = &result {
-        log_chat_failure(OPERATION, &execution.chat_id, error);
+    if let Err(failure) = &result {
+        log_chat_failure(OPERATION, &execution.chat_id, &failure.error);
     }
     let finish_session = || {
         AgentBackend::finish_session(&execution.sessions, &execution.chat_id, &execution.session);
@@ -1318,9 +1319,9 @@ async fn run_stream_execution(execution: StreamExecution) {
         Err(error) => {
             finish_session();
             progress.final_events(
-                Err(mark_chat_limit(
+                Err(with_stop_context(
                     BackendError::new(error.to_string()),
-                    &error,
+                    error,
                     &execution.chat_id,
                 )),
                 execution.input_message_count,
@@ -1788,6 +1789,7 @@ fn response_events(
             resume_capability: response
                 .resume_capability
                 .ok_or_else(|| BackendError::new("approval response has no capability"))?,
+            messages: response.messages,
         }),
     }
     Ok(events)
