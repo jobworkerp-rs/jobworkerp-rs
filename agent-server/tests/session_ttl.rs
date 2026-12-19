@@ -563,7 +563,8 @@ async fn streamed_approval_expires_from_memory_and_restores_on_resume() {
             | ChatStreamEvent::TextDelta { .. }
             | ChatStreamEvent::ToolCall { .. }
             | ChatStreamEvent::ToolStarted { .. }
-            | ChatStreamEvent::ToolResult { .. } => {}
+            | ChatStreamEvent::ToolResult { .. }
+            | ChatStreamEvent::SubagentProgress { .. } => {}
         }
     }
     assert_eq!(terminal_count, 1, "stream has one terminal event");

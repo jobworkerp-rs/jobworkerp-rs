@@ -7,7 +7,7 @@ use crate::{
     backend::{AgentBackend, ChatOrchestratorFactory},
     chat::{
         ChatConfig, ChatOrchestrator, ChatToolRegistry, ModelInvocation, ModelInvoker,
-        ModelJobObserver, ModelResponse, ToolRegistryAdapter, WorkerExecutor,
+        ModelJobObserver, ModelResponse, SubagentSource, ToolRegistryAdapter, WorkerExecutor,
     },
     config::{AgentServerConfig, AgentServerConfigError, AgentServerStorage},
     grpc::{
@@ -15,8 +15,9 @@ use crate::{
         ToolExecutor, proto,
     },
     http::{self, HttpBackend},
-    model::{GrpcModelInvoker, ModelTextDeltaCallback},
+    model::{GrpcChatWorkerChecker, GrpcModelInvoker, ModelTextDeltaCallback},
     skills::SkillCatalog,
+    subagent_registry::{ChatWorkerChecker, SubagentRegistry},
     tool_registry::{ToolRegistry, WorkerSchemaResolver},
     worker::GrpcWorkerExecutor,
 };
@@ -83,6 +84,18 @@ pub async fn build_application(
             .await
             .map_err(|_| StartupError::ToolRegistry)?,
     );
+    let chat_workers: Arc<dyn ChatWorkerChecker> =
+        Arc::new(GrpcChatWorkerChecker::new(rpc.clone()));
+    let subagents = Arc::new(
+        SubagentRegistry::open(
+            &config.subagent_registry_path,
+            chat_workers,
+            tools.clone(),
+            config.max_model_turns,
+        )
+        .await
+        .map_err(|_| StartupError::SubagentRegistry)?,
+    );
     let approvals: Arc<dyn PendingApprovalStore> = match &config.storage {
         AgentServerStorage::Standalone => Arc::new(MemoryPendingApprovalStore::new(approval_ttl)),
         AgentServerStorage::Scalable { .. } => Arc::new(RedisPendingApprovalStore::new(
@@ -100,6 +113,7 @@ pub async fn build_application(
         skills: skills.clone(),
         registry,
         approvals,
+        subagents: subagents.clone(),
         chat_config: ChatConfig {
             approval_ttl,
             max_elapsed: config.chat_time_limit,
@@ -107,12 +121,10 @@ pub async fn build_application(
             ..ChatConfig::default()
         },
     });
-    let backend: Arc<dyn HttpBackend> = Arc::new(AgentBackend::with_approval_ttl(
-        factory,
-        skills,
-        tools,
-        approval_ttl,
-    ));
+    let backend: Arc<dyn HttpBackend> = Arc::new(
+        AgentBackend::with_approval_ttl(factory, skills, tools, approval_ttl)
+            .with_subagents(subagents),
+    );
     let app = http::router(http_config, backend).map_err(|_| StartupError::HttpConfiguration)?;
     Ok((address, app))
 }
@@ -122,6 +134,7 @@ struct ProductionChatFactory {
     skills: Arc<SkillCatalog>,
     registry: Arc<dyn ChatToolRegistry>,
     approvals: Arc<dyn PendingApprovalStore>,
+    subagents: Arc<dyn SubagentSource>,
     chat_config: ChatConfig,
 }
 
@@ -148,27 +161,31 @@ impl ProductionChatFactory {
     fn build_orchestrator(&self, selected_worker_id: Option<i64>) -> Arc<ChatOrchestrator> {
         let tool_executor: Arc<dyn ToolExecutor> =
             Arc::new(GrpcToolExecutor::with_rpc(self.rpc.clone()));
-        let model: Arc<dyn ModelInvoker> = Arc::new(SelectedWorkerModelInvoker::new(
-            tool_executor,
-            selected_worker_id,
-        ));
+        let model: Arc<dyn ModelInvoker> = Arc::new(
+            SelectedWorkerModelInvoker::new(tool_executor, selected_worker_id)
+                .with_subagents(self.subagents.clone()),
+        );
         let workers: Arc<dyn WorkerExecutor> =
             Arc::new(GrpcWorkerExecutor::with_rpc(self.rpc.clone()));
 
-        Arc::new(ChatOrchestrator::new(
-            model,
-            self.skills.clone(),
-            self.registry.clone(),
-            workers,
-            self.approvals.clone(),
-            self.chat_config.clone(),
-        ))
+        Arc::new(
+            ChatOrchestrator::new(
+                model,
+                self.skills.clone(),
+                self.registry.clone(),
+                workers,
+                self.approvals.clone(),
+                self.chat_config.clone(),
+            )
+            .with_subagents(self.subagents.clone()),
+        )
     }
 }
 
 pub struct SelectedWorkerModelInvoker {
     executor: Arc<dyn ToolExecutor>,
     selected_worker_id: Option<i64>,
+    subagents: Option<Arc<dyn SubagentSource>>,
 }
 
 impl SelectedWorkerModelInvoker {
@@ -176,13 +193,32 @@ impl SelectedWorkerModelInvoker {
         Self {
             executor,
             selected_worker_id,
+            subagents: None,
         }
+    }
+
+    /// Also lets the chat invoke the LLM Workers of these subagents.
+    pub fn with_subagents(mut self, subagents: Arc<dyn SubagentSource>) -> Self {
+        self.subagents = Some(subagents);
+        self
+    }
+
+    fn is_subagent_worker(&self, worker_id: i64) -> Result<bool, String> {
+        let Some(subagents) = &self.subagents else {
+            return Ok(false);
+        };
+        Ok(subagents
+            .list_subagents()
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|subagent| subagent.llm_worker_id == worker_id))
     }
 
     fn validate_selection(&self, invocation: &ModelInvocation) -> Result<(), String> {
         if self
             .selected_worker_id
             .is_some_and(|selected| selected != invocation.llm_worker_id)
+            && !self.is_subagent_worker(invocation.llm_worker_id)?
         {
             return Err(
                 "model invocation does not match the chat's selected LLM Worker".to_owned(),
@@ -428,6 +464,7 @@ pub enum StartupError {
     GrpcAuthToken,
     RedisClient,
     ToolRegistry,
+    SubagentRegistry,
     HttpConfiguration,
     BindListener,
     ServeHttp,
@@ -442,6 +479,9 @@ impl fmt::Display for StartupError {
             Self::RedisClient => formatter.write_str("could not configure Redis approval storage"),
             Self::ToolRegistry => {
                 formatter.write_str("could not load the Agent Server ToolRegistry")
+            }
+            Self::SubagentRegistry => {
+                formatter.write_str("could not load the Agent Server subagent registry")
             }
             Self::HttpConfiguration => formatter.write_str("invalid HTTP server configuration"),
             Self::BindListener => formatter.write_str("could not bind the HTTP listener"),

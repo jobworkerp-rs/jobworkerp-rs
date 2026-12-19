@@ -7,7 +7,8 @@ use agent_server::chat::{ChatMessage, ModelInvocation, ModelJobObserver, ModelOp
 use agent_server::grpc::proto::jobworkerp::{
     data::{
         JobId, JobResult, JobResultData, MethodProtoMap, MethodSchema, ResultOutput,
-        ResultOutputItem, RunnerData, RunnerId, WorkerData, WorkerId, result_output_item,
+        ResultOutputItem, RunnerData, RunnerId, RunnerType, WorkerData, WorkerId,
+        result_output_item,
     },
     function::data::{
         FunctionSpecs, FunctionUsing, MethodSchema as FunctionMethodSchema, MethodSchemaMap,
@@ -19,7 +20,8 @@ use agent_server::grpc::{
     GrpcToolExecutor, JobworkerpRpc, ResultEnqueueResponse, ResultStream, StreamChunkObserver,
     StreamEnqueueResponse, ToolExecutor, ToolInvocation,
 };
-use agent_server::model::GrpcModelInvoker;
+use agent_server::model::{GrpcChatWorkerChecker, GrpcModelInvoker};
+use agent_server::subagent_registry::{ChatWorkerChecker, ChatWorkerError};
 use agent_server::tool_registry::{SchemaResolutionError, WorkerSchemaResolver};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt, stream};
@@ -607,6 +609,47 @@ async fn llm_text_deltas_arrive_before_delayed_final_and_final_text_is_not_dupli
         delta_rx.try_recv().is_err(),
         "the done snapshot is not emitted again"
     );
+}
+
+/// A MockRpc whose runner has these methods and is an LLM runner.
+fn llm_rpc(methods: Vec<(&str, bool)>) -> MockRpc {
+    let mut rpc = MockRpc::new(methods, direct_response(11, 0, encoded_reply("unused")));
+    rpc.runner.as_mut().unwrap().runner_type = RunnerType::Llm as i32;
+    rpc
+}
+
+#[tokio::test]
+async fn a_chat_worker_is_a_worker_of_an_llm_runner_with_the_chat_method() {
+    let check = |rpc: MockRpc| async move {
+        GrpcChatWorkerChecker::new(Arc::new(rpc))
+            .check_chat_worker(7)
+            .await
+    };
+
+    assert_eq!(
+        check(llm_rpc(vec![("chat", false), ("completion", false)])).await,
+        Ok(())
+    );
+    assert_eq!(
+        check(llm_rpc(vec![("completion", false)])).await,
+        Err(ChatWorkerError::NotChatWorker)
+    );
+    // A method named `chat` on another runner does not take the LLM chat arguments.
+    assert_eq!(
+        check(MockRpc::new(
+            vec![("chat", false)],
+            direct_response(11, 0, encoded_reply("unused"))
+        ))
+        .await,
+        Err(ChatWorkerError::NotChatWorker)
+    );
+
+    let mut no_worker = llm_rpc(vec![("chat", false)]);
+    no_worker.worker = None;
+    assert_eq!(check(no_worker).await, Err(ChatWorkerError::WorkerNotFound));
+    let mut no_runner = llm_rpc(vec![("chat", false)]);
+    no_runner.runner = None;
+    assert_eq!(check(no_runner).await, Err(ChatWorkerError::WorkerNotFound));
 }
 
 #[tokio::test]

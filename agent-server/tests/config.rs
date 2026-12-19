@@ -262,6 +262,32 @@ fn skills_roots_and_registry_path_are_parsed_with_bounded_inputs() {
 }
 
 #[test]
+fn subagent_registry_path_has_a_default_and_can_be_set() {
+    let mut env = loopback_no_token_env();
+    let config = AgentServerConfig::parse(&env).expect("default path");
+    assert_eq!(
+        config.subagent_registry_path,
+        PathBuf::from("subagent-registry.json")
+    );
+
+    env.insert(
+        "AGENT_SERVER_SUBAGENT_REGISTRY_PATH".to_owned(),
+        "/etc/agent-server/subagents.json".to_owned(),
+    );
+    let config = AgentServerConfig::parse(&env).expect("valid path");
+    assert_eq!(
+        config.subagent_registry_path,
+        PathBuf::from("/etc/agent-server/subagents.json")
+    );
+
+    env.insert(
+        "AGENT_SERVER_SUBAGENT_REGISTRY_PATH".to_owned(),
+        String::new(),
+    );
+    assert!(AgentServerConfig::parse(&env).is_err());
+}
+
+#[test]
 fn grpc_endpoint_is_required_and_must_be_valid() {
     let mut env = loopback_no_token_env();
     env.remove("AGENT_SERVER_GRPC_ENDPOINT");

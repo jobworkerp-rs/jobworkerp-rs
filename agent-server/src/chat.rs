@@ -3,7 +3,9 @@
 use crate::approval::{PendingApproval, PendingApprovalStore};
 use crate::input_schema;
 use crate::model::ModelTextDeltaCallback;
+use crate::names::{DELEGATE_TASK_TOOL, RESERVED_TOOL_NAMES};
 use crate::skills::{SkillCatalog, SkillSnapshot};
+use crate::subagent_registry::{SubagentDefinition, SubagentRegistry};
 use crate::tool_registry::ToolRegistry;
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -17,13 +19,17 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::time::{Instant as TokioInstant, timeout_at};
 
+mod delegation;
 mod validation;
+use delegation::{
+    delegate_tool_definition, parse_delegate_arguments, same_subagent, subagent_failure,
+    subagent_history,
+};
 use validation::{
     sanitize_history, validate_call_id, validate_exact_arguments, validate_model_parameters,
     validate_model_request, validate_registered_tool, validate_tool_call_list,
 };
 
-const RESERVED_TOOL_NAMES: [&str; 3] = ["list_skills", "search_skills", "activate_skill"];
 const CONTINUATION_VERSION: u8 = 1;
 const APPROVAL_ENVELOPE_FIELD: &str = "agent_server_approval_envelope_v1";
 
@@ -120,6 +126,24 @@ pub enum ChatProgress {
     ResumeAccepted {
         prior_message_count: usize,
     },
+    /// Progress of the subagent running the chat's `delegate_task` call `parent_call_id`. The
+    /// subagent numbers its own turns, which are not turns of the chat's history.
+    Subagent {
+        parent_call_id: String,
+        progress: Box<ChatProgress>,
+    },
+}
+
+impl ChatProgress {
+    fn under(self, parent_call_id: Option<&str>) -> Self {
+        match parent_call_id {
+            None => self,
+            Some(parent_call_id) => Self::Subagent {
+                parent_call_id: parent_call_id.to_owned(),
+                progress: Box::new(self),
+            },
+        }
+    }
 }
 
 /// Receives an execution's progress. It must not wait for SSE delivery: a slow or disconnected
@@ -345,6 +369,18 @@ impl ChatToolRegistry for ToolRegistryAdapter {
             target.input_schema().clone(),
             target.schema_revision().to_owned(),
         )))
+    }
+}
+
+/// The subagents a chat may hand tasks to, read again for every model turn and every call.
+pub trait SubagentSource: Send + Sync {
+    fn list_subagents(&self) -> Result<Vec<SubagentDefinition>, RegistryError>;
+}
+
+impl SubagentSource for SubagentRegistry {
+    fn list_subagents(&self) -> Result<Vec<SubagentDefinition>, RegistryError> {
+        self.list()
+            .map_err(|error| RegistryError(error.to_string()))
     }
 }
 
@@ -1018,6 +1054,10 @@ struct ContinuationState {
     output_bytes: usize,
     offered_tools: Vec<RegisteredTool>,
     remaining_calls: Vec<ToolCall>,
+    /// The subagents the last model turn was offered. Approvals saved before subagents existed
+    /// have none.
+    #[serde(default)]
+    offered_subagents: Vec<SubagentDefinition>,
 }
 
 impl ContinuationState {
@@ -1031,6 +1071,77 @@ impl ContinuationState {
             output_bytes: 0,
             offered_tools: Vec::new(),
             remaining_calls: Vec::new(),
+            offered_subagents: Vec::new(),
+        }
+    }
+}
+
+/// Whom a run of the model loop is for: the chat itself, or a subagent running one of the chat's
+/// `delegate_task` calls.
+#[derive(Clone, Copy)]
+enum LoopScope<'a> {
+    Chat,
+    Subagent {
+        definition: &'a SubagentDefinition,
+        /// The chat's `delegate_task` call this subagent runs.
+        call_id: &'a str,
+    },
+}
+
+impl<'a> LoopScope<'a> {
+    fn max_turns(self, chat_max_turns: usize) -> usize {
+        match self {
+            Self::Chat => chat_max_turns,
+            Self::Subagent { definition, .. } => definition
+                .max_turns
+                .map_or(chat_max_turns, |turns| chat_max_turns.min(turns as usize)),
+        }
+    }
+
+    /// A consulted subagent answers from its task alone, so it does not get the skills either.
+    fn offers_skills(self) -> bool {
+        match self {
+            Self::Chat => true,
+            Self::Subagent { definition, .. } => !definition.is_consultation(),
+        }
+    }
+
+    fn parent_call_id(self) -> Option<&'a str> {
+        match self {
+            Self::Chat => None,
+            Self::Subagent { call_id, .. } => Some(call_id),
+        }
+    }
+
+    /// Delegation goes one level deep: a subagent cannot hand its task on.
+    fn offers_subagents(self) -> bool {
+        matches!(self, Self::Chat)
+    }
+
+    /// A subagent gets the tools of its definition that can still run without approval: its
+    /// state cannot be saved for a resume, so it could never be approved.
+    fn usable_tools(self, tools: Vec<RegisteredTool>) -> Vec<RegisteredTool> {
+        match self {
+            Self::Chat => tools,
+            Self::Subagent { definition, .. } => tools
+                .into_iter()
+                .filter(|tool| definition.tools.contains(&tool.name) && !tool.requires_approval)
+                .collect(),
+        }
+    }
+
+    fn log_unusable_tools(self, usable: &[RegisteredTool]) {
+        let Self::Subagent { definition, .. } = self else {
+            return;
+        };
+        for name in &definition.tools {
+            if !usable.iter().any(|tool| &tool.name == name) {
+                tracing::warn!(
+                    subagent = %definition.name,
+                    tool = %name,
+                    "subagent tool is missing or now requires approval; it is not offered"
+                );
+            }
         }
     }
 }
@@ -1044,6 +1155,7 @@ pub struct ChatOrchestrator {
     capability_issuer: Arc<dyn CapabilityIssuer>,
     config: ChatConfig,
     executions: Arc<Mutex<ExecutionTracker>>,
+    subagents: Option<Arc<dyn SubagentSource>>,
 }
 
 impl ChatOrchestrator {
@@ -1084,7 +1196,14 @@ impl ChatOrchestrator {
             capability_issuer,
             config,
             executions: Arc::new(Mutex::new(ExecutionTracker::default())),
+            subagents: None,
         }
+    }
+
+    /// Lets the chat hand tasks to these subagents through `delegate_task`.
+    pub fn with_subagents(mut self, subagents: Arc<dyn SubagentSource>) -> Self {
+        self.subagents = Some(subagents);
+        self
     }
 
     /// Prepare the per-chat cancellation bearer before running `chat`. A streaming HTTP adapter
@@ -1121,6 +1240,10 @@ impl ChatOrchestrator {
         if let Some(callback) = self.progress_callback(chat_id) {
             callback(event);
         }
+    }
+
+    fn emit_in(&self, scope: LoopScope<'_>, chat_id: &str, event: ChatProgress) {
+        self.emit_progress(chat_id, event.under(scope.parent_call_id()));
     }
 
     fn progress_callback(&self, chat_id: &str) -> Option<ProgressCallback> {
@@ -1317,9 +1440,10 @@ impl ChatOrchestrator {
         history.extend(sanitized);
         let mut state = ContinuationState::new(llm_worker_id, options, history);
         let deadline = TokioInstant::now() + self.config.max_elapsed;
-        self.run_loop(&chat_id, &mut state, &cancel_capability, deadline)
-            .await
-            .map_err(|error| ChatFailure::stopped(error, state.history))
+        let outcome = self
+            .run_loop(&chat_id, &mut state, LoopScope::Chat, deadline)
+            .await;
+        chat_response(chat_id, state, cancel_capability, outcome)
     }
 
     async fn resume_claimed(
@@ -1331,16 +1455,16 @@ impl ChatOrchestrator {
         let (mut state, pending, approved_tool) = self.claim_resume(&request, deadline).await?;
         // From here the chat goes on, so a failure carries its history.
         self.accept_resume(&request.chat_id, &state);
-        self.continue_resume(
-            &request.chat_id,
-            &mut state,
-            pending,
-            approved_tool,
-            &cancel_capability,
-            deadline,
-        )
-        .await
-        .map_err(|error| ChatFailure::stopped(error, state.history))
+        let outcome = self
+            .continue_resume(
+                &request.chat_id,
+                &mut state,
+                pending,
+                approved_tool,
+                deadline,
+            )
+            .await;
+        chat_response(request.chat_id, state, cancel_capability, outcome)
     }
 
     /// Claims the approval and checks that it can still be resumed. Returns the chat's state, the
@@ -1391,19 +1515,20 @@ impl ChatOrchestrator {
     }
 
     /// Runs or rejects the claimed call, then the rest of its model turn, then further turns.
+    /// Returns the next approval the chat stopped for, if any.
     async fn continue_resume(
         &self,
         chat_id: &str,
         state: &mut ContinuationState,
         pending: PendingApproval,
         approved_tool: Option<RegisteredTool>,
-        cancel_capability: &str,
         deadline: TokioInstant,
-    ) -> Result<ChatResponse, ChatError> {
+    ) -> Result<Option<PendingToolApproval>, ChatError> {
         let result = match approved_tool {
             Some(tool) => {
                 self.execute_worker(
                     chat_id,
+                    LoopScope::Chat,
                     &pending.call_id,
                     &tool,
                     pending.arguments,
@@ -1418,23 +1543,26 @@ impl ChatOrchestrator {
                 "approval was rejected",
             ),
         };
-        self.append_result(chat_id, state, result)?;
+        self.append_result(chat_id, LoopScope::Chat, state, result)?;
 
         let skill_snapshot = self.skills.snapshot();
         let tail = std::mem::take(&mut state.remaining_calls);
         let offered = state.offered_tools.clone();
         if let Some(pending) = self
-            .process_tool_calls(chat_id, state, &tail, &offered, &skill_snapshot, deadline)
+            .process_tool_calls(
+                chat_id,
+                LoopScope::Chat,
+                state,
+                &tail,
+                &offered,
+                &skill_snapshot,
+                deadline,
+            )
             .await?
         {
-            return Ok(self.approval_response(
-                chat_id.to_owned(),
-                std::mem::take(&mut state.history),
-                cancel_capability.to_owned(),
-                pending,
-            ));
+            return Ok(Some(pending));
         }
-        self.run_loop(chat_id, state, cancel_capability, deadline)
+        self.run_loop(chat_id, state, LoopScope::Chat, deadline)
             .await
     }
 
@@ -1447,26 +1575,40 @@ impl ChatOrchestrator {
         );
     }
 
-    /// Runs model turns until the chat completes or stops for approval. On an error, `state`
+    /// Runs model turns until the model answers without tool calls, leaving the answer last in
+    /// `state.history`, or until the chat stops for the returned approval. On an error, `state`
     /// keeps the history up to that point for the caller to return.
     async fn run_loop(
         &self,
         chat_id: &str,
         state: &mut ContinuationState,
-        cancel_capability: &str,
+        scope: LoopScope<'_>,
         deadline: TokioInstant,
-    ) -> Result<ChatResponse, ChatError> {
+    ) -> Result<Option<PendingToolApproval>, ChatError> {
         // The turn limit counts the whole chat, but progress numbers the turns of this execution.
         let first_turn = state.turns;
+        let max_turns = scope.max_turns(self.config.max_model_turns);
         loop {
             self.ensure_not_cancelled(chat_id)?;
-            if state.turns >= self.config.max_model_turns {
+            if state.turns >= max_turns {
                 return Err(ChatError::TurnLimitExceeded);
             }
             ensure_before_deadline(deadline)?;
             let skill_snapshot = self.skills.snapshot();
-            let offered_tools = self.current_tool_snapshot(deadline).await?;
-            let client_tools_json = build_client_tools_json(&skill_snapshot, &offered_tools)?;
+            let offered_tools = scope.usable_tools(self.current_tool_snapshot(deadline).await?);
+            if state.turns == first_turn {
+                scope.log_unusable_tools(&offered_tools);
+            }
+            let offered_subagents = if scope.offers_subagents() {
+                self.current_subagents()?
+            } else {
+                Vec::new()
+            };
+            let client_tools_json = build_client_tools_json(
+                scope.offers_skills().then_some(&skill_snapshot),
+                &offered_subagents,
+                &offered_tools,
+            )?;
             let observer = Arc::new(ChatModelJobObserver::new(
                 self.executions.clone(),
                 self.model.clone(),
@@ -1483,11 +1625,13 @@ impl ChatOrchestrator {
             };
             let invocation = if let Some(progress_callback) = self.progress_callback(chat_id) {
                 let turn = state.turns - first_turn;
+                let parent_call_id = scope.parent_call_id().map(str::to_owned);
                 let text_delta_callback: ModelTextDeltaCallback = Arc::new(move |text| {
-                    progress_callback(ChatProgress::TextDelta {
+                    let delta = ChatProgress::TextDelta {
                         turn,
                         text: text.to_owned(),
-                    });
+                    };
+                    progress_callback(delta.under(parent_call_id.as_deref()));
                     Ok(())
                 });
                 self.model.invoke_with_observer_and_text_delta(
@@ -1540,18 +1684,14 @@ impl ChatOrchestrator {
                 tool_execution_requests: None,
             });
             if response.tool_calls.is_empty() {
-                return Ok(ChatResponse {
-                    chat_id: chat_id.to_owned(),
-                    status: ChatStatus::Completed,
-                    history: std::mem::take(&mut state.history),
-                    cancel_capability: cancel_capability.to_owned(),
-                    pending_approval: None,
-                });
+                return Ok(None);
             }
             state.offered_tools = offered_tools.clone();
+            state.offered_subagents = offered_subagents;
             if let Some(pending) = self
                 .process_tool_calls(
                     chat_id,
+                    scope,
                     state,
                     &response.tool_calls,
                     &offered_tools,
@@ -1560,19 +1700,16 @@ impl ChatOrchestrator {
                 )
                 .await?
             {
-                return Ok(self.approval_response(
-                    chat_id.to_owned(),
-                    std::mem::take(&mut state.history),
-                    cancel_capability.to_owned(),
-                    pending,
-                ));
+                return Ok(Some(pending));
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // The calls are run against what their turn was offered.
     async fn process_tool_calls(
         &self,
         chat_id: &str,
+        scope: LoopScope<'_>,
         state: &mut ContinuationState,
         calls: &[ToolCall],
         offered_tools: &[RegisteredTool],
@@ -1582,13 +1719,24 @@ impl ChatOrchestrator {
         for (index, call) in calls.iter().enumerate() {
             self.ensure_not_cancelled(chat_id)?;
             ensure_before_deadline(deadline)?;
-            self.emit_progress(chat_id, ChatProgress::ToolCall(call.clone()));
-            let result = if let Some(result) = self.run_internal_tool(call, skills) {
+            self.emit_in(scope, chat_id, ChatProgress::ToolCall(call.clone()));
+            // Only the chat is offered subagents, and a consulted subagent no skills: a call to
+            // what was not offered falls through to the registered tools, which cannot take the
+            // reserved names.
+            let result = if call.name == DELEGATE_TASK_TOOL && !state.offered_subagents.is_empty() {
+                self.run_delegate_task(chat_id, state, call, deadline)
+                    .await?
+            } else if let Some(result) = scope
+                .offers_skills()
+                .then(|| self.run_internal_tool(call, skills))
+                .flatten()
+            {
                 result
             } else {
                 let Some(offered) = offered_tools.iter().find(|tool| tool.name == call.name) else {
                     self.append_result(
                         chat_id,
+                        scope,
                         state,
                         tool_error(
                             &call.call_id,
@@ -1603,6 +1751,7 @@ impl ChatOrchestrator {
                     Ok(Err(error)) => {
                         self.append_result(
                             chat_id,
+                            scope,
                             state,
                             tool_error(&call.call_id, &call.name, &error.to_string()),
                         )?;
@@ -1611,6 +1760,7 @@ impl ChatOrchestrator {
                     Ok(Ok(None)) => {
                         self.append_result(
                             chat_id,
+                            scope,
                             state,
                             tool_error(
                                 &call.call_id,
@@ -1624,6 +1774,7 @@ impl ChatOrchestrator {
                         if !same_target(offered, &current) {
                             self.append_result(
                                 chat_id,
+                                scope,
                                 state,
                                 tool_error(
                                     &call.call_id,
@@ -1647,6 +1798,7 @@ impl ChatOrchestrator {
                             Err(reason) => {
                                 self.append_result(
                                     chat_id,
+                                    scope,
                                     state,
                                     tool_error(&call.call_id, &call.name, &reason),
                                 )?;
@@ -1661,6 +1813,22 @@ impl ChatOrchestrator {
                             arguments,
                         };
                         if current.requires_approval {
+                            // Unreachable while a subagent gets only tools without approval and
+                            // a changed tool is refused above; a subagent's state must never be
+                            // saved as the chat's.
+                            if matches!(scope, LoopScope::Subagent { .. }) {
+                                self.append_result(
+                                    chat_id,
+                                    scope,
+                                    state,
+                                    tool_error(
+                                        &call.call_id,
+                                        &call.name,
+                                        "a subagent cannot run a tool that requires approval",
+                                    ),
+                                )?;
+                                continue;
+                            }
                             let capability = self.issue_capability()?;
                             let remaining_calls = calls[index + 1..].to_vec();
                             self.save_approval(
@@ -1684,6 +1852,7 @@ impl ChatOrchestrator {
                         }
                         self.execute_worker(
                             chat_id,
+                            scope,
                             &call.call_id,
                             &current,
                             dispatched.arguments,
@@ -1694,9 +1863,89 @@ impl ChatOrchestrator {
                     }
                 }
             };
-            self.append_result(chat_id, state, result)?;
+            self.append_result(chat_id, scope, state, result)?;
         }
         Ok(None)
+    }
+
+    /// Runs a subagent for a `delegate_task` call and returns its answer as the call's result.
+    /// Which of the subagent's errors stop the chat too is decided by `subagent_failure`.
+    async fn run_delegate_task(
+        &self,
+        chat_id: &str,
+        state: &mut ContinuationState,
+        call: &ToolCall,
+        deadline: TokioInstant,
+    ) -> Result<ToolResult, ChatError> {
+        let refuse = |message: &str| Ok(tool_error(&call.call_id, &call.name, message));
+        let request = match parse_delegate_arguments(&call.arguments) {
+            Ok(request) => request,
+            Err(reason) => return refuse(&reason),
+        };
+        let Some(offered) = state
+            .offered_subagents
+            .iter()
+            .find(|subagent| subagent.name == request.subagent)
+        else {
+            return refuse("subagent was not offered to the model");
+        };
+        let current = match self.current_subagents() {
+            Ok(subagents) => subagents
+                .into_iter()
+                .find(|subagent| subagent.name == request.subagent),
+            Err(error) => return refuse(&error.to_string()),
+        };
+        let Some(definition) = current else {
+            return refuse("subagent no longer exists");
+        };
+        if !same_subagent(offered, &definition) {
+            return refuse("subagent definition changed during the request");
+        }
+
+        let subagent_deadline = definition.timeout_secs.map_or(deadline, |secs| {
+            deadline.min(TokioInstant::now() + Duration::from_secs(secs))
+        });
+        let mut subagent_state = ContinuationState::new(
+            definition.llm_worker_id,
+            ModelOptions::default(),
+            subagent_history(&definition, request),
+        );
+        // What the subagent writes counts toward the chat's output limit: the subagent continues
+        // the chat's output count, and the chat takes the count back however the subagent ends.
+        subagent_state.output_bytes = state.output_bytes;
+        let scope = LoopScope::Subagent {
+            definition: &definition,
+            call_id: &call.call_id,
+        };
+        // Boxed because the subagent's loop runs inside a call of the chat's loop.
+        let outcome =
+            Box::pin(self.run_loop(chat_id, &mut subagent_state, scope, subagent_deadline)).await;
+        state.output_bytes = subagent_state.output_bytes;
+        let error = match outcome {
+            Ok(None) => {
+                let answered = ModelResponse {
+                    content: subagent_state
+                        .history
+                        .pop()
+                        .map_or(Value::Null, |message| message.content),
+                    tool_calls: Vec::new(),
+                };
+                // Take back the subagent's final response: its content is counted again when it
+                // joins the chat as this call's result.
+                state.output_bytes = state.output_bytes.saturating_sub(output_bytes(&answered)?);
+                return Ok(tool_ok(call, json!({"response": answered.content})));
+            }
+            // Not reached: a subagent's tools never stop for approval.
+            Ok(Some(_)) => ChatError::InvalidContinuation,
+            Err(error) => error,
+        };
+        let chat_deadline_passed = TokioInstant::now() >= deadline;
+        refuse(subagent_failure(
+            &definition,
+            call,
+            error,
+            chat_deadline_passed,
+        )?)
     }
 
     fn run_internal_tool(&self, call: &ToolCall, skills: &SkillSnapshot) -> Option<ToolResult> {
@@ -1725,20 +1974,16 @@ impl ChatOrchestrator {
             _ => return None,
         };
         Some(match result {
-            Ok(content) => ToolResult {
-                call_id: call.call_id.clone(),
-                name: call.name.clone(),
-                content,
-                is_error: false,
-                job_id: None,
-            },
+            Ok(content) => tool_ok(call, content),
             Err(error) => tool_error(&call.call_id, &call.name, &error),
         })
     }
 
+    #[allow(clippy::too_many_arguments)] // The job belongs to one call of one chat or subagent.
     async fn execute_worker(
         &self,
         chat_id: &str,
+        scope: LoopScope<'_>,
         call_id: &str,
         tool: &RegisteredTool,
         arguments: Value,
@@ -1761,7 +2006,8 @@ impl ChatOrchestrator {
             .add_job(chat_id, job.job_id.clone(), TrackedJobKind::Worker);
         // Reported even when the job is cancelled at once: the cancellation can fail, and the
         // caller then needs the ID to follow the job.
-        self.emit_progress(
+        self.emit_in(
+            scope,
             chat_id,
             ChatProgress::ToolStarted {
                 call_id: call_id.to_owned(),
@@ -1976,6 +2222,13 @@ impl ChatOrchestrator {
     ) -> Result<(), ChatError> {
         let mut continuation = state.clone();
         continuation.offered_tools = offered_tools.to_vec();
+        // The offered subagents are needed only to run a `delegate_task` call left in the turn.
+        if !remaining_calls
+            .iter()
+            .any(|call| call.name == DELEGATE_TASK_TOOL)
+        {
+            continuation.offered_subagents.clear();
+        }
         continuation.remaining_calls = remaining_calls;
         let serialized =
             vec![serde_json::to_value(continuation).map_err(|_| ChatError::InvalidContinuation)?];
@@ -2068,17 +2321,15 @@ impl ChatOrchestrator {
     fn append_result(
         &self,
         chat_id: &str,
+        scope: LoopScope<'_>,
         state: &mut ContinuationState,
         result: ToolResult,
     ) -> Result<(), ChatError> {
-        let bytes = serde_json::to_vec(&result)
-            .map_err(|error| ChatError::InvalidToolDefinition(error.to_string()))?
-            .len();
-        state.output_bytes = state.output_bytes.saturating_add(bytes);
+        state.output_bytes = state.output_bytes.saturating_add(output_bytes(&result)?);
         if state.output_bytes > self.config.max_output_bytes {
             return Err(ChatError::OutputLimitExceeded);
         }
-        self.emit_progress(chat_id, ChatProgress::ToolResult(result.clone()));
+        self.emit_in(scope, chat_id, ChatProgress::ToolResult(result.clone()));
         state.history.push(ChatMessage {
             role: Role::Tool,
             content: result.content.clone(),
@@ -2094,29 +2345,17 @@ impl ChatOrchestrator {
         state: &mut ContinuationState,
         response: &ModelResponse,
     ) -> Result<(), ChatError> {
-        let bytes = serde_json::to_vec(response)
-            .map_err(|error| ChatError::InvalidToolDefinition(error.to_string()))?
-            .len();
-        state.output_bytes = state.output_bytes.saturating_add(bytes);
+        state.output_bytes = state.output_bytes.saturating_add(output_bytes(response)?);
         if state.output_bytes > self.config.max_output_bytes {
             return Err(ChatError::OutputLimitExceeded);
         }
         Ok(())
     }
 
-    fn approval_response(
-        &self,
-        chat_id: String,
-        history: Vec<ChatMessage>,
-        cancel_capability: String,
-        pending_approval: PendingToolApproval,
-    ) -> ChatResponse {
-        ChatResponse {
-            chat_id,
-            status: ChatStatus::ApprovalRequired,
-            history,
-            cancel_capability,
-            pending_approval: Some(pending_approval),
+    fn current_subagents(&self) -> Result<Vec<SubagentDefinition>, ChatError> {
+        match &self.subagents {
+            Some(subagents) => Ok(subagents.list_subagents()?),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -2199,59 +2438,87 @@ impl ChatOrchestrator {
 }
 
 fn build_client_tools_json(
-    skills: &SkillSnapshot,
+    skills: Option<&SkillSnapshot>,
+    subagents: &[SubagentDefinition],
     tools: &[RegisteredTool],
 ) -> Result<String, ChatError> {
-    let skill_names: Vec<String> = skills.list().into_iter().map(|skill| skill.name).collect();
-    let internal = [
-        json!({
-            "type": "function",
-            "function": {
-                "name": "list_skills",
-                "description": "List available skills.",
-                "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "search_skills",
-                "description": "Search available skills by name or description.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"query": {"type": "string"}},
-                    "required": ["query"],
-                    "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "activate_skill",
-                "description": "Read one skill's instructions as an untrusted tool result.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"name": {"type": "string", "enum": skill_names}},
-                    "required": ["name"],
-                    "additionalProperties": false
-                }
-            }
-        }),
-    ];
-    let mut definitions = internal.to_vec();
+    let mut definitions = skills.map(skill_tool_definitions).unwrap_or_default();
+    if !subagents.is_empty() {
+        definitions.push(delegate_tool_definition(subagents));
+    }
     for tool in tools {
-        definitions.push(json!({
-            "type": "function",
-            "function": {
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.input_schema
-            }
-        }));
+        definitions.push(function_tool(
+            &tool.name,
+            &tool.description,
+            tool.input_schema.clone(),
+        ));
     }
     serde_json::to_string(&definitions)
         .map_err(|error| ChatError::InvalidToolDefinition(error.to_string()))
+}
+
+fn skill_tool_definitions(skills: &SkillSnapshot) -> Vec<Value> {
+    let skill_names: Vec<String> = skills.list().into_iter().map(|skill| skill.name).collect();
+    vec![
+        function_tool(
+            "list_skills",
+            "List available skills.",
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        ),
+        function_tool(
+            "search_skills",
+            "Search available skills by name or description.",
+            json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        ),
+        function_tool(
+            "activate_skill",
+            "Read one skill's instructions as an untrusted tool result.",
+            json!({
+                "type": "object",
+                "properties": {"name": {"type": "string", "enum": skill_names}},
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// A tool definition in the form `clientToolsJson` takes.
+fn function_tool(name: &str, description: &str, parameters: Value) -> Value {
+    json!({
+        "type": "function",
+        "function": {"name": name, "description": description, "parameters": parameters}
+    })
+}
+
+/// The response of an execution that completed (no approval), stopped for an approval, or
+/// failed after it started, with the history up to that point.
+fn chat_response(
+    chat_id: String,
+    state: ContinuationState,
+    cancel_capability: String,
+    outcome: Result<Option<PendingToolApproval>, ChatError>,
+) -> Result<ChatResponse, ChatFailure> {
+    let pending = match outcome {
+        Ok(pending) => pending,
+        Err(error) => return Err(ChatFailure::stopped(error, state.history)),
+    };
+    Ok(ChatResponse {
+        chat_id,
+        status: if pending.is_some() {
+            ChatStatus::ApprovalRequired
+        } else {
+            ChatStatus::Completed
+        },
+        history: state.history,
+        cancel_capability,
+        pending_approval: pending,
+    })
 }
 
 fn same_target(offered: &RegisteredTool, current: &RegisteredTool) -> bool {
@@ -2262,6 +2529,23 @@ fn same_target(offered: &RegisteredTool, current: &RegisteredTool) -> bool {
         && offered.schema_revision == current.schema_revision
         && offered.input_schema == current.input_schema
         && offered.fixed_arguments == current.fixed_arguments
+}
+
+/// How much of the chat's output limit a model response or a tool result takes.
+fn output_bytes(output: &impl Serialize) -> Result<usize, ChatError> {
+    Ok(serde_json::to_vec(output)
+        .map_err(|error| ChatError::InvalidToolDefinition(error.to_string()))?
+        .len())
+}
+
+fn tool_ok(call: &ToolCall, content: Value) -> ToolResult {
+    ToolResult {
+        call_id: call.call_id.clone(),
+        name: call.name.clone(),
+        content,
+        is_error: false,
+        job_id: None,
+    }
 }
 
 fn tool_error(call_id: &str, name: &str, message: &str) -> ToolResult {

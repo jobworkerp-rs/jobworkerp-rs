@@ -5,8 +5,8 @@ use agent_server::{
     approval::MemoryPendingApprovalStore,
     chat::{
         ChatConfig, ChatMessage, ChatOrchestrator, ChatRequest, ChatToolRegistry, ModelInvocation,
-        ModelInvoker, ModelOptions, RegisteredTool, RegistryError, Role, WorkerError,
-        WorkerExecutor, WorkerJob,
+        ModelInvoker, ModelOptions, RegisteredTool, RegistryError, Role, SubagentSource,
+        WorkerError, WorkerExecutor, WorkerJob,
     },
     config::AgentServerConfig,
     grpc::{
@@ -22,6 +22,7 @@ use agent_server::{
     },
     model::{GrpcModelInvoker, ModelTextDeltaCallback},
     skills::SkillCatalog,
+    subagent_registry::SubagentDefinition,
 };
 use async_trait::async_trait;
 use axum::{
@@ -336,7 +337,17 @@ fn environment(skills_root: &Path, registry_path: &Path) -> HashMap<String, Stri
             "AGENT_SERVER_TOOL_REGISTRY_PATH".to_owned(),
             registry_path.display().to_string(),
         ),
+        (
+            "AGENT_SERVER_SUBAGENT_REGISTRY_PATH".to_owned(),
+            subagent_registry_path(registry_path).display().to_string(),
+        ),
     ])
+}
+
+/// The subagent registry sits next to the tool registry, so no test reads one in the working
+/// directory.
+fn subagent_registry_path(registry_path: &Path) -> std::path::PathBuf {
+    registry_path.with_file_name("subagents.json")
 }
 
 fn request(method: &str, uri: &str, token: Option<&str>) -> Request<AxumBody> {
@@ -406,6 +417,14 @@ async fn startup_loads_skills_and_admin_reload_publishes_updates_behind_auth() {
     assert_eq!(tools.status(), StatusCode::OK);
     assert_eq!(response_json(tools).await["tools"][0]["name"], "publish");
 
+    let subagents = app
+        .clone()
+        .oneshot(request("GET", "/v1/subagents", Some("startup-test-secret")))
+        .await
+        .expect("subagent registry response");
+    assert_eq!(subagents.status(), StatusCode::OK);
+    assert_eq!(response_json(subagents).await["subagents"], json!([]));
+
     std::fs::write(
         &skill_file,
         "---\nname: release-notes\ndescription: Draft release notes\n---\nReloaded guidance.\n",
@@ -449,6 +468,31 @@ async fn startup_reports_registry_load_failures_without_echoing_file_contents() 
         Ok(_) => panic!("an invalid registry must prevent startup"),
     };
     assert!(!error.to_string().contains("private-registry-payload"));
+}
+
+#[tokio::test]
+async fn startup_reports_subagent_registry_load_failures_without_echoing_file_contents() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let skills_root = directory.path().join("skills");
+    std::fs::create_dir_all(&skills_root).expect("skills root");
+    let registry_path = directory.path().join("tools.json");
+    std::fs::write(
+        subagent_registry_path(&registry_path),
+        "private-subagent-payload",
+    )
+    .expect("invalid subagent registry file");
+    let config = AgentServerConfig::parse(&environment(&skills_root, &registry_path))
+        .expect("valid bootstrap config");
+
+    let error = match executable::build_application(config, Arc::new(StartupRpc)).await {
+        Err(error) => error,
+        Ok(_) => panic!("an invalid subagent registry must prevent startup"),
+    };
+    assert!(
+        error.to_string().contains("subagent"),
+        "the error names the registry: {error}"
+    );
+    assert!(!error.to_string().contains("private-subagent-payload"));
 }
 
 /// A jobworkerp that takes the connection but never answers, like a server that is stopping.
@@ -612,6 +656,33 @@ async fn chat_model_invoker_uses_selected_worker_and_resume_uses_persisted_selec
         .await
         .expect("restored approval uses its persisted Worker selection");
     assert_eq!(*executor.worker_ids.lock().unwrap(), [41, 41, 73]);
+}
+
+struct FixedSubagents(Vec<SubagentDefinition>);
+
+impl SubagentSource for FixedSubagents {
+    fn list_subagents(&self) -> Result<Vec<SubagentDefinition>, RegistryError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn chat_model_invoker_also_accepts_the_worker_of_a_current_subagent() {
+    let executor = Arc::new(RecordingExecutor::default());
+    let model = executable::SelectedWorkerModelInvoker::new(executor.clone(), Some(41))
+        .with_subagents(Arc::new(FixedSubagents(vec![SubagentDefinition::new(
+            "advisor",
+            "Gives a second opinion",
+            73,
+            "Answer briefly.",
+        )])));
+
+    model
+        .invoke(model_invocation(73))
+        .await
+        .expect("a subagent's Worker may be invoked");
+    assert!(model.invoke(model_invocation(88)).await.is_err());
+    assert_eq!(*executor.worker_ids.lock().unwrap(), [73]);
 }
 
 #[tokio::test]

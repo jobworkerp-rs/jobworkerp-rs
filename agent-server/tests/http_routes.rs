@@ -7,6 +7,7 @@ use agent_server::http::{
     BackendChatStream, BackendError, CancelRequest, CancelResponse, ChatLimit, ChatRequest,
     ChatResponse, ChatStatus, ChatStreamEvent, HttpBackend, HttpConfig, ResumeRequest, SkillDetail,
     SkillDiagnostic, SkillDiagnosticScope, SkillListResponse, SkillReloadResponse,
+    SubagentDeleteResponse, SubagentListResponse, SubagentRecord, SubagentUpsertRequest,
     ToolDeleteResponse, ToolListResponse, ToolRecord, ToolUpsertRequest, UnfinishedCall, router,
 };
 use async_trait::async_trait;
@@ -27,6 +28,8 @@ struct TestBackend {
     last_resume_request: Mutex<Option<ResumeRequest>>,
     last_cancel_request: Mutex<Option<CancelRequest>>,
     last_tool_upsert: Mutex<Option<(String, ToolUpsertRequest)>>,
+    last_subagent_upsert: Mutex<Option<(String, SubagentUpsertRequest)>>,
+    last_subagent_delete: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -105,6 +108,36 @@ impl HttpBackend for TestBackend {
 
     async fn delete_tool(&self, name: String) -> Result<ToolDeleteResponse, BackendError> {
         Ok(ToolDeleteResponse {
+            name,
+            deleted: true,
+        })
+    }
+
+    async fn list_subagents(&self) -> Result<SubagentListResponse, BackendError> {
+        Ok(SubagentListResponse { subagents: vec![] })
+    }
+
+    async fn upsert_subagent(
+        &self,
+        name: String,
+        request: SubagentUpsertRequest,
+    ) -> Result<SubagentRecord, BackendError> {
+        let record = SubagentRecord {
+            name: name.clone(),
+            description: request.description.clone(),
+            llm_worker_id: request.llm_worker_id,
+            tools: request.tools.clone(),
+            instruction: request.instruction.clone(),
+            max_turns: request.max_turns,
+            timeout_secs: request.timeout_secs,
+        };
+        *self.last_subagent_upsert.lock().unwrap() = Some((name, request));
+        Ok(record)
+    }
+
+    async fn delete_subagent(&self, name: String) -> Result<SubagentDeleteResponse, BackendError> {
+        *self.last_subagent_delete.lock().unwrap() = Some(name.clone());
+        Ok(SubagentDeleteResponse {
             name,
             deleted: true,
         })
@@ -1212,6 +1245,129 @@ async fn skills_and_tool_registry_admin_routes_use_typed_backend_operations() {
         .await
         .unwrap();
     assert_eq!(reserved.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn subagent_routes_need_the_admin_token() {
+    let backend = backend();
+    let app = router(external_config(), backend.clone()).unwrap();
+    let definition = json!({
+        "description": "Reviews changes",
+        "llmWorkerId": 21,
+        "tools": ["search"],
+        "instruction": "Review the change.",
+        "maxTurns": 4,
+        "timeoutSecs": 30
+    });
+    let routes = [
+        ("GET", "/v1/subagents", json!({})),
+        ("PUT", "/v1/subagents/reviewer", definition.clone()),
+        ("DELETE", "/v1/subagents/reviewer", json!({})),
+    ];
+
+    for (method, uri, body) in routes.clone() {
+        let anonymous = app
+            .clone()
+            .oneshot(external_request(method, uri, None, body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            anonymous.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri}"
+        );
+        let chat = app
+            .clone()
+            .oneshot(external_request(
+                method,
+                uri,
+                Some("Bearer chat-token-0123456789"),
+                body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    assert!(backend.last_subagent_upsert.lock().unwrap().is_none());
+    assert!(backend.last_subagent_delete.lock().unwrap().is_none());
+
+    for (method, uri, body) in routes {
+        let admin = app
+            .clone()
+            .oneshot(external_request(
+                method,
+                uri,
+                Some("Bearer admin-token-0123456789"),
+                body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(admin.status(), StatusCode::OK, "{method} {uri}");
+    }
+    let (name, request) = backend
+        .last_subagent_upsert
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert_eq!(name, "reviewer");
+    assert_eq!(request.llm_worker_id, 21);
+    assert_eq!(request.tools, ["search"]);
+    assert_eq!(request.instruction, "Review the change.");
+    assert_eq!(request.max_turns, Some(4));
+    assert_eq!(request.timeout_secs, Some(30));
+    assert_eq!(
+        backend.last_subagent_delete.lock().unwrap().as_deref(),
+        Some("reviewer")
+    );
+}
+
+#[tokio::test]
+async fn subagent_routes_refuse_invalid_names_and_bodies_before_the_backend() {
+    let backend = backend();
+    let app = router(local_config(), backend.clone()).unwrap();
+    let definition = json!({
+        "description": "Reviews changes",
+        "llmWorkerId": 21,
+        "instruction": "Review the change."
+    });
+
+    // Tools are optional: a definition without them is a consultation.
+    let consultation = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/v1/subagents/advisor",
+            None,
+            definition.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(consultation.status(), StatusCode::OK);
+    let body = to_bytes(consultation.into_body(), 64 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["tools"], json!([]));
+    assert!(body.get("maxTurns").is_none(), "{body}");
+    *backend.last_subagent_upsert.lock().unwrap() = None;
+
+    let mut unknown_field = definition.clone();
+    unknown_field["requiresApproval"] = json!(false);
+    let cases = [
+        ("PUT", "/v1/subagents/.reviewer", definition.clone()),
+        ("PUT", "/v1/subagents/code%20reviewer", definition.clone()),
+        ("PUT", "/v1/subagents/reviewer", unknown_field),
+        ("DELETE", "/v1/subagents/.reviewer", json!({})),
+    ];
+    for (method, uri, body) in cases {
+        let response = app
+            .clone()
+            .oneshot(request(method, uri, None, body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+    }
+    assert!(backend.last_subagent_upsert.lock().unwrap().is_none());
+    assert!(backend.last_subagent_delete.lock().unwrap().is_none());
 }
 
 #[tokio::test]

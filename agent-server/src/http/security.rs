@@ -146,12 +146,15 @@ enum AccessRole {
     Admin,
 }
 
+/// The collections only the administrator changes or reads.
+const ADMIN_COLLECTIONS: [&str; 3] = ["/v1/skills", "/v1/tools", "/v1/subagents"];
+
 fn route_access(path: &str) -> AccessRole {
-    if path == "/v1/skills"
-        || path.starts_with("/v1/skills/")
-        || path == "/v1/tools"
-        || path.starts_with("/v1/tools/")
-    {
+    let admin = ADMIN_COLLECTIONS.iter().any(|collection| {
+        path.strip_prefix(collection)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    if admin {
         AccessRole::Admin
     } else {
         AccessRole::Chat

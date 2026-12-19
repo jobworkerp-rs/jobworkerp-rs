@@ -12,10 +12,12 @@ use crate::http::{
     ChatContent, ChatEventStream, ChatLimit, ChatMessage, ChatOptions, ChatRequest, ChatResponse,
     ChatStatus, ChatStreamEvent, HttpBackend, MessageRole, PendingCall, Rejection, ResumeRequest,
     SkillDetail, SkillDiagnostic, SkillDiagnosticScope, SkillListResponse, SkillReloadResponse,
-    SkillSummary, ToolDeleteResponse, ToolListResponse, ToolRecord, ToolResult, ToolUpsertRequest,
-    UnfinishedCall,
+    SkillSummary, SubagentDeleteResponse, SubagentListResponse, SubagentRecord,
+    SubagentUpsertRequest, ToolDeleteResponse, ToolListResponse, ToolRecord, ToolResult,
+    ToolUpsertRequest, UnfinishedCall,
 };
 use crate::skills::SkillCatalog;
+use crate::subagent_registry::{SubagentDefinition, SubagentRegistry, SubagentRegistryError};
 use crate::tool_registry::{ToolRegistration, ToolRegistry, ToolRegistryError};
 use async_trait::async_trait;
 use futures_util::stream;
@@ -217,6 +219,8 @@ pub struct AgentBackend {
     factory: Arc<dyn ChatOrchestratorFactory>,
     skills: Arc<SkillCatalog>,
     tools: Arc<ToolRegistry>,
+    /// Without it the subagent routes answer that they are unavailable.
+    subagents: Option<Arc<SubagentRegistry>>,
     capability_issuer: Arc<dyn CapabilityIssuer>,
     approval_ttl: Duration,
     sessions: Arc<Mutex<HashMap<String, ChatSession>>>,
@@ -275,11 +279,24 @@ impl AgentBackend {
             factory,
             skills,
             tools,
+            subagents: None,
             capability_issuer,
             approval_ttl,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             sweeper_started: AtomicBool::new(false),
         }
+    }
+
+    /// Serves the subagent admin routes from this registry.
+    pub fn with_subagents(mut self, subagents: Arc<SubagentRegistry>) -> Self {
+        self.subagents = Some(subagents);
+        self
+    }
+
+    fn subagent_registry(&self) -> Result<&SubagentRegistry, BackendError> {
+        self.subagents
+            .as_deref()
+            .ok_or_else(BackendError::unavailable)
     }
 
     fn ensure_session_sweeper(&self) {
@@ -861,12 +878,7 @@ impl HttpBackend for AgentBackend {
         name: String,
         request: ToolUpsertRequest,
     ) -> Result<ToolRecord, BackendError> {
-        let worker_id = i64::try_from(request.worker_id).map_err(|_| {
-            BackendError::rejected(
-                Rejection::InvalidTool,
-                "the Worker ID is outside the supported range",
-            )
-        })?;
+        let worker_id = request_worker_id(request.worker_id, Rejection::InvalidTool)?;
         let registration = ToolRegistration {
             name: name.clone(),
             description: request.description,
@@ -917,6 +929,83 @@ impl HttpBackend for AgentBackend {
             deleted: true,
         })
     }
+
+    async fn list_subagents(&self) -> Result<SubagentListResponse, BackendError> {
+        let subagents = self
+            .subagent_registry()?
+            .list()
+            .map_err(|error| BackendError::new(error.to_string()))?
+            .into_iter()
+            .map(definition_to_record)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(SubagentListResponse { subagents })
+    }
+
+    async fn upsert_subagent(
+        &self,
+        name: String,
+        request: SubagentUpsertRequest,
+    ) -> Result<SubagentRecord, BackendError> {
+        let definition = SubagentDefinition {
+            name,
+            description: request.description,
+            llm_worker_id: request_worker_id(request.llm_worker_id, Rejection::InvalidSubagent)?,
+            tools: request.tools,
+            instruction: request.instruction,
+            max_turns: request.max_turns,
+            timeout_secs: request.timeout_secs,
+        };
+        self.subagent_registry()?
+            .upsert(definition.clone())
+            .await
+            .map_err(|error| {
+                if error.is_invalid_definition() {
+                    BackendError::rejected(Rejection::InvalidSubagent, error.to_string())
+                } else {
+                    BackendError::new(error.to_string())
+                }
+            })?;
+        definition_to_record(definition)
+    }
+
+    async fn delete_subagent(&self, name: String) -> Result<SubagentDeleteResponse, BackendError> {
+        self.subagent_registry()?
+            .remove(&name)
+            .map_err(|error| match error {
+                SubagentRegistryError::SubagentNotFound { .. } => {
+                    BackendError::rejected(Rejection::SubagentNotFound, error.to_string())
+                }
+                _ => BackendError::new(error.to_string()),
+            })?;
+        Ok(SubagentDeleteResponse {
+            name,
+            deleted: true,
+        })
+    }
+}
+
+/// A Worker ID from a request, which JSON carries unsigned and jobworkerp stores signed.
+fn request_worker_id(worker_id: u64, rejection: Rejection) -> Result<i64, BackendError> {
+    i64::try_from(worker_id).map_err(|_| {
+        BackendError::rejected(rejection, "the Worker ID is outside the supported range")
+    })
+}
+
+/// A registered Worker ID for a response. A registry keeps only positive IDs.
+fn record_worker_id(worker_id: i64) -> Result<u64, BackendError> {
+    u64::try_from(worker_id).map_err(|_| BackendError::new("the registered Worker ID is invalid"))
+}
+
+fn definition_to_record(definition: SubagentDefinition) -> Result<SubagentRecord, BackendError> {
+    Ok(SubagentRecord {
+        llm_worker_id: record_worker_id(definition.llm_worker_id)?,
+        name: definition.name,
+        description: definition.description,
+        tools: definition.tools,
+        instruction: definition.instruction,
+        max_turns: definition.max_turns,
+        timeout_secs: definition.timeout_secs,
+    })
 }
 
 /// Adds what the client learns about a chat that stopped: the limit it reached, if any, and the
@@ -1124,6 +1213,34 @@ impl EventQueue {
     }
 }
 
+/// The SSE event of a tool's progress, or `None` for progress that is not a tool's.
+fn tool_event(progress: ChatProgress) -> Option<ChatStreamEvent> {
+    Some(match progress {
+        ChatProgress::ToolCall(call) => ChatStreamEvent::ToolCall {
+            call_id: call.call_id,
+            name: call.name,
+            arguments: call.arguments,
+        },
+        ChatProgress::ToolStarted {
+            call_id,
+            name,
+            job_id,
+        } => ChatStreamEvent::ToolStarted {
+            call_id,
+            name,
+            job_id,
+        },
+        ChatProgress::ToolResult(result) => ChatStreamEvent::ToolResult {
+            call_id: result.call_id,
+            result: result.content,
+            is_error: result.is_error,
+        },
+        ChatProgress::TextDelta { .. }
+        | ChatProgress::ResumeAccepted { .. }
+        | ChatProgress::Subagent { .. } => return None,
+    })
+}
+
 /// Turns a chat's progress into the events of its SSE response.
 #[derive(Clone)]
 struct StreamProgress {
@@ -1168,32 +1285,42 @@ impl StreamProgress {
     }
 
     fn observe(&self, progress: ChatProgress) {
-        let event = match progress {
-            ChatProgress::TextDelta { turn, text } => return self.push_text_delta(turn, text),
+        match progress {
+            ChatProgress::TextDelta { turn, text } => self.push_text_delta(turn, text),
             ChatProgress::ResumeAccepted {
                 prior_message_count,
-            } => return self.accept_resume(prior_message_count),
-            ChatProgress::ToolCall(call) => ChatStreamEvent::ToolCall {
-                call_id: call.call_id,
-                name: call.name,
-                arguments: call.arguments,
-            },
-            ChatProgress::ToolStarted {
-                call_id,
-                name,
-                job_id,
-            } => ChatStreamEvent::ToolStarted {
-                call_id,
-                name,
-                job_id,
-            },
-            ChatProgress::ToolResult(result) => ChatStreamEvent::ToolResult {
-                call_id: result.call_id,
-                result: result.content,
-                is_error: result.is_error,
-            },
+            } => self.accept_resume(prior_message_count),
+            ChatProgress::Subagent {
+                parent_call_id,
+                progress,
+            } => self.push_subagent_progress(parent_call_id, *progress),
+            progress => {
+                if let Some(event) = tool_event(progress) {
+                    self.queue.push(event);
+                }
+            }
+        }
+    }
+
+    /// A subagent's text is not a turn of the chat's history, so it is left out of the final
+    /// text matching and may be dropped for a slow client: its answer arrives as the result of
+    /// its `delegate_task` call.
+    fn push_subagent_progress(&self, parent_call_id: String, progress: ChatProgress) {
+        let subagent_event = |event| ChatStreamEvent::SubagentProgress {
+            parent_call_id,
+            event: Box::new(event),
         };
-        self.queue.push(event);
+        match progress {
+            ChatProgress::TextDelta { text, .. } => {
+                self.queue
+                    .push_text(subagent_event(ChatStreamEvent::TextDelta { text }));
+            }
+            progress => {
+                if let Some(event) = tool_event(progress).map(subagent_event) {
+                    self.queue.push(event);
+                }
+            }
+        }
     }
 
     fn push_text_delta(&self, turn: usize, text: String) {
@@ -1800,12 +1927,10 @@ fn registration_to_record(
     registration: &ToolRegistration,
     input_schema: Value,
 ) -> Result<ToolRecord, BackendError> {
-    let worker_id = u64::try_from(registration.worker_id)
-        .map_err(|_| BackendError::new("the registered Worker ID is invalid"))?;
     Ok(ToolRecord {
         name: name.to_owned(),
         description: registration.description.clone(),
-        worker_id,
+        worker_id: record_worker_id(registration.worker_id)?,
         method: registration.using.clone(),
         requires_approval: registration.requires_approval,
         input_schema,

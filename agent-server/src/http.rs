@@ -24,11 +24,11 @@ use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
+use crate::names::{RESERVED_TOOL_NAMES, valid_public_name};
 use crate::tool_registry::{valid_fixed_arguments, valid_tool_timeout};
 
 const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONFIGURED_BODY_BYTES: usize = 64 * 1024 * 1024;
-const RESERVED_TOOL_NAMES: [&str; 3] = ["list_skills", "search_skills", "activate_skill"];
 const MAX_IMAGE_BASE64_CHARS: usize = 512 * 1024;
 
 mod security;
@@ -240,6 +240,11 @@ pub fn router(
         .route("/v1/skills/{name}", get(skill_detail))
         .route("/v1/tools", get(list_tools))
         .route("/v1/tools/{name}", put(upsert_tool).delete(delete_tool))
+        .route("/v1/subagents", get(list_subagents))
+        .route(
+            "/v1/subagents/{name}",
+            put(upsert_subagent).delete(delete_subagent),
+        )
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(state.config.max_body_bytes))
         .layer(middleware::from_fn_with_state(
@@ -320,6 +325,22 @@ pub trait HttpBackend: Send + Sync + 'static {
     async fn delete_tool(&self, _name: String) -> Result<ToolDeleteResponse, BackendError> {
         Err(BackendError::unavailable())
     }
+
+    async fn list_subagents(&self) -> Result<SubagentListResponse, BackendError> {
+        Err(BackendError::unavailable())
+    }
+
+    async fn upsert_subagent(
+        &self,
+        _name: String,
+        _request: SubagentUpsertRequest,
+    ) -> Result<SubagentRecord, BackendError> {
+        Err(BackendError::unavailable())
+    }
+
+    async fn delete_subagent(&self, _name: String) -> Result<SubagentDeleteResponse, BackendError> {
+        Err(BackendError::unavailable())
+    }
 }
 
 /// A backend failure is intentionally opaque to HTTP clients; details can be
@@ -350,6 +371,10 @@ pub enum Rejection {
     InvalidTool,
     /// The named tool is not registered.
     ToolNotFound,
+    /// The subagent definition does not fit the registry, jobworkerp or the registered tools.
+    InvalidSubagent,
+    /// The named subagent is not registered.
+    SubagentNotFound,
 }
 
 /// A chat stopped at one of its limits rather than failing.
@@ -511,7 +536,7 @@ impl BackendError {
         self.cancel_capability.as_deref()
     }
 
-    fn unavailable() -> Self {
+    pub(crate) fn unavailable() -> Self {
         Self::new("the route is not implemented by the backend")
     }
 }
@@ -783,6 +808,14 @@ pub enum ChatStreamEvent {
         #[serde(default)]
         is_error: bool,
     },
+    /// A `text_delta`, `tool_call`, `tool_started`, or `tool_result` event of the subagent running
+    /// the chat's `delegate_task` call `parent_call_id`. It comes whole inside its own type so
+    /// that a client that does not know subagents passes over it, rather than taking the
+    /// subagent's calls and text for the chat's own.
+    SubagentProgress {
+        parent_call_id: String,
+        event: Box<ChatStreamEvent>,
+    },
     ApprovalRequired {
         pending_calls: Vec<PendingCall>,
         resume_capability: String,
@@ -858,6 +891,7 @@ impl ChatStreamEvent {
             Self::ToolCall { .. } => "tool_call",
             Self::ToolStarted { .. } => "tool_started",
             Self::ToolResult { .. } => "tool_result",
+            Self::SubagentProgress { .. } => "subagent_progress",
             Self::ApprovalRequired { .. } => "approval_required",
             Self::Completed { .. } => "completed",
             Self::Error { .. } => "error",
@@ -956,6 +990,50 @@ pub struct ToolUpsertRequest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolDeleteResponse {
+    pub name: String,
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubagentListResponse {
+    pub subagents: Vec<SubagentRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubagentRecord {
+    pub name: String,
+    pub description: String,
+    pub llm_worker_id: u64,
+    /// Registered tool names the subagent may call. Empty for a subagent that is only consulted.
+    pub tools: Vec<String>,
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubagentUpsertRequest {
+    pub description: String,
+    pub llm_worker_id: u64,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    pub instruction: String,
+    /// How many model turns one run may take, up to the chat's turn limit.
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    /// How long one run may take, in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubagentDeleteResponse {
     pub name: String,
     pub deleted: bool,
 }
@@ -1113,6 +1191,10 @@ fn backend_failure(route: &'static str, error: &BackendError) -> Response {
     match rejection {
         Rejection::InvalidTool => ApiError::bad_request("invalid_tool", message),
         Rejection::ToolNotFound => ApiError::new(StatusCode::NOT_FOUND, "tool_not_found", message),
+        Rejection::InvalidSubagent => ApiError::bad_request("invalid_subagent", message),
+        Rejection::SubagentNotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "subagent_not_found", message)
+        }
     }
     .into_response()
 }
@@ -1298,6 +1380,47 @@ async fn delete_tool(State(state): State<AppState>, Path(name): Path<String>) ->
         Ok(response) => Json(response).into_response(),
         Err(error) => backend_failure("delete_tool", &error),
     }
+}
+
+async fn list_subagents(State(state): State<AppState>) -> Response {
+    match state.backend.list_subagents().await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => backend_failure("list_subagents", &error),
+    }
+}
+
+/// Only the name is checked here: the registry checks the definition, and its reasons are more
+/// useful to the administrator than a generic refusal.
+async fn upsert_subagent(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let request = match decode_json::<SubagentUpsertRequest>(payload) {
+        Ok(request) => request,
+        Err(error) => return error.into_response(),
+    };
+    if !valid_public_name(&name) {
+        return invalid_subagent_name();
+    }
+    match state.backend.upsert_subagent(name, request).await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => backend_failure("upsert_subagent", &error),
+    }
+}
+
+async fn delete_subagent(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    if !valid_public_name(&name) {
+        return invalid_subagent_name();
+    }
+    match state.backend.delete_subagent(name).await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => backend_failure("delete_subagent", &error),
+    }
+}
+
+fn invalid_subagent_name() -> Response {
+    ApiError::bad_request("invalid_subagent", "the subagent name is invalid").into_response()
 }
 
 async fn not_found() -> Response {
@@ -1575,15 +1698,6 @@ fn valid_capability(capability: &str) -> bool {
     !capability.trim().is_empty()
         && capability.len() <= 2048
         && !capability.chars().any(char::is_whitespace)
-}
-
-fn valid_public_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        && name.as_bytes()[0].is_ascii_alphanumeric()
 }
 
 fn sse_events(

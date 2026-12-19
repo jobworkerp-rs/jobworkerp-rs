@@ -1,6 +1,7 @@
+use agent_server::registry_file::{MAX_REGISTRY_FILE_BYTES, RegistryFileError};
 use agent_server::tool_registry::{
-    MAX_FIXED_ARGUMENTS_BYTES, MAX_REGISTRY_FILE_BYTES, ResolvedInputSchema, SchemaResolutionError,
-    ToolRegistration, ToolRegistry, ToolRegistryError, WorkerSchemaResolver,
+    MAX_FIXED_ARGUMENTS_BYTES, ResolvedInputSchema, SchemaResolutionError, ToolRegistration,
+    ToolRegistry, ToolRegistryError, WorkerSchemaResolver,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -544,7 +545,12 @@ async fn duplicate_and_reserved_names_are_rejected_without_changing_the_registry
             .await,
         Err(ToolRegistryError::DuplicateName { .. })
     ));
-    for reserved in ["list_skills", "search_skills", "activate_skill"] {
+    for reserved in [
+        "list_skills",
+        "search_skills",
+        "activate_skill",
+        "delegate_task",
+    ] {
         assert!(matches!(
             registry
                 .register(registration(reserved, 41, "lookup"))
@@ -713,7 +719,7 @@ async fn failed_atomic_write_keeps_the_live_registry_and_previous_file_unchanged
         registry
             .register(registration("remote_fetch", 42, "fetch"))
             .await,
-        Err(ToolRegistryError::Io { .. })
+        Err(ToolRegistryError::File(RegistryFileError::Io { .. }))
     ));
 
     let entries = registry.list().unwrap();
@@ -730,7 +736,9 @@ async fn startup_rejects_registry_files_larger_than_the_read_bound() {
 
     assert!(matches!(
         ToolRegistry::open(&directory.file(), Arc::new(FakeSchemaResolver::default())).await,
-        Err(ToolRegistryError::RegistryFileTooLarge { .. })
+        Err(ToolRegistryError::File(
+            RegistryFileError::FileTooLarge { .. }
+        ))
     ));
 }
 

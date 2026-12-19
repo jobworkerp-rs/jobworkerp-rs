@@ -11,12 +11,13 @@ use crate::http::HttpConfig;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8181";
 const DEFAULT_TOOL_REGISTRY_PATH: &str = "tool-registry.json";
+const DEFAULT_SUBAGENT_REGISTRY_PATH: &str = "subagent-registry.json";
 const DEFAULT_APPROVAL_TTL_SECS: u64 = 15 * 60;
 const MAX_APPROVAL_TTL_SECS: u64 = 24 * 60 * 60;
 const DEFAULT_CHAT_TIME_LIMIT_SECS: u64 = 60;
 pub const MAX_CHAT_TIME_LIMIT_SECS: u64 = 24 * 60 * 60;
 const DEFAULT_MAX_MODEL_TURNS: u64 = 12;
-const MODEL_TURNS_UPPER_BOUND: u64 = 1000;
+pub(crate) const MODEL_TURNS_UPPER_BOUND: u64 = 1000;
 const MAX_SKILL_ROOTS: usize = 16;
 const MAX_ALLOWLIST_ENTRIES: usize = 64;
 const MAX_PATH_BYTES: usize = 4096;
@@ -24,6 +25,11 @@ const MAX_GRPC_ENDPOINT_BYTES: usize = 2048;
 const MAX_GRPC_AUTH_TOKEN_BYTES: usize = 4096;
 const MAX_TOKEN_BYTES: usize = 4096;
 const MAX_REDIS_URL_BYTES: usize = 2048;
+
+/// Whether a duration in seconds is one a chat time limit may take: from 1 second to 24 hours.
+pub(crate) fn within_chat_time_limits(secs: u64) -> bool {
+    (1..=MAX_CHAT_TIME_LIMIT_SECS).contains(&secs)
+}
 
 /// Redis-backed or process-local storage selected by `STORAGE_TYPE`.
 pub enum AgentServerStorage {
@@ -81,6 +87,7 @@ pub struct AgentServerConfig {
     pub grpc_auth_token: Option<String>,
     pub skills_roots: Vec<PathBuf>,
     pub tool_registry_path: PathBuf,
+    pub subagent_registry_path: PathBuf,
     pub storage: AgentServerStorage,
     pub approval_ttl: Duration,
     /// How long one chat request (a start or a resume) may run.
@@ -126,6 +133,11 @@ impl AgentServerConfig {
             "AGENT_SERVER_TOOL_REGISTRY_PATH",
             DEFAULT_TOOL_REGISTRY_PATH,
         )?;
+        let subagent_registry_path = parse_path(
+            environment,
+            "AGENT_SERVER_SUBAGENT_REGISTRY_PATH",
+            DEFAULT_SUBAGENT_REGISTRY_PATH,
+        )?;
         let approval_ttl = parse_seconds(
             environment,
             BoundedInteger {
@@ -164,6 +176,7 @@ impl AgentServerConfig {
             grpc_auth_token,
             skills_roots,
             tool_registry_path,
+            subagent_registry_path,
             storage,
             approval_ttl,
             chat_time_limit,

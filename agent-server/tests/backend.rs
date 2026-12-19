@@ -17,6 +17,7 @@ use agent_server::{
     http::{HttpConfig, router},
     model::ModelTextDeltaCallback,
     skills::SkillCatalog,
+    subagent_registry::{ChatWorkerChecker, ChatWorkerError, SubagentDefinition, SubagentRegistry},
     tool_registry::{
         ResolvedInputSchema, SchemaResolutionError, ToolRegistration, ToolRegistry,
         WorkerSchemaResolver,
@@ -252,6 +253,25 @@ impl WorkerSchemaResolver for FakeResolver {
     }
 }
 
+/// Every worker is a chat worker except the IDs below.
+struct FakeChatWorkers;
+
+const NOT_CHAT_WORKER_ID: i64 = 76;
+
+#[async_trait]
+impl ChatWorkerChecker for FakeChatWorkers {
+    async fn check_chat_worker(&self, worker_id: i64) -> Result<(), ChatWorkerError> {
+        match worker_id {
+            MISSING_WORKER_ID => Err(ChatWorkerError::WorkerNotFound),
+            NOT_CHAT_WORKER_ID => Err(ChatWorkerError::NotChatWorker),
+            UNREACHABLE_WORKER_ID => Err(ChatWorkerError::Unavailable(
+                "connection refused".to_owned(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 struct TestFactory {
     model: Arc<FakeModel>,
     skills: Arc<SkillCatalog>,
@@ -261,6 +281,7 @@ struct TestFactory {
     chat_config: ChatConfig,
     requests: Mutex<Vec<(i64, Option<agent_server::http::ChatOptions>)>>,
     resume_creations: AtomicBool,
+    subagents: Arc<SubagentRegistry>,
 }
 
 impl TestFactory {
@@ -269,6 +290,7 @@ impl TestFactory {
         skills: Arc<SkillCatalog>,
         registry: Arc<dyn ChatToolRegistry>,
         workers: Arc<FakeWorkers>,
+        subagents: Arc<SubagentRegistry>,
     ) -> Self {
         Self {
             model,
@@ -279,18 +301,22 @@ impl TestFactory {
             chat_config: ChatConfig::default(),
             requests: Mutex::new(Vec::new()),
             resume_creations: AtomicBool::new(false),
+            subagents,
         }
     }
 
     fn build_orchestrator(&self) -> Arc<ChatOrchestrator> {
-        Arc::new(ChatOrchestrator::new(
-            self.model.clone(),
-            self.skills.clone(),
-            self.registry.clone(),
-            self.workers.clone(),
-            self.approvals.clone(),
-            self.chat_config.clone(),
-        ))
+        Arc::new(
+            ChatOrchestrator::new(
+                self.model.clone(),
+                self.skills.clone(),
+                self.registry.clone(),
+                self.workers.clone(),
+                self.approvals.clone(),
+                self.chat_config.clone(),
+            )
+            .with_subagents(self.subagents.clone()),
+        )
     }
 }
 
@@ -319,6 +345,7 @@ struct TestApp {
     factory: Arc<TestFactory>,
     skills: Arc<SkillCatalog>,
     registry: Arc<ToolRegistry>,
+    subagents: Arc<SubagentRegistry>,
     workers: Arc<FakeWorkers>,
 }
 
@@ -340,14 +367,29 @@ async fn test_app_with_config(
     let workers = Arc::new(FakeWorkers::default());
     let chat_registry: Arc<dyn ChatToolRegistry> =
         Arc::new(ToolRegistryAdapter::new(registry.clone()));
-    let mut factory = TestFactory::new(model, skills.clone(), chat_registry, workers.clone());
+    let subagents = Arc::new(
+        SubagentRegistry::open(
+            skills_root.join("subagents.json"),
+            Arc::new(FakeChatWorkers),
+            registry.clone(),
+            chat_config.max_model_turns,
+        )
+        .await
+        .expect("subagent registry opens"),
+    );
+    let mut factory = TestFactory::new(
+        model,
+        skills.clone(),
+        chat_registry,
+        workers.clone(),
+        subagents.clone(),
+    );
     factory.chat_config = chat_config;
     let factory = Arc::new(factory);
-    let backend = Arc::new(AgentBackend::new(
-        factory.clone(),
-        skills.clone(),
-        registry.clone(),
-    ));
+    let backend = Arc::new(
+        AgentBackend::new(factory.clone(), skills.clone(), registry.clone())
+            .with_subagents(subagents.clone()),
+    );
     let config = HttpConfig::local_no_token(
         "127.0.0.1:9000"
             .parse::<SocketAddr>()
@@ -358,6 +400,7 @@ async fn test_app_with_config(
         factory,
         skills,
         registry,
+        subagents,
         workers,
     }
 }
@@ -708,6 +751,143 @@ async fn tool_admin_api_answers_404_for_deleting_an_unregistered_tool() {
     assert_eq!(
         response_json(missing).await["error"]["code"],
         "tool_not_found"
+    );
+}
+
+/// The `reviewer` subagent's definition for `PUT /v1/subagents/reviewer`, with `fields` added or
+/// replaced.
+fn reviewer_subagent(fields: Value) -> Value {
+    let mut definition = json!({
+        "description": "Reviews a change",
+        "llmWorkerId": 21,
+        "tools": ["search"],
+        "instruction": "Review the change and list the problems.",
+        "maxTurns": 4
+    });
+    for (name, value) in fields.as_object().expect("definition fields") {
+        definition[name] = value.clone();
+    }
+    definition
+}
+
+#[tokio::test]
+async fn subagent_admin_api_checks_definitions_against_jobworkerp_and_the_tool_registry() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let test = test_app(Arc::new(FakeModel::new([])), directory.path()).await;
+    for (name, requires_approval) in [("search", false), ("publish", true)] {
+        let tool = test
+            .app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &format!("/v1/tools/{name}"),
+                publish_tool(json!({"requiresApproval": requires_approval})),
+            ))
+            .await
+            .expect("tool upsert response");
+        assert_eq!(tool.status(), StatusCode::OK);
+    }
+    let put = |definition: Value| {
+        test.app
+            .clone()
+            .oneshot(request("PUT", "/v1/subagents/reviewer", definition))
+    };
+
+    let created = put(reviewer_subagent(json!({}))).await.expect("upsert");
+    assert_eq!(created.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(created).await,
+        json!({
+            "name": "reviewer",
+            "description": "Reviews a change",
+            "llmWorkerId": 21,
+            "tools": ["search"],
+            "instruction": "Review the change and list the problems.",
+            "maxTurns": 4
+        })
+    );
+    let updated = put(reviewer_subagent(json!({"tools": [], "timeoutSecs": 30})))
+        .await
+        .expect("update");
+    assert_eq!(updated.status(), StatusCode::OK);
+    assert!(directory.path().join("subagents.json").exists());
+
+    let listed = test
+        .app
+        .clone()
+        .oneshot(request("GET", "/v1/subagents", json!({})))
+        .await
+        .expect("list response");
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed = response_json(listed).await;
+    assert_eq!(listed["subagents"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["subagents"][0]["tools"], json!([]));
+    assert_eq!(listed["subagents"][0]["timeoutSecs"], 30);
+
+    for (fields, reason) in [
+        (
+            json!({"llmWorkerId": MISSING_WORKER_ID}),
+            "worker 404 was not found",
+        ),
+        (
+            json!({"llmWorkerId": NOT_CHAT_WORKER_ID}),
+            "worker 76 is not an LLM worker with the chat method",
+        ),
+        (
+            json!({"llmWorkerId": 1_u64 << 63}),
+            "the Worker ID is outside the supported range",
+        ),
+        (
+            json!({"tools": ["unknown"]}),
+            "tool \"unknown\" is not registered",
+        ),
+        (
+            json!({"tools": ["publish"]}),
+            "tool \"publish\" requires approval",
+        ),
+        (json!({"maxTurns": 13}), "turns"),
+    ] {
+        let refused = put(reviewer_subagent(fields))
+            .await
+            .expect("refused upsert");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{reason}");
+        let body = response_json(refused).await;
+        assert_eq!(body["error"]["code"], "invalid_subagent", "{body}");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains(reason), "{message}");
+    }
+
+    // Agent Server failing to reach jobworkerp is not the caller's mistake.
+    let unreachable = put(reviewer_subagent(
+        json!({"llmWorkerId": UNREACHABLE_WORKER_ID}),
+    ))
+    .await
+    .expect("unreachable upsert");
+    assert_eq!(unreachable.status(), StatusCode::BAD_GATEWAY);
+    let body = response_json(unreachable).await;
+    assert_eq!(body["error"]["code"], "backend_error");
+    assert!(!body.to_string().contains("connection refused"), "{body}");
+
+    let deleted = test
+        .app
+        .clone()
+        .oneshot(request("DELETE", "/v1/subagents/reviewer", json!({})))
+        .await
+        .expect("delete response");
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(deleted).await,
+        json!({"name": "reviewer", "deleted": true})
+    );
+    let missing = test
+        .app
+        .oneshot(request("DELETE", "/v1/subagents/reviewer", json!({})))
+        .await
+        .expect("second delete response");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(missing).await["error"]["code"],
+        "subagent_not_found"
     );
 }
 
@@ -4216,4 +4396,109 @@ async fn a_refused_resume_returns_no_history() {
     assert_eq!(resumed.status(), StatusCode::BAD_GATEWAY);
     let body = response_json(resumed).await;
     assert!(body.get("messages").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn sse_reports_subagent_progress_under_its_delegate_call_and_still_matches_the_final_text() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let model = Arc::new(FakeModel::new([
+        model_response(
+            Value::Null,
+            vec![ToolCall {
+                call_id: "delegate-1".to_owned(),
+                name: "delegate_task".to_owned(),
+                arguments: json!({"subagent": "publisher", "task": "Publish the release"}),
+            }],
+        ),
+        model_response(Value::Null, vec![publish_tool_call("sub-1")]),
+        model_response(json!("Published."), vec![]),
+        model_response(json!("The publisher published it."), vec![]),
+    ]));
+    *model.text_deltas.lock().expect("text delta lock") = VecDeque::from([
+        vec![],
+        vec![],
+        vec!["Publi".to_owned(), "shed.".to_owned()],
+        vec!["The publisher published it.".to_owned()],
+    ]);
+    let test = test_app(model, directory.path()).await;
+    test.registry
+        .register(
+            ToolRegistration::new("publish", "Publish", 71, "publish")
+                .with_requires_approval(false),
+        )
+        .await
+        .expect("tool registration");
+    test.subagents
+        .upsert(
+            SubagentDefinition::new(
+                "publisher",
+                "Publishes releases",
+                21,
+                "Publish what you are asked to.",
+            )
+            .with_tools(["publish"]),
+        )
+        .await
+        .expect("subagent registration");
+
+    let response = test
+        .app
+        .oneshot(request(
+            "POST",
+            "/v1/chats/stream",
+            json!({
+                "llmWorkerId": 23,
+                "messages": [{"role": "USER", "content": {"text": "Publish the release."}}]
+            }),
+        ))
+        .await
+        .expect("SSE response");
+    let output = read_sse_body(response).await;
+
+    let frames = sse_frames(&output);
+    let progress: Vec<String> = frames
+        .iter()
+        .filter(|(event, _)| {
+            event.starts_with("tool_") || event == "text_delta" || event == "subagent_progress"
+        })
+        .map(|(event, envelope)| {
+            // Unwrap a subagent's event from its `subagent_progress`.
+            let (event, payload, parent) = match event.as_str() {
+                "subagent_progress" => {
+                    let inner = &envelope["event"]["event"];
+                    (
+                        inner["type"].as_str().expect("event type"),
+                        inner,
+                        envelope["event"]["parent_call_id"].as_str(),
+                    )
+                }
+                event => (event, &envelope["event"], None),
+            };
+            let subject = payload["call_id"]
+                .as_str()
+                .or_else(|| payload["text"].as_str())
+                .expect("call ID or text");
+            match parent {
+                Some(parent) => format!("{event} {subject} under {parent}"),
+                None => format!("{event} {subject}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        progress,
+        [
+            "tool_call delegate-1",
+            "tool_call sub-1 under delegate-1",
+            "tool_started sub-1 under delegate-1",
+            "tool_result sub-1 under delegate-1",
+            "text_delta Publi under delegate-1",
+            "text_delta shed. under delegate-1",
+            "tool_result delegate-1",
+            "text_delta The publisher published it.",
+        ],
+        "{output}"
+    );
+    // The subagent's text is not a turn of the chat, so the final text still matches.
+    assert_eq!(sse_event_count(&output, "completed"), 1, "{output}");
+    assert_eq!(sse_event_count(&output, "error"), 0, "{output}");
 }

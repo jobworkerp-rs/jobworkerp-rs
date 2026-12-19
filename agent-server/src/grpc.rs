@@ -532,21 +532,9 @@ impl WorkerSchemaResolver for GrpcToolExecutor {
         worker_id: i64,
         using: &str,
     ) -> std::result::Result<ResolvedInputSchema, SchemaResolutionError> {
-        let worker = self
-            .rpc
-            .find_worker(worker_id)
+        let (runner_id, runner) = find_worker_runner(self.rpc.as_ref(), worker_id)
             .await
-            .map_err(|error| SchemaResolutionError::Unavailable(error.to_string()))?
-            .ok_or(SchemaResolutionError::WorkerNotFound)?;
-        let runner_id = worker
-            .runner_id
-            .ok_or(SchemaResolutionError::WorkerNotFound)?
-            .value;
-        let runner = self
-            .rpc
-            .find_runner(runner_id)
-            .await
-            .map_err(|error| SchemaResolutionError::Unavailable(error.to_string()))?
+            .map_err(SchemaResolutionError::Unavailable)?
             .ok_or(SchemaResolutionError::WorkerNotFound)?;
         let (_, method) = resolve_method(&runner, Some(using))
             .map_err(|_| SchemaResolutionError::MethodNotFound)?;
@@ -634,6 +622,29 @@ fn schema_from_args_proto(args_proto: &str) -> std::result::Result<Value, Schema
     Ok(ProtobufDescriptor::message_descriptor_to_json_schema(
         &message,
     ))
+}
+
+/// The worker's runner ID and runner, or `None` when either does not exist. The error is the RPC
+/// failure's text.
+pub async fn find_worker_runner(
+    rpc: &dyn JobworkerpRpc,
+    worker_id: i64,
+) -> std::result::Result<Option<(i64, RunnerData)>, String> {
+    let Some(worker) = rpc
+        .find_worker(worker_id)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let Some(runner_id) = worker.runner_id.map(|id| id.value) else {
+        return Ok(None);
+    };
+    Ok(rpc
+        .find_runner(runner_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|runner| (runner_id, runner)))
 }
 
 /// Resolve only an exact registered method. Implicit dispatch is intentionally limited to `run`.

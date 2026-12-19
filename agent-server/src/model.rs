@@ -6,8 +6,10 @@ use crate::chat::{
     ChatMessage, ModelInvocation, ModelInvoker, ModelJobObserver, ModelResponse, Role, ToolCall,
 };
 use crate::grpc::{
-    OutputChunk, OutputKind, StreamChunkObserver, ToolExecutionResult, ToolExecutor, ToolInvocation,
+    JobworkerpRpc, OutputChunk, OutputKind, StreamChunkObserver, ToolExecutionResult, ToolExecutor,
+    ToolInvocation, find_worker_runner, proto::jobworkerp::data::RunnerType, resolve_method,
 };
+use crate::subagent_registry::{ChatWorkerChecker, ChatWorkerError};
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
@@ -16,6 +18,34 @@ const LLM_CHAT_METHOD: &str = "chat";
 
 /// Receives one validated text delta synchronously; implementations should enqueue without waiting.
 pub type ModelTextDeltaCallback = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync + 'static>;
+
+/// Checks over gRPC that a worker can be invoked like the selected LLM Worker of a chat.
+pub struct GrpcChatWorkerChecker {
+    rpc: Arc<dyn JobworkerpRpc>,
+}
+
+impl GrpcChatWorkerChecker {
+    pub fn new(rpc: Arc<dyn JobworkerpRpc>) -> Self {
+        Self { rpc }
+    }
+}
+
+#[async_trait]
+impl ChatWorkerChecker for GrpcChatWorkerChecker {
+    async fn check_chat_worker(&self, worker_id: i64) -> Result<(), ChatWorkerError> {
+        let (_, runner) = find_worker_runner(self.rpc.as_ref(), worker_id)
+            .await
+            .map_err(ChatWorkerError::Unavailable)?
+            .ok_or(ChatWorkerError::WorkerNotFound)?;
+        // The invoker sends LLM chat arguments, which only the LLM runner's `chat` takes.
+        if runner.runner_type != RunnerType::Llm as i32
+            || resolve_method(&runner, Some(LLM_CHAT_METHOD)).is_err()
+        {
+            return Err(ChatWorkerError::NotChatWorker);
+        }
+        Ok(())
+    }
+}
 
 /// Invokes the `chat` method on one request-selected LLM Worker using manual tool mode.
 pub struct GrpcModelInvoker {
@@ -145,9 +175,9 @@ fn to_runner_arguments(invocation: &ModelInvocation) -> Result<Value, String> {
 
     let client_tools: Value = serde_json::from_str(&invocation.client_tools_json)
         .map_err(|error| format!("client_tools_json is invalid JSON: {error}"))?;
-    if !client_tools.is_array() {
+    let Some(client_tools) = client_tools.as_array() else {
         return Err("client_tools_json must be a JSON array".to_owned());
-    }
+    };
 
     let mut messages = Vec::with_capacity(invocation.history.len());
     for (index, message) in invocation.history.iter().enumerate() {
@@ -166,14 +196,18 @@ fn to_runner_arguments(invocation: &ModelInvocation) -> Result<Value, String> {
     }
 
     let mut arguments = Map::new();
-    arguments.insert(
-        "functionOptions".to_owned(),
+    // With function calling on but no client tools, the LLM runner offers the server's
+    // FunctionSets instead, so a call without tools turns it off.
+    let function_options = if client_tools.is_empty() {
+        json!({"useFunctionCalling": false, "isAutoCalling": false})
+    } else {
         json!({
             "useFunctionCalling": true,
             "isAutoCalling": false,
             "clientToolsJson": invocation.client_tools_json,
-        }),
-    );
+        })
+    };
+    arguments.insert("functionOptions".to_owned(), function_options);
     arguments.insert("messages".to_owned(), Value::Array(messages));
     if !options.is_empty() {
         arguments.insert("options".to_owned(), Value::Object(options));

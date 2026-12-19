@@ -349,6 +349,27 @@ async fn live_text_invocation_requests_a_streamed_chat_job() {
     assert!(requests[0].stream);
 }
 
+/// A model given no tools at all (a consulted subagent) must not get the server's FunctionSets
+/// instead, which jobworkerp would use when function calling is on without client tools.
+#[tokio::test]
+async fn an_invocation_without_tools_turns_function_calling_off() {
+    let executor = Arc::new(FakeToolExecutor::with_result(direct_result(
+        31,
+        json!({"content": {"text": "advice"}, "done": true}),
+    )));
+    let model = GrpcModelInvoker::new(31, executor.clone());
+    let mut without_tools = invocation(vec![text_message(Role::User, "advise")]);
+    without_tools.client_tools_json = "[]".to_owned();
+
+    model.invoke(without_tools).await.unwrap();
+
+    let requests = executor.invocations();
+    assert_eq!(
+        requests[0].arguments["functionOptions"],
+        json!({"useFunctionCalling": false, "isAutoCalling": false})
+    );
+}
+
 #[tokio::test]
 async fn result_from_another_method_is_rejected() {
     let mut execution = direct_result(31, json!({"content": {"text": "x"}, "done": true}));

@@ -1,13 +1,14 @@
 use agent_server::approval::MemoryPendingApprovalStore;
 use agent_server::chat::{
-    ChatConfig, ChatError, ChatFailure, ChatMessage, ChatOrchestrator, ChatProgress, ChatRequest,
-    ChatResponse, ChatStatus, ChatToolRegistry, ModelInvocation, ModelInvoker, ModelJobObserver,
-    ModelOptions, ModelResponse, ProgressCallback, RegisteredTool, RegistryError, ResumeRequest,
-    Role, ToolCall, UnfinishedToolCall, WorkerError, WorkerExecutor, WorkerJob, WorkerOutput,
-    WorkerWaitError,
+    AGENT_SERVER_INSTRUCTION, ChatConfig, ChatError, ChatFailure, ChatMessage, ChatOrchestrator,
+    ChatProgress, ChatRequest, ChatResponse, ChatStatus, ChatToolRegistry, ModelInvocation,
+    ModelInvoker, ModelJobObserver, ModelOptions, ModelResponse, ProgressCallback, RegisteredTool,
+    RegistryError, ResumeRequest, Role, SubagentSource, ToolCall, ToolResult, UnfinishedToolCall,
+    WorkerError, WorkerExecutor, WorkerJob, WorkerOutput, WorkerWaitError,
 };
 use agent_server::model::ModelTextDeltaCallback;
 use agent_server::skills::SkillCatalog;
+use agent_server::subagent_registry::SubagentDefinition;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -22,19 +23,26 @@ fn chat_error<T>(result: &Result<T, ChatFailure>) -> Result<&T, &ChatError> {
     result.as_ref().map_err(|failure| &failure.error)
 }
 
+type InvocationHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 struct FakeModel {
     responses: Mutex<VecDeque<ModelResponse>>,
     invocations: Mutex<Vec<ModelInvocation>>,
     delay: std::time::Duration,
+    /// A model Worker whose invocations wait this long instead of `delay`.
+    slow_worker: Option<(i64, std::time::Duration)>,
+    /// A model Worker whose invocations fail.
+    failing_worker: Option<i64>,
+    /// Runs while the first invocation is in flight.
+    on_first_invocation: Mutex<Option<InvocationHook>>,
 }
 
 impl FakeModel {
     fn with_responses(responses: impl IntoIterator<Item = ModelResponse>) -> Self {
         Self {
             responses: Mutex::new(responses.into_iter().collect()),
-            invocations: Mutex::new(Vec::new()),
-            delay: std::time::Duration::ZERO,
+            ..Self::default()
         }
     }
 
@@ -42,13 +50,49 @@ impl FakeModel {
         self.delay = delay;
         self
     }
+
+    fn slow_for(mut self, worker_id: i64, delay: std::time::Duration) -> Self {
+        self.slow_worker = Some((worker_id, delay));
+        self
+    }
+
+    fn failing_for(mut self, worker_id: i64) -> Self {
+        self.failing_worker = Some(worker_id);
+        self
+    }
+
+    fn on_first_invocation(self, hook: impl FnOnce() + Send + 'static) -> Self {
+        *self.on_first_invocation.lock().unwrap() = Some(Box::new(hook));
+        self
+    }
+
+    fn worker_ids(&self) -> Vec<i64> {
+        self.invocations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|invocation| invocation.llm_worker_id)
+            .collect()
+    }
 }
 
 #[async_trait]
 impl ModelInvoker for FakeModel {
     async fn invoke(&self, invocation: ModelInvocation) -> Result<ModelResponse, String> {
+        let worker_id = invocation.llm_worker_id;
         self.invocations.lock().unwrap().push(invocation);
-        tokio::time::sleep(self.delay).await;
+        let hook = self.on_first_invocation.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let delay = match self.slow_worker {
+            Some((slow, delay)) if slow == worker_id => delay,
+            _ => self.delay,
+        };
+        tokio::time::sleep(delay).await;
+        if self.failing_worker == Some(worker_id) {
+            return Err("provider is unavailable: internal detail".to_owned());
+        }
         self.responses
             .lock()
             .unwrap()
@@ -3381,17 +3425,35 @@ fn tool_events(progress: &Mutex<Vec<ChatProgress>>) -> Vec<String> {
         .lock()
         .unwrap()
         .iter()
-        .filter_map(|event| match event {
-            ChatProgress::ToolCall(call) => Some(format!("call {}", call.call_id)),
-            ChatProgress::ToolStarted {
-                call_id,
-                name,
-                job_id,
-            } => Some(format!("started {call_id} {name} {job_id}")),
-            ChatProgress::ToolResult(result) => Some(format!("result {}", result.call_id)),
-            _ => None,
+        .filter(|event| {
+            matches!(
+                event,
+                ChatProgress::ToolCall(_)
+                    | ChatProgress::ToolStarted { .. }
+                    | ChatProgress::ToolResult(_)
+            )
         })
+        .map(progress_line)
         .collect()
+}
+
+/// One progress event, written compactly so a whole sequence can be compared.
+fn progress_line(event: &ChatProgress) -> String {
+    match event {
+        ChatProgress::TextDelta { turn, text } => format!("text {turn} {text}"),
+        ChatProgress::ToolCall(call) => format!("call {}", call.call_id),
+        ChatProgress::ToolStarted {
+            call_id,
+            name,
+            job_id,
+        } => format!("started {call_id} {name} {job_id}"),
+        ChatProgress::ToolResult(result) => format!("result {}", result.call_id),
+        ChatProgress::ResumeAccepted { .. } => "resume accepted".to_owned(),
+        ChatProgress::Subagent {
+            parent_call_id,
+            progress,
+        } => format!("{parent_call_id} > {}", progress_line(progress)),
+    }
 }
 
 fn job_ids(history: &[ChatMessage]) -> Vec<(String, Option<String>)> {
@@ -3834,4 +3896,934 @@ async fn a_later_execution_without_a_callback_sends_nothing_to_an_earlier_one() 
 
     assert_eq!(completed.status, ChatStatus::Completed);
     assert_eq!(progress.lock().unwrap().len(), streamed);
+}
+
+#[derive(Default)]
+struct FakeSubagents(RwLock<Vec<SubagentDefinition>>);
+
+impl FakeSubagents {
+    fn with(definitions: impl IntoIterator<Item = SubagentDefinition>) -> Arc<Self> {
+        Arc::new(Self(RwLock::new(definitions.into_iter().collect())))
+    }
+
+    fn replace(&self, definitions: Vec<SubagentDefinition>) {
+        *self.0.write().unwrap() = definitions;
+    }
+}
+
+impl SubagentSource for FakeSubagents {
+    fn list_subagents(&self) -> Result<Vec<SubagentDefinition>, RegistryError> {
+        Ok(self.0.read().unwrap().clone())
+    }
+}
+
+const RESEARCHER_WORKER: i64 = 23;
+const ADVISOR_WORKER: i64 = 29;
+
+fn researcher() -> SubagentDefinition {
+    SubagentDefinition::new(
+        "researcher",
+        "Looks things up in the catalog",
+        RESEARCHER_WORKER,
+        "You research catalog entries.",
+    )
+    .with_tools(["catalog_lookup"])
+}
+
+fn advisor() -> SubagentDefinition {
+    SubagentDefinition::new(
+        "advisor",
+        "Gives a second opinion",
+        ADVISOR_WORKER,
+        "You review plans and answer briefly.",
+    )
+}
+
+fn subagent_service(
+    model: Arc<FakeModel>,
+    catalog: Arc<SkillCatalog>,
+    registry: Arc<FakeRegistry>,
+    workers: Arc<dyn WorkerExecutor>,
+    subagents: Arc<FakeSubagents>,
+    config: ChatConfig,
+) -> ChatOrchestrator {
+    orchestrator_with_invoker(model, catalog, registry, workers, config).with_subagents(subagents)
+}
+
+fn delegate(call_id: &str, subagent: &str, task: &str) -> ToolCall {
+    call(
+        call_id,
+        "delegate_task",
+        json!({"subagent": subagent, "task": task}),
+    )
+}
+
+fn tool_calls(calls: Vec<ToolCall>) -> ModelResponse {
+    ModelResponse {
+        content: Value::Null,
+        tool_calls: calls,
+    }
+}
+
+fn offered_tool_names(invocation: &ModelInvocation) -> Vec<String> {
+    let definitions: Value = serde_json::from_str(&invocation.client_tools_json).unwrap();
+    definitions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The result a call got, from the history of a later model turn.
+fn result_of<'a>(history: &'a [ChatMessage], call_id: &str) -> &'a ToolResult {
+    history
+        .iter()
+        .flat_map(|message| message.tool_results.iter())
+        .find(|result| result.call_id == call_id)
+        .unwrap_or_else(|| panic!("no result for {call_id}"))
+}
+
+fn assert_tool_error(result: &ToolResult, message: &str) {
+    assert!(result.is_error, "{result:?}");
+    assert_eq!(result.content, json!({"error": message}));
+}
+
+#[tokio::test]
+async fn a_delegated_task_runs_on_the_subagents_model_with_only_its_tools() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        tool_calls(vec![delegate(
+            "delegate-1",
+            "researcher",
+            "Find entries for q",
+        )]),
+        tool_calls(vec![call("sub-1", "catalog_lookup", json!({"query": "q"}))]),
+        final_response("Found three entries."),
+        final_response("The researcher found three entries."),
+    ]));
+    let registry = Arc::new(FakeRegistry::with_tools([
+        worker_tool("catalog_lookup", 77, "lookup", false),
+        worker_tool("order_lookup", 78, "lookup", false),
+        worker_tool("approval_lookup", 79, "lookup", true),
+    ]));
+    let workers = Arc::new(FakeWorkers::default());
+    // Tools that need approval or were removed since the definition was saved are left out.
+    let definition =
+        researcher().with_tools(["catalog_lookup", "approval_lookup", "removed_lookup"]);
+    let service = subagent_service(
+        model.clone(),
+        directory.skill_catalog(),
+        registry,
+        workers.clone(),
+        FakeSubagents::with([definition]),
+        ChatConfig::default(),
+    );
+    let (progress, callback) = progress_recorder();
+
+    let result = service
+        .chat_with_progress(
+            chat_request(
+                "chat-delegate",
+                vec![user_message("Ask the researcher about q")],
+            ),
+            callback,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ChatStatus::Completed);
+    assert_eq!(
+        model.worker_ids(),
+        [17, RESEARCHER_WORKER, RESEARCHER_WORKER, 17]
+    );
+    let invocations = model.invocations.lock().unwrap();
+    assert_eq!(
+        offered_tool_names(&invocations[0]),
+        [
+            "list_skills",
+            "search_skills",
+            "activate_skill",
+            "delegate_task",
+            "approval_lookup",
+            "catalog_lookup",
+            "order_lookup"
+        ]
+    );
+    let offered: Value = serde_json::from_str(&invocations[0].client_tools_json).unwrap();
+    let delegate_definition = &offered[3]["function"];
+    assert_eq!(
+        delegate_definition["parameters"]["properties"]["subagent"]["enum"],
+        json!(["researcher"])
+    );
+    assert!(
+        delegate_definition["description"]
+            .as_str()
+            .unwrap()
+            .contains("researcher: Looks things up in the catalog")
+    );
+
+    let subagent_turn = &invocations[1];
+    assert_eq!(
+        offered_tool_names(subagent_turn),
+        [
+            "list_skills",
+            "search_skills",
+            "activate_skill",
+            "catalog_lookup"
+        ]
+    );
+    assert_eq!(subagent_turn.options, ModelOptions::default());
+    assert_eq!(subagent_turn.history.len(), 2);
+    assert_eq!(subagent_turn.history[0].role, Role::System);
+    let system = subagent_turn.history[0].content.as_str().unwrap();
+    assert!(system.starts_with(AGENT_SERVER_INSTRUCTION));
+    assert!(system.ends_with("You research catalog entries."));
+    assert_eq!(subagent_turn.history[1], user_message("Find entries for q"));
+
+    {
+        let calls = workers.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "catalog_lookup");
+    }
+    let delegated = result_of(&invocations[3].history, "delegate-1");
+    assert!(!delegated.is_error);
+    assert_eq!(
+        delegated.content,
+        json!({"response": "Found three entries."})
+    );
+    // The subagent's own turns stay out of the chat, and its progress is not the chat's own.
+    assert!(
+        result
+            .history
+            .iter()
+            .flat_map(|message| message.tool_calls.iter())
+            .all(|call| call.call_id != "sub-1")
+    );
+    assert_eq!(
+        tool_events(&progress),
+        ["call delegate-1", "result delegate-1"]
+    );
+}
+
+#[tokio::test]
+async fn a_consulted_subagent_gets_no_tools_and_cannot_call_any() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        tool_calls(vec![call(
+            "consult-1",
+            "delegate_task",
+            json!({
+                "subagent": "advisor",
+                "task": "Review the plan",
+                "context": "The plan has two steps."
+            }),
+        )]),
+        tool_calls(vec![
+            call(
+                "skill-1",
+                "activate_skill",
+                json!({"name": "release-notes"}),
+            ),
+            delegate("nested-1", "advisor", "Ask again"),
+            call("tool-1", "catalog_lookup", json!({"query": "q"})),
+        ]),
+        final_response("The plan looks sound."),
+        final_response("The advisor approves."),
+    ]));
+    let workers = Arc::new(FakeWorkers::default());
+    let service = subagent_service(
+        model.clone(),
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        workers.clone(),
+        FakeSubagents::with([advisor()]),
+        ChatConfig::default(),
+    );
+
+    let result = service
+        .chat(chat_request(
+            "chat-consult",
+            vec![user_message("Get a second opinion")],
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ChatStatus::Completed);
+    assert_eq!(model.worker_ids(), [17, ADVISOR_WORKER, ADVISOR_WORKER, 17]);
+    let invocations = model.invocations.lock().unwrap();
+    assert_eq!(invocations[1].client_tools_json, "[]");
+    assert_eq!(
+        invocations[1].history[0],
+        ChatMessage::new(Role::System, json!("You review plans and answer briefly."))
+    );
+    let task = invocations[1].history[1].content.as_str().unwrap();
+    assert!(task.contains("Review the plan"));
+    assert!(task.contains("The plan has two steps."));
+    for call_id in ["skill-1", "nested-1", "tool-1"] {
+        assert_tool_error(
+            result_of(&invocations[2].history, call_id),
+            "tool was not offered to the model",
+        );
+    }
+    assert!(workers.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        result_of(&invocations[3].history, "consult-1").content,
+        json!({"response": "The plan looks sound."})
+    );
+}
+
+#[tokio::test]
+async fn delegate_task_is_offered_only_when_a_subagent_is_defined() {
+    for subagents in [None, Some(FakeSubagents::with(Vec::new()))] {
+        let directory = TestDirectory::new();
+        let model = Arc::new(FakeModel::with_responses([
+            tool_calls(vec![delegate("delegate-1", "researcher", "Find q")]),
+            final_response("Nobody to delegate to."),
+        ]));
+        let mut service = orchestrator(
+            model.clone(),
+            directory.skill_catalog(),
+            Arc::new(FakeRegistry::default()),
+            Arc::new(FakeWorkers::default()),
+        );
+        if let Some(subagents) = subagents {
+            service = service.with_subagents(subagents);
+        }
+
+        service
+            .chat(chat_request(
+                "chat-no-subagents",
+                vec![user_message("Find q")],
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(model.worker_ids(), [17, 17]);
+        let invocations = model.invocations.lock().unwrap();
+        assert_eq!(
+            offered_tool_names(&invocations[0]),
+            ["list_skills", "search_skills", "activate_skill"]
+        );
+        assert_tool_error(
+            result_of(&invocations[1].history, "delegate-1"),
+            "tool was not offered to the model",
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_delegate_task_arguments_are_refused_without_running_a_subagent() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        tool_calls(vec![
+            delegate("unknown", "nobody", "Find q"),
+            call(
+                "missing-task",
+                "delegate_task",
+                json!({"subagent": "researcher"}),
+            ),
+            delegate("blank-task", "researcher", "  "),
+            call(
+                "extra-field",
+                "delegate_task",
+                json!({"subagent": "researcher", "task": "Find q", "priority": 1}),
+            ),
+            call(
+                "not-text",
+                "delegate_task",
+                json!({"subagent": "researcher", "task": ["Find q"]}),
+            ),
+        ]),
+        final_response("Nothing was delegated."),
+    ]));
+    let service = subagent_service(
+        model.clone(),
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        Arc::new(FakeWorkers::default()),
+        FakeSubagents::with([researcher()]),
+        ChatConfig::default(),
+    );
+
+    service
+        .chat(chat_request(
+            "chat-bad-delegate",
+            vec![user_message("Find q")],
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(model.worker_ids(), [17, 17]);
+    let invocations = model.invocations.lock().unwrap();
+    let history = &invocations[1].history;
+    assert_tool_error(
+        result_of(history, "unknown"),
+        "subagent was not offered to the model",
+    );
+    for call_id in ["missing-task", "blank-task", "extra-field", "not-text"] {
+        assert!(result_of(history, call_id).is_error, "{call_id}");
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_that_reaches_its_turn_limit_or_fails_returns_an_error_and_the_chat_goes_on() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(
+        FakeModel::with_responses([
+            tool_calls(vec![
+                delegate("turns-1", "researcher", "Find q"),
+                delegate("failed-1", "advisor", "Review the plan"),
+            ]),
+            tool_calls(vec![call("sub-1", "catalog_lookup", json!({"query": "q"}))]),
+            final_response("Neither subagent answered."),
+        ])
+        .failing_for(ADVISOR_WORKER),
+    );
+    let workers = Arc::new(FakeWorkers::default());
+    let service = subagent_service(
+        model.clone(),
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        workers.clone(),
+        FakeSubagents::with([researcher().with_max_turns(1), advisor()]),
+        ChatConfig::default(),
+    );
+
+    let result = service
+        .chat(chat_request(
+            "chat-subagent-errors",
+            vec![user_message("Go")],
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ChatStatus::Completed);
+    assert_eq!(
+        model.worker_ids(),
+        [17, RESEARCHER_WORKER, ADVISOR_WORKER, 17]
+    );
+    // The subagent's one turn ran its tool before the limit stopped it.
+    assert_eq!(workers.calls.lock().unwrap().len(), 1);
+    let invocations = model.invocations.lock().unwrap();
+    let history = &invocations[3].history;
+    assert_tool_error(
+        result_of(history, "turns-1"),
+        "subagent reached its turn limit",
+    );
+    // The model's own error text stays in the log, not in the chat.
+    assert_tool_error(
+        result_of(history, "failed-1"),
+        "subagent model invocation failed",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_subagent_past_its_own_time_limit_returns_an_error_and_the_chat_goes_on() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(
+        FakeModel::with_responses([
+            tool_calls(vec![delegate("slow-1", "researcher", "Find q")]),
+            final_response("The researcher was too slow."),
+        ])
+        .slow_for(RESEARCHER_WORKER, std::time::Duration::from_secs(30)),
+    );
+    let service = subagent_service(
+        model.clone(),
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        Arc::new(FakeWorkers::default()),
+        FakeSubagents::with([researcher().with_timeout_secs(5)]),
+        ChatConfig::default(),
+    );
+
+    let result = service
+        .chat(chat_request("chat-slow-subagent", vec![user_message("Go")]))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ChatStatus::Completed);
+    assert_eq!(model.worker_ids(), [17, RESEARCHER_WORKER, 17]);
+    let invocations = model.invocations.lock().unwrap();
+    assert_tool_error(
+        result_of(&invocations[2].history, "slow-1"),
+        "subagent reached its time limit",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_subagent_tool_job_past_the_subagents_time_limit_is_left_running() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        tool_calls(vec![delegate("slow-1", "researcher", "Find q")]),
+        tool_calls(vec![call("sub-1", "catalog_lookup", json!({"query": "q"}))]),
+        final_response("The researcher ran out of time."),
+    ]));
+    let workers = Arc::new(TimeoutWorkers::default());
+    let service = subagent_service(
+        model.clone(),
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        workers.clone(),
+        FakeSubagents::with([researcher().with_timeout_secs(5)]),
+        ChatConfig::default(),
+    );
+
+    let result = service
+        .chat(chat_request(
+            "chat-subagent-tool-timeout",
+            vec![user_message("Go")],
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ChatStatus::Completed);
+    assert_eq!(workers.detached.lock().unwrap().as_slice(), ["timeout-job"]);
+    assert!(workers.cancellation_attempts.lock().unwrap().is_empty());
+    assert!(!service.has_pending_jobs("chat-subagent-tool-timeout"));
+    let invocations = model.invocations.lock().unwrap();
+    assert_tool_error(
+        result_of(&invocations[2].history, "slow-1"),
+        "subagent reached its time limit",
+    );
+}
+
+#[tokio::test]
+async fn the_chat_time_limit_inside_a_subagent_stops_the_chat_at_the_delegate_call() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        tool_calls(vec![delegate("delegate-1", "researcher", "Find q")]),
+        tool_calls(vec![call("sub-1", "catalog_lookup", json!({"query": "q"}))]),
+    ]));
+    let workers = Arc::new(TimeoutWorkers::default());
+    let service = subagent_service(
+        model.clone(),
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        workers.clone(),
+        FakeSubagents::with([researcher()]),
+        ChatConfig {
+            max_elapsed: std::time::Duration::from_millis(100),
+            ..ChatConfig::default()
+        },
+    );
+
+    let result = service
+        .chat(chat_request(
+            "chat-deadline-in-subagent",
+            vec![user_message("Go")],
+        ))
+        .await;
+
+    // The caller knows only the chat's calls, so the subagent's job is reported under the
+    // delegate call that started it.
+    match chat_error(&result) {
+        Err(ChatError::TimeLimitExceeded { unfinished_calls }) => assert_eq!(
+            unfinished_calls.as_slice(),
+            [UnfinishedToolCall {
+                call_id: "delegate-1".to_owned(),
+                name: "delegate_task".to_owned(),
+                job_id: "timeout-job".to_owned(),
+            }]
+        ),
+        other => panic!("expected the time limit, got {other:?}"),
+    }
+    let history = result.unwrap_err().history.unwrap();
+    let last = history.last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert_eq!(last.tool_calls[0].call_id, "delegate-1");
+    assert_eq!(workers.detached.lock().unwrap().as_slice(), ["timeout-job"]);
+}
+
+#[tokio::test]
+async fn cancelling_the_chat_stops_the_tool_job_of_a_running_subagent() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(FakeModel::with_responses([
+        tool_calls(vec![delegate("delegate-1", "researcher", "Find q")]),
+        tool_calls(vec![call("sub-1", "catalog_lookup", json!({"query": "q"}))]),
+    ]));
+    let workers = Arc::new(BlockingWorkers::default());
+    let service = Arc::new(subagent_service(
+        model.clone(),
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        workers.clone(),
+        FakeSubagents::with([researcher()]),
+        ChatConfig::default(),
+    ));
+    let capability = service
+        .prepare_chat_execution("chat-cancel-subagent")
+        .unwrap();
+    let started = workers.started.notified();
+    let chat_service = service.clone();
+    let chat = tokio::spawn(async move {
+        chat_service
+            .chat(chat_request(
+                "chat-cancel-subagent",
+                vec![user_message("Go")],
+            ))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), started)
+        .await
+        .unwrap();
+
+    assert!(
+        service
+            .cancel_all_jobs("chat-cancel-subagent", &capability)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        chat_error(&chat.await.unwrap()),
+        Err(ChatError::Cancelled)
+    ));
+    assert_eq!(workers.cancelled.lock().unwrap().as_slice(), ["owned-job"]);
+    assert_eq!(model.worker_ids(), [17, RESEARCHER_WORKER]);
+}
+
+#[tokio::test]
+async fn a_subagent_changed_or_removed_after_it_was_offered_is_not_run() {
+    let changes: [(Option<SubagentDefinition>, Option<&str>); 5] = [
+        (
+            Some(SubagentDefinition {
+                instruction: "You write poems.".to_owned(),
+                ..researcher()
+            }),
+            Some("subagent definition changed during the request"),
+        ),
+        (
+            Some(SubagentDefinition {
+                llm_worker_id: 99,
+                ..researcher()
+            }),
+            Some("subagent definition changed during the request"),
+        ),
+        (
+            Some(researcher().with_tools(["order_lookup"])),
+            Some("subagent definition changed during the request"),
+        ),
+        (None, Some("subagent no longer exists")),
+        // What the model reads to choose a subagent does not change what runs.
+        (
+            Some(SubagentDefinition {
+                description: "Finds catalog entries".to_owned(),
+                ..researcher()
+            }),
+            None,
+        ),
+    ];
+    for (change, refusal) in changes {
+        let directory = TestDirectory::new();
+        let subagents = FakeSubagents::with([researcher()]);
+        let changed = subagents.clone();
+        let model = Arc::new(
+            FakeModel::with_responses([
+                tool_calls(vec![delegate("delegate-1", "researcher", "Find q")]),
+                final_response("Found q."),
+                final_response("Done."),
+            ])
+            .on_first_invocation(move || changed.replace(change.into_iter().collect())),
+        );
+        let service = subagent_service(
+            model.clone(),
+            directory.skill_catalog(),
+            Arc::new(FakeRegistry::with_tools([
+                worker_tool("catalog_lookup", 77, "lookup", false),
+                worker_tool("order_lookup", 78, "lookup", false),
+            ])),
+            Arc::new(FakeWorkers::default()),
+            subagents,
+            ChatConfig::default(),
+        );
+
+        service
+            .chat(chat_request(
+                "chat-changed-subagent",
+                vec![user_message("Go")],
+            ))
+            .await
+            .unwrap();
+
+        let invocations = model.invocations.lock().unwrap();
+        let result = result_of(&invocations.last().unwrap().history, "delegate-1");
+        match refusal {
+            Some(message) => {
+                assert_eq!(invocations.len(), 2);
+                assert_tool_error(result, message);
+            }
+            None => {
+                assert_eq!(invocations[1].llm_worker_id, RESEARCHER_WORKER);
+                assert_eq!(result.content, json!({"response": "Found q."}));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delegate_call_after_an_approved_call_runs_when_the_chat_resumes() {
+    let directory = TestDirectory::new();
+    let proposing = Arc::new(FakeModel::with_responses([tool_calls(vec![
+        call("approve-1", "approval_lookup", json!({"query": "q"})),
+        delegate("delegate-1", "researcher", "Find q"),
+    ])]));
+    let resumed = Arc::new(FakeModel::with_responses([
+        final_response("Found q."),
+        final_response("Both are done."),
+    ]));
+    let registry = Arc::new(FakeRegistry::with_tools([
+        worker_tool("approval_lookup", 79, "lookup", true),
+        worker_tool("catalog_lookup", 77, "lookup", false),
+    ]));
+    let workers = Arc::new(FakeWorkers::default());
+    let approvals = Arc::new(MemoryPendingApprovalStore::new(
+        std::time::Duration::from_secs(300),
+    ));
+    let skills = directory.skill_catalog();
+    let subagents = FakeSubagents::with([researcher()]);
+    let service = ChatOrchestrator::new(
+        proposing.clone(),
+        skills.clone(),
+        registry.clone(),
+        workers.clone(),
+        approvals.clone(),
+        ChatConfig::default(),
+    )
+    .with_subagents(subagents.clone());
+
+    let proposal = service
+        .chat(chat_request(
+            "chat-resume-delegate",
+            vec![user_message("Go")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(proposal.status, ChatStatus::ApprovalRequired);
+    assert_eq!(proposing.worker_ids(), [17]);
+    let pending = proposal.pending_approval.unwrap();
+    let resumed_service = ChatOrchestrator::new(
+        resumed.clone(),
+        skills,
+        registry,
+        workers.clone(),
+        approvals,
+        ChatConfig::default(),
+    )
+    .with_subagents(subagents);
+
+    let completed = resumed_service
+        .resume(ResumeRequest {
+            chat_id: proposal.chat_id,
+            call_id: pending.call_id,
+            capability: pending.resume_capability,
+            approve: true,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(completed.status, ChatStatus::Completed);
+    assert_eq!(resumed.worker_ids(), [RESEARCHER_WORKER, 17]);
+    assert_eq!(workers.calls.lock().unwrap()[0].0, "approval_lookup");
+    let invocations = resumed.invocations.lock().unwrap();
+    assert_eq!(
+        result_of(&invocations[1].history, "delegate-1").content,
+        json!({"response": "Found q."})
+    );
+}
+
+/// One subagent run that fits the chat's output limit on its own.
+fn lookup_subagent_turns(call_id: &str) -> [ModelResponse; 2] {
+    [
+        lookup_call(call_id, json!({"query": "x".repeat(400)})),
+        final_response("Looked it up."),
+    ]
+}
+
+#[tokio::test]
+async fn what_subagents_write_counts_toward_the_chats_output_limit() {
+    // Each subagent alone stays under the limit; the two together do not.
+    let run = |max_output_bytes| async move {
+        let directory = TestDirectory::new();
+        let [first_call, first_answer] = lookup_subagent_turns("sub-1");
+        let [second_call, second_answer] = lookup_subagent_turns("sub-2");
+        let model = Arc::new(FakeModel::with_responses([
+            tool_calls(vec![
+                delegate("delegate-1", "researcher", "Find the first"),
+                delegate("delegate-2", "researcher", "Find the second"),
+            ]),
+            first_call,
+            first_answer,
+            second_call,
+            second_answer,
+            final_response("Both were found."),
+        ]));
+        let service = subagent_service(
+            model.clone(),
+            directory.skill_catalog(),
+            Arc::new(FakeRegistry::with_tools([worker_tool(
+                "catalog_lookup",
+                77,
+                "lookup",
+                false,
+            )])),
+            Arc::new(FakeWorkers::default()),
+            FakeSubagents::with([researcher()]),
+            ChatConfig {
+                max_output_bytes,
+                ..ChatConfig::default()
+            },
+        );
+        let result = service
+            .chat(chat_request(
+                "chat-subagent-output",
+                vec![user_message("Go")],
+            ))
+            .await;
+        (result, model)
+    };
+
+    let (completed, _) = run(4 * 1024).await;
+    assert_eq!(completed.unwrap().status, ChatStatus::Completed);
+
+    let (stopped, model) = run(1600).await;
+    assert!(matches!(
+        chat_error(&stopped),
+        Err(ChatError::OutputLimitExceeded)
+    ));
+    // The second subagent's first turn passes the limit; the chat's model is not called again.
+    assert_eq!(
+        model.worker_ids(),
+        [17, RESEARCHER_WORKER, RESEARCHER_WORKER, RESEARCHER_WORKER]
+    );
+}
+
+#[tokio::test]
+async fn a_subagents_answer_counts_once_toward_the_chats_output_limit() {
+    let directory = TestDirectory::new();
+    let answer = "y".repeat(1000);
+    let model = Arc::new(FakeModel::with_responses([
+        tool_calls(vec![delegate("consult-1", "advisor", "Review the plan")]),
+        final_response(&answer),
+        final_response("The advisor answered."),
+    ]));
+    // Room for the answer once, as the delegate call's result, but not twice.
+    let service = subagent_service(
+        model.clone(),
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::default()),
+        Arc::new(FakeWorkers::default()),
+        FakeSubagents::with([advisor()]),
+        ChatConfig {
+            max_output_bytes: 1800,
+            ..ChatConfig::default()
+        },
+    );
+
+    let result = service
+        .chat(chat_request("chat-answer-once", vec![user_message("Go")]))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ChatStatus::Completed);
+    assert_eq!(
+        result_of(&result.history, "consult-1").content,
+        json!({"response": answer})
+    );
+}
+
+/// Every event in order, written compactly, with a subagent's events under their delegate call.
+fn progress_lines(progress: &Mutex<Vec<ChatProgress>>) -> Vec<String> {
+    progress.lock().unwrap().iter().map(progress_line).collect()
+}
+
+#[tokio::test]
+async fn a_subagents_progress_is_reported_under_its_delegate_call() {
+    let directory = TestDirectory::new();
+    let model = Arc::new(ProgressModel {
+        responses: Mutex::new(
+            [
+                tool_calls(vec![delegate("delegate-1", "researcher", "Find q")]),
+                lookup_call("sub-1", json!({"query": "q"})),
+                final_response("Found q."),
+                final_response("The researcher found q."),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+        text_delta_calls: AtomicUsize::new(0),
+    });
+    let service = orchestrator_with_invoker(
+        model,
+        directory.skill_catalog(),
+        Arc::new(FakeRegistry::with_tools([worker_tool(
+            "catalog_lookup",
+            77,
+            "lookup",
+            false,
+        )])),
+        Arc::new(FakeWorkers::default()),
+        ChatConfig::default(),
+    )
+    .with_subagents(FakeSubagents::with([researcher()]));
+    let (progress, callback) = progress_recorder();
+
+    let result = service
+        .chat_with_progress(
+            chat_request("chat-subagent-progress", vec![user_message("Go")]),
+            callback,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ChatStatus::Completed);
+    // A subagent numbers its own turns; the chat's turns go on as if it were one tool call.
+    assert_eq!(
+        progress_lines(&progress),
+        [
+            "text 0 delta-0",
+            "call delegate-1",
+            "delegate-1 > text 0 delta-1",
+            "delegate-1 > call sub-1",
+            "delegate-1 > started sub-1 catalog_lookup job-0",
+            "delegate-1 > result sub-1",
+            "delegate-1 > text 1 delta-2",
+            "result delegate-1",
+            "text 1 delta-3",
+        ]
+    );
 }

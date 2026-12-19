@@ -6,28 +6,21 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub const MAX_REGISTRY_FILE_BYTES: usize = 1024 * 1024;
+use crate::names::RESERVED_TOOL_NAMES;
+use crate::registry_file::{self, RegistryFileError};
+
 const REGISTRY_FILE_VERSION: u32 = 1;
-const TEMP_FILE_ATTEMPTS: usize = 32;
-
-pub const RESERVED_TOOL_NAMES: [&str; 3] = ["list_skills", "search_skills", "activate_skill"];
-
-/// The longest job timeout a tool may set is the longest chat time limit: a job allowed to
-/// outlive every chat would only ever be left running.
-const MAX_TOOL_TIMEOUT_SECS: u64 = crate::config::MAX_CHAT_TIME_LIMIT_SECS;
 
 /// Why `valid_tool_timeout` refused a timeout.
 pub const INVALID_TOOL_TIMEOUT: &str = "job timeout must be between 1 second and 24 hours";
 
-/// Whether a tool may have this job timeout. No timeout is allowed.
+/// Whether a tool may have this job timeout. No timeout is allowed. The longest is the longest
+/// chat time limit: a job allowed to outlive every chat would only ever be left running.
 pub fn valid_tool_timeout(timeout_secs: Option<u64>) -> bool {
-    timeout_secs.is_none_or(|secs| (1..=MAX_TOOL_TIMEOUT_SECS).contains(&secs))
+    timeout_secs.is_none_or(crate::config::within_chat_time_limits)
 }
 
 /// The most a tool's fixed arguments may take, written as JSON. They go into every call and
@@ -45,8 +38,6 @@ pub fn valid_fixed_arguments(fixed_arguments: &Map<String, Value>) -> bool {
         && serde_json::to_vec(fixed_arguments)
             .is_ok_and(|json| json.len() <= MAX_FIXED_ARGUMENTS_BYTES)
 }
-
-static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn default_requires_approval() -> bool {
     true
@@ -225,21 +216,7 @@ impl DispatchTarget {
 
 #[derive(Debug)]
 pub enum ToolRegistryError {
-    Io {
-        operation: &'static str,
-        path: PathBuf,
-        source: io::Error,
-    },
-    Json(serde_json::Error),
-    RegistryFileTooLarge {
-        limit: usize,
-    },
-    RegistryTooLarge {
-        limit: usize,
-    },
-    UnsupportedFileVersion {
-        version: u32,
-    },
+    File(RegistryFileError),
     InvalidRegistration {
         name: String,
         reason: &'static str,
@@ -293,34 +270,7 @@ pub enum ToolRegistryError {
 impl fmt::Display for ToolRegistryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io {
-                operation,
-                path,
-                source,
-            } => write!(
-                formatter,
-                "failed to {operation} {}: {source}",
-                path.display()
-            ),
-            Self::Json(source) => write!(formatter, "invalid tool registry JSON: {source}"),
-            Self::RegistryFileTooLarge { limit } => {
-                write!(
-                    formatter,
-                    "tool registry file exceeds the {limit}-byte read limit"
-                )
-            }
-            Self::RegistryTooLarge { limit } => {
-                write!(
-                    formatter,
-                    "tool registry exceeds the {limit}-byte write limit"
-                )
-            }
-            Self::UnsupportedFileVersion { version } => {
-                write!(
-                    formatter,
-                    "unsupported tool registry file version {version}"
-                )
-            }
+            Self::File(error) => write!(formatter, "tool registry: {error}"),
             Self::InvalidRegistration { name, reason } => {
                 write!(formatter, "invalid tool registration {name:?}: {reason}")
             }
@@ -402,11 +352,7 @@ impl ToolRegistryError {
             | Self::InvalidSchema { .. }
             | Self::MissingSchemaRevision { .. }
             | Self::InvalidFixedArguments { .. } => true,
-            Self::Io { .. }
-            | Self::Json(_)
-            | Self::RegistryFileTooLarge { .. }
-            | Self::RegistryTooLarge { .. }
-            | Self::UnsupportedFileVersion { .. }
+            Self::File(_)
             | Self::DuplicateName { .. }
             | Self::ToolNotFound { .. }
             | Self::ResolverFailure { .. }
@@ -421,10 +367,15 @@ impl ToolRegistryError {
 impl StdError for ToolRegistryError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
-            Self::Json(source) => Some(source),
+            Self::File(source) => Some(source),
             _ => None,
         }
+    }
+}
+
+impl From<RegistryFileError> for ToolRegistryError {
+    fn from(error: RegistryFileError) -> Self {
+        Self::File(error)
     }
 }
 
@@ -433,6 +384,12 @@ impl StdError for ToolRegistryError {
 struct PersistedRegistry {
     version: u32,
     tools: Vec<ToolRegistration>,
+}
+
+impl registry_file::Versioned for PersistedRegistry {
+    fn version(&self) -> u32 {
+        self.version
+    }
 }
 
 struct RegistryState {
@@ -668,94 +625,9 @@ impl ToolRegistry {
             version: REGISTRY_FILE_VERSION,
             tools: entries.values().cloned().collect(),
         };
-        let contents = serde_json::to_vec(&persisted).map_err(ToolRegistryError::Json)?;
-        if contents.len() > MAX_REGISTRY_FILE_BYTES {
-            return Err(ToolRegistryError::RegistryTooLarge {
-                limit: MAX_REGISTRY_FILE_BYTES,
-            });
-        }
-
-        let parent = parent_directory(&self.path);
-        fs::create_dir_all(parent).map_err(|source| ToolRegistryError::Io {
-            operation: "create registry directory",
-            path: parent.to_path_buf(),
-            source,
-        })?;
-
-        let (temporary_path, mut temporary_file) = self.create_temporary_file(parent)?;
-        if let Err(source) = temporary_file.write_all(&contents) {
-            drop(temporary_file);
-            let _ = fs::remove_file(&temporary_path);
-            return Err(ToolRegistryError::Io {
-                operation: "write temporary registry",
-                path: temporary_path,
-                source,
-            });
-        }
-        if let Err(source) = temporary_file.sync_all() {
-            drop(temporary_file);
-            let _ = fs::remove_file(&temporary_path);
-            return Err(ToolRegistryError::Io {
-                operation: "sync temporary registry",
-                path: temporary_path,
-                source,
-            });
-        }
-        drop(temporary_file);
-
-        if let Err(source) = fs::rename(&temporary_path, &self.path) {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(ToolRegistryError::Io {
-                operation: "replace registry file",
-                path: self.path.clone(),
-                source,
-            });
-        }
+        registry_file::write_json(&self.path, &persisted, "agent-server-tool-registry")?;
         Ok(())
     }
-
-    fn create_temporary_file(&self, parent: &Path) -> Result<(PathBuf, File), ToolRegistryError> {
-        let mut last_collision_path = parent.join(".agent-server-tool-registry.tmp");
-        for _ in 0..TEMP_FILE_ATTEMPTS {
-            let id = NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
-            let temporary_path = parent.join(format!(
-                ".agent-server-tool-registry-{}-{id}.tmp",
-                std::process::id()
-            ));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary_path)
-            {
-                Ok(file) => return Ok((temporary_path, file)),
-                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                    last_collision_path = temporary_path;
-                }
-                Err(source) => {
-                    return Err(ToolRegistryError::Io {
-                        operation: "create temporary registry",
-                        path: temporary_path,
-                        source,
-                    });
-                }
-            }
-        }
-
-        Err(ToolRegistryError::Io {
-            operation: "create temporary registry",
-            path: last_collision_path,
-            source: io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "could not allocate a unique temporary file",
-            ),
-        })
-    }
-}
-
-fn parent_directory(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }
 
 fn next_registry_revision(revision: u64) -> Result<u64, ToolRegistryError> {
@@ -765,40 +637,11 @@ fn next_registry_revision(revision: u64) -> Result<u64, ToolRegistryError> {
 }
 
 fn read_registry_file(path: &Path) -> Result<Vec<ToolRegistration>, ToolRegistryError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(ToolRegistryError::Io {
-                operation: "open registry file",
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-
-    let mut contents = Vec::new();
-    file.take(MAX_REGISTRY_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut contents)
-        .map_err(|source| ToolRegistryError::Io {
-            operation: "read registry file",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if contents.len() > MAX_REGISTRY_FILE_BYTES {
-        return Err(ToolRegistryError::RegistryFileTooLarge {
-            limit: MAX_REGISTRY_FILE_BYTES,
-        });
-    }
-
-    let persisted: PersistedRegistry =
-        serde_json::from_slice(&contents).map_err(ToolRegistryError::Json)?;
-    if persisted.version != REGISTRY_FILE_VERSION {
-        return Err(ToolRegistryError::UnsupportedFileVersion {
-            version: persisted.version,
-        });
-    }
-    Ok(persisted.tools)
+    Ok(
+        registry_file::read_json::<PersistedRegistry>(path, REGISTRY_FILE_VERSION)?
+            .map(|persisted| persisted.tools)
+            .unwrap_or_default(),
+    )
 }
 
 fn validate_registration(registration: &ToolRegistration) -> Result<(), ToolRegistryError> {

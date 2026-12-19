@@ -123,6 +123,30 @@ impl Harness {
         Ok(())
     }
 
+    /// Creates a second LLM worker on the same provider, for a subagent to run on.
+    async fn create_subagent_llm_worker(&self) -> Result<i64> {
+        Ok(self
+            .jobworkerp
+            .create_genai_llm_worker(
+                "agent_e2e_subagent_llm",
+                MOCK_GENAI_MODEL,
+                self.provider.base_url(),
+            )
+            .await?
+            .value)
+    }
+
+    async fn register_subagent(&self, name: &str, definition: Value) -> Result<()> {
+        let (status, body) = self
+            .send_json("PUT", &format!("/v1/subagents/{name}"), definition)
+            .await?;
+        anyhow::ensure!(
+            status == StatusCode::OK,
+            "subagent registration failed: {body}"
+        );
+        Ok(())
+    }
+
     /// Approves the only pending call of a chat and returns the resume response.
     async fn approve_pending(&self, pending: &Value) -> Result<(StatusCode, Value)> {
         let chat_id = pending["chatId"].as_str().context("chat ID")?;
@@ -160,6 +184,10 @@ async fn agent_server_app(
         (
             "AGENT_SERVER_TOOL_REGISTRY_PATH".to_owned(),
             directory.join("tools.json").display().to_string(),
+        ),
+        (
+            "AGENT_SERVER_SUBAGENT_REGISTRY_PATH".to_owned(),
+            directory.join("subagents.json").display().to_string(),
         ),
     ]);
     environment.extend(
@@ -207,15 +235,32 @@ fn last_assistant_text(response: &Value) -> Option<&str> {
         .as_str()
 }
 
-/// The `jobId` of a call's result in a chat response's history.
-fn tool_result_job_id<'a>(response: &'a Value, call_id: &str) -> Option<&'a str> {
+/// A call's result in a chat response's history.
+fn tool_result<'a>(response: &'a Value, call_id: &str) -> Option<&'a Value> {
     response["messages"]
         .as_array()?
         .iter()
         .filter_map(|message| message["content"]["toolResults"].as_array())
         .flatten()
-        .find(|result| result["callId"] == call_id)?["jobId"]
-        .as_str()
+        .find(|result| result["callId"] == call_id)
+}
+
+/// The `jobId` of a call's result in a chat response's history.
+fn tool_result_job_id<'a>(response: &'a Value, call_id: &str) -> Option<&'a str> {
+    tool_result(response, call_id)?["jobId"].as_str()
+}
+
+/// The names of the tools a provider request offered to the model.
+fn offered_tool_names(request: &Value) -> Vec<&str> {
+    request["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn event_names(events: &[(String, Value)]) -> Vec<&str> {
@@ -996,6 +1041,255 @@ fn an_approval_resumed_on_the_stream_reports_the_job_it_starts() -> Result<()> {
         let requests = harness.provider.requests();
         let tool_result = tool_message_text(&requests[1]).context("tool message")?;
         assert!(tool_result.contains("resumed-job"), "{tool_result}");
+        harness.shutdown().await;
+        Ok(())
+    })
+}
+
+/// Starts a chat whose model delegates to the subagent `researcher`, which runs `echo_tool`
+/// through a command worker and answers.
+async fn delegating_harness() -> Result<Harness> {
+    let harness = Harness::start(vec![
+        ScriptedReply::tool_call(
+            "call-delegate-1",
+            "delegate_task",
+            json!({"subagent": "researcher", "task": "Print hello-from-subagent"}),
+        ),
+        ScriptedReply::tool_call(
+            "call-sub-echo",
+            "echo_tool",
+            json!({"command": "echo", "args": ["hello-from-subagent"]}),
+        ),
+        ScriptedReply::text("The command printed hello-from-subagent."),
+        ScriptedReply::text("The researcher reports hello-from-subagent."),
+    ])
+    .await?;
+    let subagent_worker_id = harness.create_subagent_llm_worker().await?;
+    let command_worker_id = harness
+        .jobworkerp
+        .create_command_worker("agent_e2e_command")
+        .await?
+        .value;
+    harness
+        .register_tool_with(
+            "echo_tool",
+            command_worker_id,
+            "run",
+            json!({"requiresApproval": false}),
+        )
+        .await?;
+    harness
+        .register_tool("other_tool", command_worker_id, "run")
+        .await?;
+    harness
+        .register_subagent(
+            "researcher",
+            json!({
+                "description": "Runs commands to find things out",
+                "llmWorkerId": subagent_worker_id,
+                "tools": ["echo_tool"],
+                "instruction": "You are the researcher subagent."
+            }),
+        )
+        .await?;
+    Ok(harness)
+}
+
+#[test]
+fn a_delegated_task_runs_on_the_subagents_llm_worker_with_only_its_tool() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let harness = delegating_harness().await?;
+
+        let (status, completed) = harness
+            .send_json(
+                "POST",
+                "/v1/chats",
+                harness.chat_request("ask the researcher"),
+            )
+            .await?;
+
+        assert_eq!(status, StatusCode::OK, "{completed}");
+        assert_eq!(completed["status"], "completed", "{completed}");
+        assert_eq!(
+            last_assistant_text(&completed),
+            Some("The researcher reports hello-from-subagent.")
+        );
+        let delegated = tool_result(&completed, "call-delegate-1").context("delegate result")?;
+        assert_eq!(delegated["isError"], false, "{delegated}");
+        assert_eq!(
+            delegated["result"],
+            json!({"response": "The command printed hello-from-subagent."})
+        );
+        // The subagent's own calls stay out of the chat's history.
+        assert!(
+            tool_result(&completed, "call-sub-echo").is_none(),
+            "{completed}"
+        );
+
+        let requests = harness.provider.requests();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        let chat_tools = offered_tool_names(&requests[0]);
+        assert!(chat_tools.contains(&"delegate_task"), "{chat_tools:?}");
+        assert!(chat_tools.contains(&"other_tool"), "{chat_tools:?}");
+        assert_eq!(
+            offered_tool_names(&requests[1]),
+            [
+                "list_skills",
+                "search_skills",
+                "activate_skill",
+                "echo_tool"
+            ]
+        );
+        let subagent_system = &requests[1]["messages"][0];
+        assert_eq!(subagent_system["role"], "system", "{}", requests[1]);
+        assert!(
+            subagent_system
+                .to_string()
+                .contains("You are the researcher subagent."),
+            "{subagent_system}"
+        );
+        let echoed = tool_message_text(&requests[2]).context("subagent tool message")?;
+        assert!(echoed.contains("hello-from-subagent"), "{echoed}");
+        let answer = tool_message_text(&requests[3]).context("delegate tool message")?;
+        assert!(
+            answer.contains("The command printed hello-from-subagent."),
+            "{answer}"
+        );
+        harness.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_subagents_stream_events_name_its_delegate_call() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let harness = delegating_harness().await?;
+
+        let (status, body) = harness
+            .send(
+                "POST",
+                "/v1/chats/stream",
+                harness.chat_request("ask the researcher"),
+            )
+            .await?;
+
+        assert_eq!(status, StatusCode::OK);
+        let events = sse_events(&body);
+        let names = event_names(&events);
+        assert_eq!(names.last(), Some(&"completed"), "{names:?}");
+        // A subagent's events come whole inside `subagent_progress`: (type, parent call, event).
+        let progress: Vec<(&str, Option<&str>, &Value)> = events
+            .iter()
+            .map(|(name, payload)| match name.as_str() {
+                "subagent_progress" => (
+                    payload["event"]["type"].as_str().expect("event type"),
+                    payload["parent_call_id"].as_str(),
+                    &payload["event"],
+                ),
+                name => (name, None, payload),
+            })
+            .collect();
+        let event_of = |name: &str, call_id: &str| {
+            progress
+                .iter()
+                .find(|(event, _, payload)| *event == name && payload["call_id"] == call_id)
+        };
+        let parent_of =
+            |name: &str, call_id: &str| event_of(name, call_id).map(|(_, parent, _)| *parent);
+        assert_eq!(parent_of("tool_call", "call-delegate-1"), Some(None));
+        assert_eq!(parent_of("tool_result", "call-delegate-1"), Some(None));
+        for name in ["tool_call", "tool_started", "tool_result"] {
+            assert_eq!(
+                parent_of(name, "call-sub-echo"),
+                Some(Some("call-delegate-1")),
+                "{name}: {events:?}"
+            );
+        }
+        let (_, _, started) =
+            event_of("tool_started", "call-sub-echo").context("subagent tool_started")?;
+        assert!(started["job_id"].as_str().is_some_and(|id| !id.is_empty()));
+        let text_of = |parent: Option<&str>| -> String {
+            progress
+                .iter()
+                .filter(|(event, event_parent, _)| {
+                    *event == "text_delta" && *event_parent == parent
+                })
+                .filter_map(|(_, _, payload)| payload["text"].as_str())
+                .collect()
+        };
+        assert_eq!(
+            text_of(Some("call-delegate-1")),
+            "The command printed hello-from-subagent."
+        );
+        assert_eq!(text_of(None), "The researcher reports hello-from-subagent.");
+        let requests = harness.provider.requests();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["stream"] == json!(true)),
+            "{requests:?}"
+        );
+        harness.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_consulted_subagent_is_asked_without_any_tools() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let harness = Harness::start(vec![
+            ScriptedReply::tool_call(
+                "call-consult-1",
+                "delegate_task",
+                json!({
+                    "subagent": "advisor",
+                    "task": "Is the plan sound?",
+                    "context": "The plan has two steps."
+                }),
+            ),
+            ScriptedReply::text("The plan is sound."),
+            ScriptedReply::text("The advisor says the plan is sound."),
+        ])
+        .await?;
+        let subagent_worker_id = harness.create_subagent_llm_worker().await?;
+        harness
+            .register_subagent(
+                "advisor",
+                json!({
+                    "description": "Gives a second opinion",
+                    "llmWorkerId": subagent_worker_id,
+                    "instruction": "You review plans and answer briefly."
+                }),
+            )
+            .await?;
+
+        let (status, completed) = harness
+            .send_json("POST", "/v1/chats", harness.chat_request("ask the advisor"))
+            .await?;
+
+        assert_eq!(status, StatusCode::OK, "{completed}");
+        assert_eq!(completed["status"], "completed", "{completed}");
+        assert_eq!(
+            tool_result(&completed, "call-consult-1").context("consult result")?["result"],
+            json!({"response": "The plan is sound."})
+        );
+        let requests = harness.provider.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        let consultation = &requests[1];
+        assert!(
+            offered_tool_names(consultation).is_empty(),
+            "{consultation}"
+        );
+        let messages = consultation["messages"].as_array().context("messages")?;
+        assert_eq!(messages[0]["role"], "system", "{consultation}");
+        assert_eq!(
+            messages[0]["content"], "You review plans and answer briefly.",
+            "{consultation}"
+        );
+        let task = messages[1].to_string();
+        assert!(task.contains("Is the plan sound?"), "{task}");
+        assert!(task.contains("The plan has two steps."), "{task}");
         harness.shutdown().await;
         Ok(())
     })

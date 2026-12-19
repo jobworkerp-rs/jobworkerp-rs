@@ -2,7 +2,7 @@ use super::{ChatError, ChatMessage, ChatRequest, ModelOptions, RegisteredTool, R
 use crate::tool_registry::{
     INVALID_FIXED_ARGUMENTS, INVALID_TOOL_TIMEOUT, valid_fixed_arguments, valid_tool_timeout,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 
 pub(super) fn sanitize_history(history: Vec<ChatMessage>) -> Result<Vec<ChatMessage>, ChatError> {
@@ -107,18 +107,27 @@ pub(super) fn validate_tool_call_list(calls: &[ToolCall]) -> Result<(), ChatErro
 }
 
 pub(super) fn validate_exact_arguments(arguments: &Value, allowed: &[&str]) -> Result<(), String> {
-    let object = arguments
-        .as_object()
-        .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err("tool arguments contain unsupported fields".to_owned());
-    }
+    let object = argument_object(arguments, allowed)?;
     for required in allowed {
         if !object.contains_key(*required) {
             return Err(format!("missing required argument `{required}`"));
         }
     }
     Ok(())
+}
+
+/// The arguments of an internal tool, holding no field outside `allowed`.
+pub(super) fn argument_object<'a>(
+    arguments: &'a Value,
+    allowed: &[&str],
+) -> Result<&'a Map<String, Value>, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err("tool arguments contain unsupported fields".to_owned());
+    }
+    Ok(object)
 }
 
 pub(super) fn validate_model_request(request: &ChatRequest) -> Result<(), ChatError> {
