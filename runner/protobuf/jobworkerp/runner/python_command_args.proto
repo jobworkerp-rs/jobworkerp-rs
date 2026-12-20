@@ -18,7 +18,8 @@ message PythonCommandArgs {
   }
   
   // # Input Data
-  // Optional data to be passed to the script as input
+  // Optional data to be passed to the script as input: it is written to a file whose
+  // path is the script's first argument. The script's standard input is always /dev/null.
   oneof input_data {
     // string data to be passed to the script
     string data_body = 4;

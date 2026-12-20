@@ -249,68 +249,19 @@ impl TaskExecutor {
         )
     }
 
+    /// The state the checkpointed task resumes with. Checkpointing needs an execution
+    /// id and a repository; without them the run does not resume.
     async fn load_checkpoint(
         &self,
         execution_id: &Option<Arc<ExecutionId>>,
-        current_position: &RwLock<WorkflowPosition>,
-    ) -> Result<Option<TaskContext>, Box<workflow::Error>> {
-        let cp_position = self
-            .workflow_context
-            .read()
-            .await
-            .checkpoint_position
-            .clone();
-        if let (Some(execution_id), Some(checkpoint_repository), Some(pos)) =
-            (&execution_id, &self.checkpoint_repository, &cp_position)
-        {
-            // Load checkpoint if available
-            let workflow_name = self.workflow_context.read().await.name.to_string();
-            match checkpoint_repository
-                .get_checkpoint_with_id(execution_id, &workflow_name, &pos.as_json_pointer())
-                .await
-            {
-                Ok(Some(checkpoint)) => {
-                    tracing::debug!(
-                        "Loaded checkpoint for workflow: {}, execution_id={}, position={}",
-                        &workflow_name,
-                        &execution_id.value,
-                        &pos.as_json_pointer()
-                    );
-                    self.workflow_context
-                        .write()
-                        .await
-                        .restore_checkpoint(&checkpoint);
-                    Ok(Some(TaskContext::new_from_cp(None, &checkpoint.task)))
-                }
-                Ok(None) => {
-                    tracing::warn!(
-                        "No checkpoint found for workflow: {}, execution_id={}",
-                        &workflow_name,
-                        &execution_id.value
-                    );
-                    Ok(None)
-                }
-                Err(e) => {
-                    tracing::error!(
-                        error = ?e,
-                        execution_id = %execution_id.value,
-                        workflow_name = %workflow_name,
-                        position = %pos.as_json_pointer(),
-                        "Failed to load checkpoint"
-                    );
-                    // yield Err(Box::new(e));
-                    Err(workflow::errors::ErrorFactory::new().runtime(
-                    format!("Failed to load checkpoint from execution_id: {}, workflow: {}, position: {}",
-                      execution_id.value, workflow_name, pos.as_json_pointer()),
-                Some(current_position.read().await.as_error_instance()),
-                    Some(e.to_string()),
-                ))
-                }
-            }
-        } else {
-            // normal execution without checkpoint
-            Ok(None)
+    ) -> Option<TaskContext> {
+        if execution_id.is_none() || self.checkpoint_repository.is_none() {
+            return None;
         }
+        self.workflow_context
+            .write()
+            .await
+            .restore_start_checkpoint()
     }
     // if true, load checkpoint for this task, and should skip the task execution
     // if false, do not load checkpoint for this task, and should execute the task
@@ -392,21 +343,25 @@ impl TaskExecutor {
             );
             // If we skip the task, we still need to create a TaskContext with the input
             let mut task_context = if reached {
-                match self.load_checkpoint(&execution_id, &position).await {
-                    Ok(Some(mut cp)) => {
+                match self.load_checkpoint(&execution_id).await {
+                    Some(mut cp) => {
                         tracing::debug!(
                             "Loaded checkpoint for task: {}, execution_id: {:?}",
                             self.task_name,
                             execution_id
                         );
-                        // remove checkpoint position workflow_context (continue execution)
-                        self.workflow_context.write().await.checkpoint_position = None;
+                        // The run has reached the checkpoint and continues normally.
+                        {
+                            let mut workflow_context = self.workflow_context.write().await;
+                            workflow_context.checkpoint_position = None;
+                            workflow_context.start_checkpoint = None;
+                        }
                         // Checkpoints do not persist the live position. Restore it so a later
                         // wait computes its resume position from the full task path.
                         cp.position = position.clone();
                         cp
                     }
-                    Ok(None) => {
+                    None => {
                         tracing::error!(
                             "No checkpoint found for task in cp recovery: {}, execution_id: {:?}",
                             self.task_name,
@@ -424,13 +379,6 @@ impl TaskExecutor {
                             ),
                         )))
                         .boxed();
-                    }
-                    Err(mut e) => {
-                        tracing::error!("Failed to load checkpoint: {:#?}", e);
-                        let pos = position.read().await;
-                        e.position(&pos);
-                        drop(pos);
-                        return futures::stream::once(futures::future::ready(Err(e))).boxed();
                     }
                 }
             } else {
@@ -1916,28 +1864,24 @@ mod tests {
                 "do": [{"noop": {"set": {"done": true}}}]
             }))
             .unwrap();
-            let workflow_context = Arc::new(RwLock::new(WorkflowContext::new(
-                &workflow,
-                Arc::new(serde_json::json!({})),
-                Arc::new(serde_json::json!({"_secrets": {"token": "tok-start"}})),
-                None,
-            )));
             // The resumed run's context differs from the one the run started
             // with, e.g. a refreshed token.
             let checkpoint = CheckPointContext::for_test(
                 serde_json::json!({"_secrets": {"token": "tok-resumed"}}),
                 "/ROOT/do/0/noop",
             );
-            let position = checkpoint.position.clone();
-            workflow_context.write().await.checkpoint_position = Some(position.clone());
+            let mut context = WorkflowContext::new(
+                &workflow,
+                Arc::new(serde_json::json!({})),
+                Arc::new(serde_json::json!({"_secrets": {"token": "tok-start"}})),
+                Some(checkpoint.position.clone()),
+            );
+            context.start_checkpoint = Some(Arc::new(checkpoint));
+            let workflow_context = Arc::new(RwLock::new(context));
             let checkpoint_repo: Arc<dyn CheckPointRepositoryWithId> = Arc::new(
                 CheckPointRepositoryWithIdImpl::new_memory(&MokaCacheConfig::default()),
             );
             let execution_id = Arc::new(ExecutionId::new("resume-secrets".to_string()).unwrap());
-            checkpoint_repo
-                .save_checkpoint_with_id(&execution_id, "resume", &checkpoint)
-                .await
-                .unwrap();
 
             let executor = TaskExecutor::new(
                 workflow_context.clone(),
@@ -1950,10 +1894,7 @@ mod tests {
                 Arc::new(HashMap::new()),
                 false,
             );
-            let loaded = executor
-                .load_checkpoint(&Some(execution_id), &RwLock::new(position))
-                .await
-                .unwrap();
+            let loaded = executor.load_checkpoint(&Some(execution_id)).await;
             assert!(loaded.is_some());
 
             let context = workflow_context.read().await;

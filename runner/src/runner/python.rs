@@ -426,6 +426,9 @@ impl RunnerTrait for PythonCommandRunner {
                 command.arg(input_path);
             }
 
+            // The input goes in as a file argument; sharing the worker's stdin would let
+            // the script read (and block on) the terminal when the worker runs in the foreground.
+            command.stdin(std::process::Stdio::null());
             command.stdout(std::process::Stdio::piped());
             command.stderr(std::process::Stdio::piped());
 
@@ -756,6 +759,38 @@ print(f"Requests version: {requests.__version__}")
         } else {
             panic!("uv not found");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_python_script_reads_dev_null_as_stdin() {
+        let mut runner = PythonCommandRunner::new();
+        let settings = PythonCommandRunnerSettings {
+            python_version: "3.12".to_string(),
+            ..Default::default()
+        };
+        runner.load(settings.encode_to_vec()).await.unwrap();
+
+        // Reading stdin to the end would block on a shared terminal or pipe.
+        let job_args = PythonCommandArgs {
+            script: Some(python_command_args::Script::ScriptContent(
+                "import os, sys\nprint(os.readlink('/proc/self/fd/0'))\nsys.stdin.read()\n"
+                    .to_string(),
+            )),
+            env_vars: std::collections::HashMap::new(),
+            input_data: None,
+            with_stderr: true,
+        };
+        let run_result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            runner.run(&job_args.encode_to_vec(), HashMap::new(), None),
+        )
+        .await
+        .expect("the script must not wait for the worker's stdin");
+
+        let result = PythonCommandResult::decode(run_result.0.unwrap().as_slice()).unwrap();
+        assert_eq!(result.output.trim(), "/dev/null", "{result:?}");
+        assert_eq!(result.exit_code, 0, "{result:?}");
     }
 
     #[tokio::test]

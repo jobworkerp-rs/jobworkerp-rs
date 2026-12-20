@@ -53,7 +53,7 @@ impl WorkflowExecutor {
         WorkflowPosition::new(vec![serde_json::json!(ROOT_TASK_NAME)])
     }
 
-    // Initializes a new WorkflowExecutor instance. (with update checkpoint context)
+    // Initializes a new WorkflowExecutor instance; `checkpoint` is the state to resume from.
     #[allow(clippy::too_many_arguments)]
     pub async fn init(
         app_wrapper_module: Arc<AppWrapperModule>,
@@ -65,67 +65,16 @@ impl WorkflowExecutor {
         metadata: Arc<HashMap<String, String>>,
         checkpoint: Option<CheckPointContext>,
     ) -> Result<Self, Box<workflow::Error>> {
-        let checkpoint_repository: Option<Arc<dyn CheckPointRepositoryWithId>> =
-            if let Some(checkpointing) = &workflow.checkpointing {
-                let workflow::CheckpointConfig { enabled, storage } = checkpointing;
-                if *enabled {
-                    match storage {
-                        &Some(workflow::CheckpointConfigStorage::Redis)
-                            if app_module.config_module.storage_type() == StorageType::Scalable =>
-                        {
-                            app_wrapper_module
-                                .repositories
-                                .redis_checkpoint_repository
-                                .clone()
-                        }
-                        _ => Some(
-                            app_wrapper_module
-                                .repositories
-                                .memory_checkpoint_repository
-                                .clone(),
-                        ),
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-        // update checkpoint context if provided, and extract the position
-        if let (Some(chpoint), Some(execution_id), Some(repo)) = (
-            &checkpoint,
-            execution_id.as_ref(),
-            checkpoint_repository.as_ref(),
-        ) {
-            repo.save_checkpoint_with_id(
-                execution_id,
-                &workflow.document.name.to_string(),
-                chpoint,
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!(error = ?e, "Failed to save checkpoint");
-                workflow::errors::ErrorFactory::new().runtime(
-                    "Failed to save checkpoint".to_string(),
-                    Some(Self::root_position().as_error_instance()),
-                    Some(e.to_string()),
-                )
-            })?;
-        } else {
-            tracing::debug!(
-                "Necessary info is not provided, ignore checkpointing: execution_id={:?}, checkpoint={:?}, repository={:?}",
-                execution_id,
-                checkpoint,
-                checkpoint_repository
-            );
-        }
-        let workflow_context = Arc::new(RwLock::new(context::WorkflowContext::new(
+        let checkpoint_repository =
+            Self::checkpoint_repository_for(&app_wrapper_module, &app_module, &workflow);
+        let mut workflow_context = context::WorkflowContext::new(
             &workflow,
             input,
             context,
-            checkpoint.map(|cp| cp.position),
-        )));
+            checkpoint.as_ref().map(|cp| cp.position.clone()),
+        );
+        workflow_context.start_checkpoint = checkpoint.map(Arc::new);
+        let workflow_context = Arc::new(RwLock::new(workflow_context));
 
         let job_executors = Arc::new(JobExecutorWrapper::new(app_module));
         // let checkpoint_epository = workflow.;
@@ -142,21 +91,46 @@ impl WorkflowExecutor {
             checkpoint_repository,
         })
     }
-    pub async fn update_checkpoint_context(
-        &self,
-        execution_id: &ExecutionId,
-        checkpoint: &CheckPointContext,
-    ) -> Result<()> {
-        if let Some(repo) = self.checkpoint_repository.as_ref() {
-            repo.save_checkpoint_with_id(
-                execution_id,
-                &self.workflow.document.name.to_string(),
-                checkpoint,
-            )
-            .await?;
+    /// Where a run of `workflow` saves its checkpoints, or None when checkpointing is off.
+    pub fn checkpoint_repository_for(
+        app_wrapper_module: &AppWrapperModule,
+        app_module: &AppModule,
+        workflow: &WorkflowSchema,
+    ) -> Option<Arc<dyn CheckPointRepositoryWithId>> {
+        let workflow::CheckpointConfig { enabled, storage } = workflow.checkpointing.as_ref()?;
+        if !*enabled {
+            return None;
         }
-        Ok(())
+        let repositories = &app_wrapper_module.repositories;
+        match storage {
+            Some(workflow::CheckpointConfigStorage::Redis)
+                if app_module.config_module.storage_type() == StorageType::Scalable =>
+            {
+                repositories.redis_checkpoint_repository.clone()
+            }
+            _ => Some(repositories.memory_checkpoint_repository.clone()),
+        }
     }
+
+    /// Binds the run to the worker settings it runs under: Liquid templates read the
+    /// keys of `settings_context` over same-named task input keys, and the run records
+    /// `checkpoint_owner` in its checkpoints. Pass only values from the worker settings,
+    /// never from the caller.
+    pub async fn bind_worker_settings(
+        &self,
+        settings_context: Option<&serde_json::Value>,
+        checkpoint_owner: Option<Arc<str>>,
+    ) {
+        let mut workflow_context = self.workflow_context.write().await;
+        workflow_context.settings_context_keys = Arc::new(
+            settings_context
+                .and_then(|context| context.as_object())
+                .map(|context| context.keys().cloned().collect())
+                .unwrap_or_default(),
+        );
+        workflow_context.checkpoint_owner = checkpoint_owner;
+    }
+
     /// Executes the workflow and returns WorkflowStreamEvent for external streaming.
     ///
     /// This function sets the workflow status to running, validates the input schema,
@@ -210,71 +184,11 @@ impl WorkflowExecutor {
                 workflow.document.name.as_str(),
                 initial_wfc.read().await.id.to_string()
             );
-            let checkpoint_position = initial_wfc
-                .read()
-                .await
-                .checkpoint_position
-                .clone();
-            let cp_task_context = if let (Some(execution_id), Some(checkpoint_repository), Some(pos)) =
-              (&execution_id, &checkpoint_repository, &checkpoint_position)
-            {
-                tracing::debug!(
-                    "Loading checkpoint for workflow: {}, execution_id={}",
-                    workflow.document.name.as_str(),
-                    execution_id.value
-                );
-                // Load checkpoint if available
-                let workflow_name = workflow.document.name.to_string();
-                match checkpoint_repository.get_checkpoint_with_id(
-                    execution_id,
-                    &workflow_name,
-                    &pos.as_json_pointer(),
-                ).await {
-                    Ok(Some(checkpoint)) => {
-                        tracing::debug!("Loaded checkpoint for workflow: {}, execution_id={}", &workflow_name, &execution_id.value);
-                        initial_wfc.write().await.restore_checkpoint(&checkpoint);
-                        Some(TaskContext::new_from_cp(
-                            None,
-                            &checkpoint.task
-                        ))
-                    }
-                    Ok(None) => {
-                        tracing::warn!("No checkpoint found for workflow: {}, execution_id={}", &workflow_name, &execution_id.value);
-                        None
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            error = ?e,
-                            execution_id = %execution_id.value,
-                            workflow_name = %workflow_name,
-                            position = %pos.as_json_pointer(),
-                            "Failed to load checkpoint"
-                        );
-                        // Mark workflow as Faulted before yielding error (consistent with other error paths)
-                        let mut wf = initial_wfc.write().await;
-                        wf.status = WorkflowStatus::Faulted;
-                        let error_output = Arc::new(serde_json::json!({"error": e.to_string()}));
-                        Self::record_workflow_output(&span, &error_output, &wf.status);
-                        wf.output = Some(error_output);
-                        drop(wf);
-
-                        yield Err(workflow::errors::ErrorFactory::new().runtime(
-                            format!("Failed to load checkpoint from execution_id: {}, workflow: {}, position: {}",
-                              execution_id.value, workflow_name, pos.as_json_pointer()),
-                            Some(Self::root_position().as_error_instance()),
-                            Some(e.to_string()),
-                        ));
-
-                        return;
-                    }
-                }
+            // Checkpointing needs an execution id and a repository; without them the
+            // run starts from the beginning.
+            let cp_task_context = if execution_id.is_some() && checkpoint_repository.is_some() {
+                initial_wfc.write().await.restore_start_checkpoint()
             } else {
-                tracing::debug!(
-                    "No checkpoint available for workflow: {}, execution_id={:?}",
-                    workflow.document.name.as_str(),
-                    execution_id
-                );
-                // normal execution without checkpoint
                 None
             };
 

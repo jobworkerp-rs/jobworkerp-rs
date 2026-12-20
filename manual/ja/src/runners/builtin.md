@@ -5,7 +5,7 @@ worker_runnerに組み込み定義されている機能を以下に記載しま�
 
 | Runner ID | 名称 | 説明 | 設定項目 |
 |----------|------|------|---------|
-| COMMAND | コマンド実行（マルチメソッド） | Worker ホスト上で実行ファイルを直接起動（シェル構文は自動解釈しない）。`run_with_client` で対話端末として実行 | worker.runner_settings: `default_stream_timeout_ms`（任意。省略可）, job.args: コマンド名・引数配列。worker.using: "run"（既定）、"run_with_client"（[COMMAND runner のメソッド](#command-runner-のメソッド)） |
+| COMMAND | コマンド実行（マルチメソッド） | Worker ホスト上で実行ファイルを直接起動（シェル構文は自動解釈しない）。`run_with_client` で対話端末として実行 | worker.runner_settings: `default_stream_timeout_ms`、`env_options`（どちらも任意）, job.args: コマンド名・引数配列。worker.using: "run"（既定）、"run_with_client"（[COMMAND runner のメソッド](#command-runner-のメソッド)） |
 | PYTHON_COMMAND | pythonコマンド実行 | uvを利用したpython script実行 | worker.runner_settings: uv環境設定, job.args: python script、入力など |
 | HTTP_REQUEST | HTTPリクエスト | reqwestによるHTTP通信 | worker.runner_settings: base URL, job.args: headers, method, body, path など |
 | GRPC | gRPC通信（マルチメソッド） | gRPC unaryおよびサーバストリーミングリクエスト | worker.runner_settings: host, port, TLS設定, デフォルトmethod/metadata/timeout/as_json/proto（すべて任意）等, job.args: method, request, metadata, timeout, as_json, proto（settings側で設定時はすべて省略可）。proto指定時はリフレクション無しでJSON/protobuf変換可能。worker.using: "unary" or "streaming" |
@@ -42,12 +42,51 @@ Worker の `JobData.timeout` による stream の idle timeout は、どの Runn
 
 `using` を指定しない場合と空文字列の場合は `run` として実行します。存在しないメソッド名を指定したジョブは、入力パラメータのエラーで失敗します（以前は `run` として実行していました）。
 
+`run` で `stdin` を指定しない場合、コマンドの標準入力は `/dev/null` になります。標準入力を読むコマンドはすぐに入力の終わりを受け取ります（以前は Worker の標準入力を引き継いでいました）。入力をファイルの引数で受け取る PYTHON_COMMAND のスクリプトも同じです。
+
+`run` はコマンドを新しいセッションで起動します。ジョブの取り消しや timeout では、コマンドが起動したプロセス（孫以下を含む）も止めます。セッションの全プロセスに SIGTERM を送り、猶予の後に残っているものに SIGKILL を送ります（猶予は非ストリーミングの取り消しで 5 秒、ストリーミングを外から取り消したときは 500ms）。stdin を書いている間の取り消しと、ジョブの処理が途中で破棄されたとき（ストリームを途中で手放したときなど）は、猶予なしで止めます。コマンドが正常に終わったときは何も止めないので、デーモンを起動して終わるコマンドも使えます。
+
+- コマンドには制御端末がありません。`/dev/tty` を開くコマンド（ssh や git の認証の入力など）は、止まったまま timeout を待つのではなく、すぐに失敗します。
+- 自分で `setsid` などを使ってセッションを抜けたプロセスは止められません。
+- 孫が標準出力を開いたままだと、コマンドが終わっても出力の読み取りは終わりません（これまでと同じ）。
+- 端末の前面で Worker を動かしているとき、Ctrl-C はコマンドに届きません（以前は届いていました）。Worker は新しいジョブの取得をやめ、実行中のコマンドが終わるのを待ちます。k8s や systemd の下での停止の挙動は変わりません。
+
+### 起動したプロセスの環境変数
+
+COMMAND が起動するプロセスは、Worker の環境変数のうち次の基本の集合だけを引き継ぎます（`run` と `run_with_client` の両方。以前はすべて引き継いでいました）。
+
+`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`LANG`、`LANGUAGE`、`LC_*`、`TZ`、`TMPDIR`、`TERM`、`XDG_RUNTIME_DIR`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`、`XDG_DATA_HOME`、`SSL_CERT_FILE`、`SSL_CERT_DIR`
+
+ほかの変数は `worker.runner_settings`（`CommandRunnerSettings`）の `env_options` で指定します。job の args では指定できません。
+
+| 項目 | 意味 |
+|---|---|
+| `env_options.inherit_names` | 基本の集合に加えて引き継ぐ変数の名前。末尾の `*` は前方一致です（例: `DOCKER_*`）。`*` はほかの位置には書けません |
+| `env_options.vars` | 設定する変数。引き継いだ値より優先します。ここで `PATH` を設定すると、コマンドもその `PATH` から探します |
+| `env_options.inherit_all` | `true` なら Worker の環境変数をすべて引き継ぎます（以前の挙動） |
+
+```json
+{
+  "env_options": {
+    "inherit_names": ["HTTP_PROXY", "DOCKER_*"],
+    "vars": { "LANG": "C.UTF-8" }
+  }
+}
+```
+
+- proxy の変数（`HTTP_PROXY` など）、`SSH_AUTH_SOCK`、`GIT_CONFIG_*` は認証情報を含むことがあるので、基本の集合に入れていません。必要なコマンドでは `inherit_names` に書いてください。
+- `vars` は Worker の settings として保存されます。秘密は Worker の環境変数に置き、`inherit_names` で名前だけを指定してください。
+- 空の名前、`*` だけの名前、`=` や NUL を含む名前、NUL を含む値を書いた settings を持つ Worker では、ジョブが入力パラメータのエラーで失敗します。Worker の作成・更新の時点では検査されません。
+- `run_with_client` は自分の端末でプロセスを起動するので、基本の集合の `TERM` は引き継ぎません。`TERM` は、`vars`、`inherit_names`、`inherit_all` で与えない限り `xterm` です。
+- workflow の `run.runner` では、`settings` に同じ `env_options` を書けます。`run.shell` には settings がないので、基本の集合以外の変数が要る場合は `run.runner` で COMMAND を使ってください。
+- これは起動したプロセスから Worker の環境変数を隠す機能で、信頼しない呼び出し側から Worker を守るものではありません。実行するコマンドは呼び出し側が決めますし、runner を直接実行する経路（FunctionService の `runner_name` など）では settings も呼び出し側が決めます。また、Worker の実行ユーザーが読めるファイル（トークンのファイル、`~/.docker/config.json`、`~/.git-credentials`、`XDG_RUNTIME_DIR` の下のソケットなど）は隠せません。
+
 ### run_with_client（Worker ホストの対話端末）
 
 `run_with_client` は、Worker ホスト上でプロセスを疑似端末（pty）に接続して起動し、`EnqueueWithClientStream` で送られた入力（feed）をその stdin へ書き込み、出力を逐次返します。シェルや REPL を対話的に操作できます。DOCKER と SANDBOX の `run_with_client` と同じ手順で使えます。
 
 - 引数は `CommandSessionArgs` です。`command`、`args`、`working_dir`、`treat_nonzero_as_error`、`success_exit_codes`、`with_memory_monitoring` は `CommandArgs` と同じ意味です。`stdin` はありません（入力は feed で送ります）。`with_memory_monitoring` が測るのは起動したプロセスだけで、そこから起動されたプロセスのメモリは含みません。
-- 端末で実行するので、stdout と stderr は併合され、入力のエコーが出力に含まれ、改行は `\r\n` になります。端末を検出したプログラムは行ごとに出力するので、プロンプトなども入力を待つ間に届きます。Worker が `TERM` を持たない場合は `TERM=xterm` で起動します。
+- 端末で実行するので、stdout と stderr は併合され、入力のエコーが出力に含まれ、改行は `\r\n` になります。端末を検出したプログラムは行ごとに出力するので、プロンプトなども入力を待つ間に届きます。`TERM` は、settings で与えない限り `xterm` です（[起動したプロセスの環境変数](#起動したプロセスの環境変数)）。
 - final の feed を受けると、その内容を書き込んだ後に EOT（`0x04`）を二回送ります。行の先頭の EOT は、シェルや `cat` などの行単位で読むプログラムには入力の終わりになります。端末自体は閉じません。raw mode のプログラムは EOT では終わらないので、プログラム自身で終了させるか、キャンセルか `stream_timeout_ms` で止めてください。
 - 入力は端末の行規則（line discipline）を通ります。行単位の入力（canonical mode）では、改行のない一行は 4095 バイトまでで、超えた分は捨てられます。`0x03` は SIGINT、`0x1a` は SIGTSTP、`0x1c` は SIGQUIT になり、`0x7f` などは行の編集として扱われます。バイト列をそのまま渡すには、プロセスの側で `stty raw` などにしてください。
 - 端末の初期サイズは `tty_rows` と `tty_cols`（両方を指定、1〜65535）で指定します。端末を作るときに設定するので、プロセスの最初の出力から反映されます。セッション中のサイズ変更には対応していません。
@@ -57,9 +96,9 @@ Worker の `JobData.timeout` による stream の idle timeout は、どの Runn
 - `run_with_client` のジョブは retry されません。また、workflow、function（LLM のツール呼び出し、MCP サーバーのツール）など `EnqueueWithClientStream` 以外の経路からは実行できず、ツールの一覧にも現れません（[ストリーミング](../streaming.md)を参照）。
 - Worker の停止は、開いているセッションの終了を待ちません。Worker のプロセスが強制終了（SIGKILL など）された場合は、セッションのプロセスが残ることがあります。
 
-`worker.runner_settings` は `CommandRunnerSettings` です。現在の項目は `default_stream_timeout_ms` だけで、すべて省略できます（settings を持たない既存の Worker もそのまま動きます）。`run` は settings を使いません。`CommandRunnerSettings` として読めない settings を持つ Worker は、作成・更新が入力パラメータのエラーになり、ジョブの実行も失敗します。古い形式の settings が残っている場合は、settings を空にしてください。
+`worker.runner_settings` は `CommandRunnerSettings` です。項目は `default_stream_timeout_ms`（`run_with_client` だけが使います）と、環境変数の `env_options`（[起動したプロセスの環境変数](#起動したプロセスの環境変数)）で、すべて省略できます。settings を持たない既存の Worker も動きますが、起動したプロセスが引き継ぐ環境変数は基本の集合だけになります。`CommandRunnerSettings` として読めない settings を持つ Worker は、作成・更新が入力パラメータのエラーになり、ジョブの実行も失敗します。古い形式の settings が残っている場合は、settings を空にしてください。
 
-セキュリティ上の注意: `run_with_client` では、Worker の実行ユーザーの権限と環境変数を持つ、Worker ホストの対話シェルが得られます。権限は `run` と同じですが、任意のコマンドを対話的に続けて実行できます。COMMAND の Worker は専用のユーザーやホストで動かし、Worker を使える利用者を運用で制限してください。
+セキュリティ上の注意: `run_with_client` では、Worker の実行ユーザーの権限を持ち、settings で引き継いだ環境変数を持つ、Worker ホストの対話シェルが得られます。権限は `run` と同じですが、任意のコマンドを対話的に続けて実行できます。COMMAND の Worker は専用のユーザーやホストで動かし、Worker を使える利用者を運用で制限してください。
 
 ## DOCKER runner のメソッド
 

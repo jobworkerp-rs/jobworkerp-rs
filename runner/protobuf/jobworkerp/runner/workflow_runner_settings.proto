@@ -6,7 +6,8 @@ package jobworkerp.runner;
 // Settings for the unified WORKFLOW runner
 // Workflow definition can be specified at settings time (optional for 'run' method)
 // If specified here, 'run' method execution can use pre-configured workflow
-// 'create' method does not use settings (workflow_source is in args)
+// 'create' method does not use settings (workflow_source is in args); a worker whose
+// settings fix the workflow rejects it
 message WorkflowRunnerSettings {
   // # Workflow Source (optional)
   // Workflow definition for 'run' method
@@ -32,6 +33,11 @@ message WorkflowRunnerSettings {
   // Whether WorkflowRunArgs.workflow_source may replace the workflow_source set here.
   // - false (default): a job that sets workflow_source in its args fails with an
   //   invalid parameter error, so callers can only run the workflow fixed here.
+  //   The worker also rejects a non-empty WorkflowRunArgs.workflow_context,
+  //   from_checkpoint.data and the 'create' method, and resumes only from checkpoints
+  //   that a run with these settings saved where the workflow waited.
+  //   Those checkpoints hold this context, so runs without these settings
+  //   cannot resume from them.
   // - true: the args workflow runs instead of the one set here.
   // workflow_context set here (including `_secrets`) is still merged into the
   // replacing workflow, so enable this only when everyone who can enqueue jobs

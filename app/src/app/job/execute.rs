@@ -1144,6 +1144,7 @@ mod tests {
         jobworkerp_base::codec::ProstMessageCodec::serialize_message(
             &jobworkerp_runner::jobworkerp::runner::CommandRunnerSettings {
                 default_stream_timeout_ms: Some(default_stream_timeout_ms),
+                ..Default::default()
             },
         )
         .unwrap()

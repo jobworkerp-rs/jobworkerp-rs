@@ -2,7 +2,9 @@
 //! client input and stopped together with every process of its terminal
 //! session.
 
+use std::ffi::OsString;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -21,8 +23,6 @@ use crate::runner::stream_collect::{ExecEvent, STDOUT};
 use crate::runner::terminal_session::TerminalSize;
 use crate::runner::{FeedData, sleep_until};
 
-/// `TERM` for a worker without one; Docker sets the same value on its terminals.
-const DEFAULT_TERM: &str = "xterm";
 /// After the started process exits, output it left in the terminal is read
 /// until the terminal stays quiet this long, so descendants that keep the
 /// terminal open do not hold the session.
@@ -66,6 +66,8 @@ pub(super) struct SessionCommand {
     pub(super) program: String,
     pub(super) args: Vec<String>,
     pub(super) working_dir: String,
+    /// The whole environment of the process.
+    pub(super) env: Vec<(OsString, OsString)>,
     pub(super) size: Option<TerminalSize>,
     pub(super) monitor_memory: bool,
 }
@@ -86,10 +88,9 @@ pub(super) fn start(
     }
     let mut builder = pty_process::Command::new(&command.program)
         .args(&command.args)
-        .kill_on_drop(true);
-    if std::env::var_os("TERM").is_none() {
-        builder = builder.env("TERM", DEFAULT_TERM);
-    }
+        .kill_on_drop(true)
+        .env_clear()
+        .envs(command.env);
     if !command.working_dir.is_empty() {
         builder = builder.current_dir(&command.working_dir);
     }
@@ -99,12 +100,7 @@ pub(super) fn start(
     let leader = child
         .id()
         .ok_or_else(|| anyhow!("started process has no pid"))?;
-    let mut session = SessionGuard {
-        leader,
-        leader_reaped: false,
-        stopped: false,
-        stop_grace: timings.stop_grace,
-    };
+    let mut session = SessionGuard::new(leader, timings.stop_grace);
     let (mut reader, writer) = pty.into_split();
     let feed_task = spawn_client_feed(feed, TerminalInput(Box::pin(writer)), cancel.clone());
     let memory = command.monitor_memory.then(|| MemoryMonitor::start(leader));
@@ -144,7 +140,7 @@ pub(super) fn start(
                 }
             }
         };
-        session.leader_reaped = true;
+        session.mark_leader_reaped();
         let drain_end = tokio::time::Instant::now() + timings.drain_limit;
         while output_open {
             let wake = tokio::select! {
@@ -210,23 +206,58 @@ fn is_terminal_closed(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(nix::libc::EIO)
 }
 
-/// Stops every process of the terminal session. A job-control shell puts its
-/// background jobs in their own process groups, so signalling the leader's
-/// group would miss them; the session id reaches all of them.
-struct SessionGuard {
+/// Stops every process of a session. A job-control shell puts its background
+/// jobs in their own process groups, so signalling the leader's group would
+/// miss them; the session id reaches all of them. Dropping it kills what is
+/// left unless the session was stopped or released.
+#[derive(Debug)]
+pub(super) struct SessionGuard {
     leader: u32,
-    leader_reaped: bool,
-    /// Set only once the session is known to be gone, so that a stream
-    /// dropped in the middle of `stop` still kills what is left.
+    /// Shared with the [`SessionHandle`]s of the guard, so that a guard made
+    /// elsewhere sees that the owner waited for the leader.
+    leader_reaped: Arc<AtomicBool>,
+    /// Set once the session is known to be gone or is released, so that a
+    /// stream dropped in the middle of `stop` still kills what is left.
     stopped: bool,
     stop_grace: Duration,
 }
 
 impl SessionGuard {
+    pub(super) fn new(leader: u32, stop_grace: Duration) -> Self {
+        Self {
+            leader,
+            leader_reaped: Arc::new(AtomicBool::new(false)),
+            stopped: false,
+            stop_grace,
+        }
+    }
+
+    /// Records that the leader was waited for, after which its pid may be reused.
+    pub(super) fn mark_leader_reaped(&mut self) {
+        self.leader_reaped.store(true, Ordering::SeqCst);
+    }
+
+    fn leader_reaped(&self) -> bool {
+        self.leader_reaped.load(Ordering::SeqCst)
+    }
+
+    /// A handle for stopping the session from outside the code that owns it.
+    pub(super) fn handle(&self) -> SessionHandle {
+        SessionHandle {
+            leader: self.leader,
+            leader_reaped: self.leader_reaped.clone(),
+        }
+    }
+
+    /// Leaves the processes of the session running when the guard is dropped.
+    pub(super) fn release(&mut self) {
+        self.stopped = true;
+    }
+
     /// Lists the session off the async worker threads: a listing reads the
     /// whole process table.
     async fn members(&self) -> Vec<u32> {
-        let (leader, leader_reaped) = (self.leader, self.leader_reaped);
+        let (leader, leader_reaped) = (self.leader, self.leader_reaped());
         tokio::task::spawn_blocking(move || session_members(leader, leader_reaped))
             .await
             .unwrap_or_default()
@@ -240,16 +271,29 @@ impl SessionGuard {
             .unwrap_or_default()
     }
 
-    async fn stop(&mut self) {
+    /// SIGTERM to every process of the session, then SIGKILL to those left after
+    /// the grace period.
+    pub(super) async fn stop(&mut self) {
+        self.stop_within(self.stop_grace).await;
+    }
+
+    /// Stops the session without a grace period.
+    pub(super) async fn kill(&mut self) {
+        self.stop_within(Duration::ZERO).await;
+    }
+
+    async fn stop_within(&mut self, grace: Duration) {
         if self.stopped {
             return;
         }
-        let mut remaining = self.members().await;
-        signal_all(&remaining, Signal::SIGTERM);
-        let deadline = tokio::time::Instant::now() + self.stop_grace;
-        while !remaining.is_empty() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(STOP_POLL_INTERVAL).await;
-            remaining = self.still_running(remaining).await;
+        if !grace.is_zero() {
+            let mut remaining = self.members().await;
+            signal_all(&remaining, Signal::SIGTERM);
+            let deadline = tokio::time::Instant::now() + grace;
+            while !remaining.is_empty() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(STOP_POLL_INTERVAL).await;
+                remaining = self.still_running(remaining).await;
+            }
         }
         // Full listings here also catch processes forked during the grace period.
         for _ in 0..KILL_ROUNDS {
@@ -264,13 +308,52 @@ impl SessionGuard {
     }
 }
 
+/// Stops a session from outside the code that owns it. It follows the owner's
+/// guard: once the owner waited for the leader, the leader's pid is no longer
+/// trusted, as it may belong to another process by then.
+#[derive(Debug, Clone)]
+pub(super) struct SessionHandle {
+    leader: u32,
+    leader_reaped: Arc<AtomicBool>,
+}
+
+impl SessionHandle {
+    pub(super) fn pid(&self) -> u32 {
+        self.leader
+    }
+
+    /// A guard for stopping the session now; it shares the owner's state.
+    pub(super) fn guard(&self, stop_grace: Duration) -> SessionGuard {
+        SessionGuard {
+            leader: self.leader,
+            leader_reaped: self.leader_reaped.clone(),
+            stopped: false,
+            stop_grace,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn leader_reaped(&self) -> bool {
+        self.leader_reaped.load(Ordering::SeqCst)
+    }
+
+    /// A handle to a session whose leader `pid` was already waited for.
+    #[cfg(test)]
+    pub(super) fn reaped(leader: u32) -> Self {
+        Self {
+            leader,
+            leader_reaped: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
 impl Drop for SessionGuard {
     // Drop cannot wait for a graceful exit, and a task spawned while the
     // runtime shuts down may never run, so the session is killed right away.
     fn drop(&mut self) {
         if !self.stopped {
             signal_all(
-                &session_members(self.leader, self.leader_reaped),
+                &session_members(self.leader, self.leader_reaped()),
                 Signal::SIGKILL,
             );
         }

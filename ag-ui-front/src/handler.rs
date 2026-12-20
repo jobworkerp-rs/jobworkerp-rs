@@ -21,7 +21,9 @@ use crate::types::{RunAgentInput, RunId, ThreadId};
 use app::module::AppModule;
 use app_wrapper::modules::AppWrapperModule;
 use app_wrapper::workflow::definition::workflow::WorkflowSchema;
-use app_wrapper::workflow::execute::checkpoint::CheckPointContext;
+use app_wrapper::workflow::execute::checkpoint::{
+    CheckPointContext, load_resumable_checkpoint, worker_checkpoint_owner,
+};
 use app_wrapper::workflow::execute::context::WorkflowStreamEvent;
 use app_wrapper::workflow::execute::task::ExecutionId;
 use app_wrapper::workflow::execute::workflow::WorkflowExecutor;
@@ -95,6 +97,16 @@ pub(crate) struct PreparedCheckpointResume {
     pub(crate) checkpoint: CheckPointContext,
     pub(crate) schema: Arc<WorkflowSchema>,
     pub(crate) workflow_context: serde_json::Value,
+    pub(crate) checkpoint_owner: Option<Arc<str>>,
+}
+
+/// The workflow a worker's settings fix, as ag-ui-front runs it in-process.
+pub(crate) struct WorkerWorkflow {
+    pub(crate) schema: Arc<WorkflowSchema>,
+    pub(crate) workflow_context: Option<serde_json::Value>,
+    /// What the worker itself records in and requires of its checkpoints, so that runs
+    /// here and on the worker resume each other's waits under the same rules.
+    pub(crate) checkpoint_owner: Option<Arc<str>>,
 }
 
 /// The session a DELETE still has to cancel, or None when the run is already settled.
@@ -228,9 +240,9 @@ where
         let thread_id = ThreadId::new(input.thread_id.clone());
 
         // Resolve the server-owned worker before creating session state.
-        let (workflow, workflow_context, registered_worker_name) =
+        let (worker_workflow, registered_worker_name) =
             self.parse_workflow_from_input(&input, worker_name).await?;
-        let workflow_name = workflow.document.name.to_string();
+        let workflow_name = worker_workflow.schema.document.name.to_string();
 
         // Create session
         let session = self
@@ -254,7 +266,7 @@ where
 
         // Initialize workflow executor with run_id for checkpoint tracking
         let executor = self
-            .init_workflow_executor(workflow, input, &run_id, adapter.clone(), workflow_context)
+            .init_workflow_executor(worker_workflow, input, &run_id, adapter.clone())
             .await?;
 
         let executor = Arc::new(executor);
@@ -280,9 +292,6 @@ where
         checkpoint_session: &Session,
         hitl_info: &HitlWaitingInfo,
     ) -> Result<PreparedCheckpointResume> {
-        let (execution_id, checkpoint) =
-            load_resume_checkpoint(&self.app_wrapper_module, checkpoint_session, hitl_info).await?;
-
         let worker_name = resume_worker_name(hitl_info);
         let worker = self
             .app_module
@@ -302,21 +311,33 @@ where
         let worker_data = worker.data.ok_or_else(|| {
             AgUiError::InvalidInput(format!("Worker '{}' has no data", worker_name))
         })?;
-        let (schema, settings_workflow_context) = decode_workflow_from_runner_settings(
+        let WorkerWorkflow {
+            schema,
+            workflow_context,
+            checkpoint_owner,
+        } = decode_workflow_from_runner_settings(
             &worker_data.runner_settings,
             &hitl_info.workflow_name,
             &self.app_module,
         )
         .await?;
+        let (execution_id, checkpoint) = load_resume_checkpoint(
+            &self.app_wrapper_module,
+            checkpoint_session,
+            hitl_info,
+            checkpoint_owner.as_deref(),
+        )
+        .await?;
         // The worker settings are the only source of the context. Restoring the checkpoint
         // still replaces the context variables with the ones saved when the run paused.
-        let workflow_context = settings_workflow_context.unwrap_or_else(|| serde_json::json!({}));
+        let workflow_context = workflow_context.unwrap_or_else(|| serde_json::json!({}));
 
         Ok(PreparedCheckpointResume {
             execution_id,
             checkpoint,
             schema,
             workflow_context,
+            checkpoint_owner,
         })
     }
 
@@ -782,33 +803,21 @@ where
         let checkpoint = prepared.checkpoint;
 
         // Inject all submitted resume entries into the canonical checkpoint.
-        let mut ctx_vars = (*checkpoint.workflow.context_variables).clone();
-        ctx_vars.insert("user_input".to_string(), user_input.clone());
-        let modified_checkpoint = CheckPointContext {
-            task: app_wrapper::workflow::execute::checkpoint::TaskCheckPointContext {
-                output: Arc::new(user_input.clone()),
-                flow_directive: "continue".to_string(),
-                ..checkpoint.task.clone()
-            },
-            workflow: app_wrapper::workflow::execute::checkpoint::WorkflowCheckPointContext {
-                context_variables: Arc::new(ctx_vars),
-                ..checkpoint.workflow.clone()
-            },
-            ..checkpoint
-        };
+        let modified_checkpoint = checkpoint.with_resume_output(user_input.clone());
         let schema = prepared.schema;
 
         // 6. Create adapter for event conversion
         let adapter = shared_adapter(run_id_typed.clone(), session.thread_id.clone());
 
         // 7. Initialize executor from checkpoint (before updating session state)
+        let workflow_context = Arc::new(prepared.workflow_context);
         let executor = match WorkflowExecutor::init(
             self.app_wrapper_module.clone(),
             self.app_module.clone(),
             schema,
             modified_checkpoint.workflow.input.clone(),
             Some(execution_id.clone()),
-            Arc::new(prepared.workflow_context),
+            workflow_context.clone(),
             Arc::new(HashMap::new()),
             Some(modified_checkpoint),
         )
@@ -820,6 +829,9 @@ where
                 return Err(AgUiError::WorkflowInitFailed(format!("{:?}", e)));
             }
         };
+        executor
+            .bind_worker_settings(Some(&workflow_context), prepared.checkpoint_owner)
+            .await;
 
         let run_started = AgUiEvent::run_started(run_id.to_string(), session.thread_id.to_string());
         let run_started_id = Self::encode_event_with_logging(&self.encoder, &run_started);
@@ -860,17 +872,13 @@ where
     }
 
     /// Parse workflow schema from input context.
-    /// Returns (workflow_schema, workflow_context, registered_worker_name) tuple.
+    /// Returns (worker_workflow, registered_worker_name) tuple.
     /// `registered_worker_name` is `Some` for `WorkflowDefinition`, `None` for `WorkflowInline`.
     async fn parse_workflow_from_input(
         &self,
         _input: &RunAgentInput,
         worker_name: Option<&str>,
-    ) -> Result<(
-        Arc<WorkflowSchema>,
-        Option<serde_json::Value>,
-        Option<String>,
-    )> {
+    ) -> Result<(WorkerWorkflow, Option<String>)> {
         let workflow_name = worker_name.ok_or_else(|| {
             AgUiError::InvalidInput("No server workflow profile selected".to_string())
         })?;
@@ -892,13 +900,13 @@ where
         let worker_data = worker.data.ok_or_else(|| {
             AgUiError::InvalidInput(format!("Worker '{}' has no data", workflow_name))
         })?;
-        let (schema, settings_ctx) = decode_workflow_from_runner_settings(
+        let worker_workflow = decode_workflow_from_runner_settings(
             &worker_data.runner_settings,
             workflow_name,
             &self.app_module,
         )
         .await?;
-        Ok((schema, settings_ctx, Some(workflow_name.to_string())))
+        Ok((worker_workflow, Some(workflow_name.to_string())))
     }
 
     /// Initialize workflow executor.
@@ -906,12 +914,16 @@ where
     /// If checkpoint resume is requested, validates that execution_id matches run_id.
     async fn init_workflow_executor(
         &self,
-        workflow: Arc<WorkflowSchema>,
+        worker_workflow: WorkerWorkflow,
         input: RunAgentInput,
         run_id: &RunId,
         _adapter: SharedWorkflowEventAdapter,
-        workflow_context: Option<serde_json::Value>,
     ) -> Result<WorkflowExecutor> {
+        let WorkerWorkflow {
+            schema: workflow,
+            workflow_context,
+            checkpoint_owner,
+        } = worker_workflow;
         let app_module = self.app_module.clone();
 
         // Extract checkpoint if resuming, with execution_id validation
@@ -964,12 +976,16 @@ where
             workflow,
             input_value,
             execution_id,
-            context_value,
+            context_value.clone(),
             Arc::new(HashMap::new()),
             checkpoint,
         )
         .await
         .map_err(|e| AgUiError::WorkflowInitFailed(format!("{:?}", e)))?;
+        // The context comes from the server-owned worker settings.
+        executor
+            .bind_worker_settings(Some(&context_value), checkpoint_owner)
+            .await;
 
         Ok(executor)
     }
@@ -2231,11 +2247,13 @@ where
     }
 }
 
-/// Load the checkpoint a paused session waits on, from Redis when configured.
+/// Load the checkpoint a paused session waits on, from Redis when configured, if the
+/// worker with `checkpoint_owner` may resume from it.
 pub(crate) async fn load_resume_checkpoint(
     app_wrapper_module: &AppWrapperModule,
     checkpoint_session: &Session,
     hitl_info: &HitlWaitingInfo,
+    checkpoint_owner: Option<&str>,
 ) -> Result<(ExecutionId, CheckPointContext)> {
     let execution_id = hitl_info
         .execution_id
@@ -2250,18 +2268,19 @@ pub(crate) async fn load_resume_checkpoint(
         .as_ref()
         .map(|repository| repository.as_ref())
         .unwrap_or(repositories.memory_checkpoint_repository.as_ref());
-    let checkpoint = checkpoint_repo
-        .get_checkpoint_with_id(
-            &execution_id,
-            &hitl_info.workflow_name,
-            &hitl_info.checkpoint_position,
-        )
-        .await
-        .map_err(AgUiError::Internal)?
-        .ok_or_else(|| AgUiError::CheckpointNotFound {
-            workflow_name: hitl_info.workflow_name.clone(),
-            position: hitl_info.checkpoint_position.clone(),
-        })?;
+    let checkpoint = load_resumable_checkpoint(
+        checkpoint_repo,
+        &execution_id,
+        &hitl_info.workflow_name,
+        &hitl_info.checkpoint_position,
+        checkpoint_owner,
+    )
+    .await
+    .map_err(AgUiError::Internal)?
+    .ok_or_else(|| AgUiError::CheckpointNotFound {
+        workflow_name: hitl_info.workflow_name.clone(),
+        position: hitl_info.checkpoint_position.clone(),
+    })?;
     Ok((execution_id, checkpoint))
 }
 
@@ -2269,7 +2288,7 @@ pub(crate) async fn decode_workflow_from_runner_settings(
     runner_settings: &[u8],
     workflow_name: &str,
     app_module: &AppModule,
-) -> Result<(Arc<WorkflowSchema>, Option<serde_json::Value>)> {
+) -> Result<WorkerWorkflow> {
     use jobworkerp_runner::jobworkerp::runner::workflow_runner_settings::WorkflowSource;
 
     let parsed = WorkflowRunnerSettings::decode(runner_settings).map_err(|e| {
@@ -2278,6 +2297,7 @@ pub(crate) async fn decode_workflow_from_runner_settings(
             workflow_name, e
         ))
     })?;
+    let checkpoint_owner = worker_checkpoint_owner(runner_settings, &parsed);
 
     let source = parsed.workflow_source.ok_or_else(|| {
         AgUiError::InvalidInput(format!(
@@ -2322,7 +2342,11 @@ pub(crate) async fn decode_workflow_from_runner_settings(
             ))
         })?;
 
-    Ok((schema, workflow_context))
+    Ok(WorkerWorkflow {
+        schema,
+        workflow_context,
+        checkpoint_owner,
+    })
 }
 
 /// HITL-related context carried through the event stream for pause/resume.

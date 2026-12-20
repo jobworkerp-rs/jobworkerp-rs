@@ -5,7 +5,7 @@ Each feature requires setting necessary values in protobuf format for worker.run
 
 | Runner ID | Name | Description | Settings |
 |----------|------|-------------|---------|
-| COMMAND | Command execution (multi-method) | Starts an executable directly on the worker host (shell syntax is not interpreted); `run_with_client` runs it on an interactive terminal | worker.runner_settings: `default_stream_timeout_ms` (optional; may be omitted), job.args: command name and argument array. worker.using: "run" (default) or "run_with_client" (see [COMMAND runner methods](#command-runner-methods)) |
+| COMMAND | Command execution (multi-method) | Starts an executable directly on the worker host (shell syntax is not interpreted); `run_with_client` runs it on an interactive terminal | worker.runner_settings: `default_stream_timeout_ms`, `env_options` (both optional), job.args: command name and argument array. worker.using: "run" (default) or "run_with_client" (see [COMMAND runner methods](#command-runner-methods)) |
 | PYTHON_COMMAND | Python execution | Executes Python scripts using uv | worker.runner_settings: uv environment settings, job.args: python script, input, etc. |
 | HTTP_REQUEST | HTTP requests | HTTP communication using reqwest | worker.runner_settings: base URL, job.args: headers, method, body, path, etc. |
 | GRPC | gRPC communication (multi-method) | gRPC unary and server streaming requests | worker.runner_settings: host, port, TLS settings, default method/metadata/timeout/as_json/proto (all optional), etc., job.args: method, request, metadata, timeout, as_json, proto (all optional if set in settings). With proto, JSON/protobuf conversion works without reflection. worker.using: "unary" or "streaming" |
@@ -41,12 +41,51 @@ A stream idle timeout caused by the worker's `JobData.timeout` is reported as `T
 
 An unset or empty `using` runs `run`. A job naming a method that does not exist fails with an invalid-parameter error (it used to run `run`).
 
+When `run` has no `stdin`, the command's standard input is `/dev/null`, so a command that reads it gets the end of input at once. (It used to inherit the worker's standard input.) The same holds for PYTHON_COMMAND scripts, which get their input as a file argument.
+
+`run` starts the command in a new session. When the job is cancelled or times out, the processes the command started (including grandchildren) are stopped too: every process of the session gets SIGTERM, and those still running after a grace period get SIGKILL (5 seconds for a non-streaming cancel, 500ms when a streaming command is cancelled from outside). Cancelling while stdin is being written, and dropping the job's processing midway (such as abandoning a stream), stop them without a grace period. Nothing is stopped when the command finishes normally, so a command may start a daemon and exit.
+
+- The command has no controlling terminal. A command that opens `/dev/tty` (such as an ssh or git credential prompt) fails at once instead of stopping until the timeout.
+- A process that leaves the session itself (with `setsid` and the like) is not stopped.
+- If a grandchild keeps standard output open, reading the output does not end when the command exits (as before).
+- With the worker in the foreground of a terminal, Ctrl-C no longer reaches the command. The worker stops fetching new jobs and waits for the running command to finish. Stopping under k8s or systemd is unchanged.
+
+### Environment of the started processes
+
+The processes COMMAND starts inherit only this base set of the worker's environment variables, with both `run` and `run_with_client`. (They used to inherit every variable.)
+
+`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`
+
+Other variables are given in `env_options` of `worker.runner_settings` (`CommandRunnerSettings`). Job args cannot give them.
+
+| Field | Meaning |
+|---|---|
+| `env_options.inherit_names` | Names of further worker variables to inherit. A trailing `*` matches a prefix (for example `DOCKER_*`); `*` is allowed nowhere else |
+| `env_options.vars` | Variables to set, over the inherited values. A `PATH` set here is also where the command is looked up |
+| `env_options.inherit_all` | When `true`, every worker variable is inherited (the earlier behavior) |
+
+```json
+{
+  "env_options": {
+    "inherit_names": ["HTTP_PROXY", "DOCKER_*"],
+    "vars": { "LANG": "C.UTF-8" }
+  }
+}
+```
+
+- Proxy variables (`HTTP_PROXY` and so on), `SSH_AUTH_SOCK` and `GIT_CONFIG_*` can carry credentials, so they are not in the base set. List them in `inherit_names` for commands that need them.
+- `vars` is stored in the worker settings. Keep secrets in the worker's environment and list only their names in `inherit_names`.
+- The jobs of a worker whose settings have an empty name, a name that is `*` alone, a name containing `=` or NUL, or a value containing NUL fail with an invalid-parameter error. Worker create and update do not check these.
+- `run_with_client` starts the process on its own terminal, so it does not inherit `TERM` from the base set. `TERM` is `xterm` unless `vars`, `inherit_names` or `inherit_all` gives it.
+- In a workflow, `run.runner` takes the same `env_options` in `settings`. `run.shell` has no settings, so use COMMAND through `run.runner` when a command needs variables outside the base set.
+- This hides the worker's variables from the started processes; it does not protect the worker from callers it does not trust. Callers choose the command, and callers that run the runner directly (such as FunctionService with `runner_name`) choose the settings too. Files the worker's user can read (token files, `~/.docker/config.json`, `~/.git-credentials`, sockets under `XDG_RUNTIME_DIR` and so on) are not hidden.
+
 ### run_with_client (interactive terminal on the worker host)
 
 `run_with_client` starts a process on a pseudo terminal (pty) on the worker host, writes the input (feeds) sent through `EnqueueWithClientStream` to its stdin and streams its output, so shells and REPLs can be driven interactively. It is used the same way as `run_with_client` of DOCKER and SANDBOX.
 
 - The arguments are `CommandSessionArgs`. `command`, `args`, `working_dir`, `treat_nonzero_as_error`, `success_exit_codes` and `with_memory_monitoring` mean the same as in `CommandArgs`. There is no `stdin`: input is sent as feeds. `with_memory_monitoring` measures only the started process, not the processes it starts.
-- On a terminal, stdout and stderr are merged, the input is echoed in the output and line ends become `\r\n`. Programs that detect a terminal write line by line, so prompts arrive while they wait for input. If the worker has no `TERM`, the process starts with `TERM=xterm`.
+- On a terminal, stdout and stderr are merged, the input is echoed in the output and line ends become `\r\n`. Programs that detect a terminal write line by line, so prompts arrive while they wait for input. `TERM` is `xterm` unless the settings give it (see [Environment of the started processes](#environment-of-the-started-processes)).
 - On the final feed, its data is written followed by two EOT bytes (`0x04`). An EOT at the start of a line ends the input of programs that read lines, such as shells and `cat`. The terminal itself is not closed. Programs in raw mode do not end on EOT: let them exit by themselves, or stop them by cancellation or `stream_timeout_ms`.
 - Input goes through the terminal line discipline. In line-by-line input (canonical mode), a line without a newline is kept up to 4095 bytes and the rest is discarded. `0x03` sends SIGINT, `0x1a` SIGTSTP and `0x1c` SIGQUIT, and `0x7f` and similar bytes edit the line. To pass bytes unchanged, put the terminal in raw mode from the process (`stty raw`, for example).
 - The initial terminal size is set by `tty_rows` and `tty_cols` (both, 1 to 65535). It is set when the terminal is created, so it applies from the first output of the process. Resizing during the session is not supported.
@@ -56,9 +95,9 @@ An unset or empty `using` runs `run`. A job naming a method that does not exist 
 - `run_with_client` jobs are not retried. They cannot run through paths other than `EnqueueWithClientStream`, such as workflows and functions (LLM tool calls, MCP server tools), and they do not appear in tool lists; see [Streaming](../streaming.md).
 - Stopping the worker does not wait for open sessions to end. If the worker process is killed (SIGKILL, for example), processes of a session may remain.
 
-`worker.runner_settings` is `CommandRunnerSettings`. Its only field is `default_stream_timeout_ms`, and everything may be omitted: existing workers without settings keep working. `run` does not use the settings. A worker whose settings cannot be read as `CommandRunnerSettings` is rejected on create and update with an invalid-parameter error, and its jobs fail; clear settings left in an older format.
+`worker.runner_settings` is `CommandRunnerSettings`. Its fields are `default_stream_timeout_ms` (used only by `run_with_client`) and the environment field `env_options` (see [Environment of the started processes](#environment-of-the-started-processes)), and everything may be omitted. Existing workers without settings keep working, but the processes they start inherit only the base set of environment variables. A worker whose settings cannot be read as `CommandRunnerSettings` is rejected on create and update with an invalid-parameter error, and its jobs fail; clear settings left in an older format.
 
-Security: `run_with_client` gives an interactive shell on the worker host with the privileges and environment variables of the worker's user. The privileges are the same as with `run`, but any command can be run interactively one after another. Run COMMAND workers as a dedicated user or on a dedicated host, and restrict who can use them.
+Security: `run_with_client` gives an interactive shell on the worker host with the privileges of the worker's user and the environment variables the settings pass on. The privileges are the same as with `run`, but any command can be run interactively one after another. Run COMMAND workers as a dedicated user or on a dedicated host, and restrict who can use them.
 
 ## DOCKER runner methods
 

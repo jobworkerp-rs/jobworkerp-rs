@@ -362,7 +362,7 @@ impl DoTaskStreamExecutor {
 
                             if let (Some(repo), Some(exec_id)) = (&self.checkpoint_repository, &self.execution_id) {
                                 let wf_ctx = self.workflow_context.read().await;
-                                let checkpoint = crate::workflow::execute::checkpoint::CheckPointContext::new_with_position(
+                                let checkpoint = crate::workflow::execute::checkpoint::CheckPointContext::new_at_wait(
                                     &wf_ctx,
                                     &result,
                                     checkpoint_position.clone(),

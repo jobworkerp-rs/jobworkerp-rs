@@ -522,15 +522,19 @@ where
                     "Workflow worker '{worker_name}' cannot resume: {error}"
                 ))
             })?;
-        crate::handler::decode_workflow_from_runner_settings(
+        let worker_workflow = crate::handler::decode_workflow_from_runner_settings(
             &worker.data().runner_settings,
             &hitl_info.workflow_name,
             &self.app_module,
         )
         .await?;
-        let (_, checkpoint) =
-            crate::handler::load_resume_checkpoint(&self.app_wrapper_module, session, hitl_info)
-                .await?;
+        let (_, checkpoint) = crate::handler::load_resume_checkpoint(
+            &self.app_wrapper_module,
+            session,
+            hitl_info,
+            worker_workflow.checkpoint_owner.as_deref(),
+        )
+        .await?;
         Ok((worker, checkpoint))
     }
 
@@ -572,7 +576,12 @@ where
         let run_id_typed = session.run_id.clone();
         let run_id = session.run_id.as_str();
 
-        let args = Self::build_resume_workflow_args(&hitl_info, checkpoint, user_input, run_id);
+        let args = Self::build_resume_workflow_args(
+            &hitl_info,
+            checkpoint.position.as_json_pointer(),
+            user_input,
+            run_id,
+        );
         let args_bytes = args.encode_to_vec();
 
         let adapter = shared_adapter(run_id_typed.clone(), session.thread_id.clone());
@@ -750,13 +759,13 @@ where
             },
         )?;
 
-        let (schema, _settings_context) = crate::handler::decode_workflow_from_runner_settings(
+        let worker_workflow = crate::handler::decode_workflow_from_runner_settings(
             &worker.data().runner_settings,
             workflow_name,
             &self.app_module,
         )
         .await?;
-        Ok((schema, worker))
+        Ok((worker_workflow.schema, worker))
     }
 
     /// Build WorkflowRunArgs for initial execution.
@@ -787,49 +796,19 @@ where
         }
     }
 
-    /// Build WorkflowRunArgs for HITL resume.
+    /// Build WorkflowRunArgs for HITL resume: the worker resumes from the checkpoint it
+    /// saved, with its own settings context, so only the position and the value go.
     fn build_resume_workflow_args(
         hitl_info: &HitlWaitingInfo,
-        checkpoint: CheckPointContext,
+        position: String,
         user_input: serde_json::Value,
         fallback_execution_id: &str,
     ) -> WorkflowRunArgs {
-        use jobworkerp_runner::jobworkerp::runner::workflow_run_args::{
-            Checkpoint,
-            checkpoint::{CheckPointContext, TaskCheckPointContext, WorkflowCheckPointContext},
-        };
+        use jobworkerp_runner::jobworkerp::runner::workflow_run_args::Checkpoint;
 
-        let mut workflow_context_variables = checkpoint.workflow.context_variables.as_ref().clone();
-        workflow_context_variables.insert("user_input".to_string(), user_input.clone());
-        let checkpoint_input = checkpoint.workflow.input.as_ref();
-        let checkpoint_task_input = checkpoint.task.input.as_ref();
-        let checkpoint_task_context = checkpoint.task.context_variables.as_ref();
-
-        let checkpoint = Checkpoint {
-            position: checkpoint.position.as_json_pointer(),
-            data: Some(CheckPointContext {
-                workflow: Some(WorkflowCheckPointContext {
-                    name: checkpoint.workflow.name.clone(),
-                    input: serde_json::to_string(checkpoint_input)
-                        .unwrap_or_else(|_| "{}".to_string()),
-                    context_variables: serde_json::to_string(&workflow_context_variables)
-                        .unwrap_or_else(|_| "{}".to_string()),
-                }),
-                task: Some(TaskCheckPointContext {
-                    input: serde_json::to_string(checkpoint_task_input)
-                        .unwrap_or_else(|_| "{}".to_string()),
-                    output: serde_json::to_string(&user_input).unwrap_or_else(|_| "{}".to_string()),
-                    context_variables: serde_json::to_string(checkpoint_task_context)
-                        .unwrap_or_else(|_| "{}".to_string()),
-                    flow_directive: "continue".to_string(),
-                }),
-            }),
-        };
-
-        // The worker merges its own settings context, as for the initial run.
         WorkflowRunArgs {
             workflow_source: None,
-            input: serde_json::to_string(checkpoint_input).unwrap_or_else(|_| "{}".to_string()),
+            input: String::new(),
             workflow_context: None,
             execution_id: Some(
                 hitl_info
@@ -837,7 +816,11 @@ where
                     .clone()
                     .unwrap_or_else(|| fallback_execution_id.to_string()),
             ),
-            from_checkpoint: Some(checkpoint),
+            from_checkpoint: Some(Checkpoint {
+                data: None,
+                position,
+                resume_output: Some(user_input.to_string()),
+            }),
         }
     }
 
@@ -1221,10 +1204,6 @@ fn workflow_function_result_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app_wrapper::workflow::execute::checkpoint::{
-        TaskCheckPointContext, WorkflowCheckPointContext,
-    };
-    use app_wrapper::workflow::execute::context::WorkflowPosition;
 
     type Handler = AsyncAgUiHandler<
         crate::session::InMemorySessionManager,
@@ -1250,8 +1229,10 @@ mod tests {
         assert_eq!(input["threadId"], "thread-1");
     }
 
+    /// The worker resumes from the checkpoint it saved itself, with its own settings
+    /// context, so the args carry only where to resume and the value.
     #[test]
-    fn resume_args_leave_workflow_and_context_to_the_worker_settings() {
+    fn resume_args_send_only_the_position_and_the_resume_output() {
         let hitl_info = HitlWaitingInfo::new(
             "call-1".to_string(),
             "/do/0/s".to_string(),
@@ -1259,28 +1240,23 @@ mod tests {
             vec![],
             Some("worker".to_string()),
         );
-        let checkpoint = CheckPointContext {
-            workflow: WorkflowCheckPointContext {
-                name: "wf".to_string(),
-                input: Arc::new(serde_json::json!({})),
-                context_variables: Arc::new(serde_json::Map::new()),
-            },
-            task: TaskCheckPointContext {
-                input: Arc::new(serde_json::json!({})),
-                output: Arc::new(serde_json::json!({})),
-                context_variables: Arc::new(serde_json::Map::new()),
-                flow_directive: "continue".to_string(),
-            },
-            position: WorkflowPosition::parse("/do/0/s").unwrap(),
-        };
         let args = Handler::build_resume_workflow_args(
             &hitl_info,
-            checkpoint,
+            "/do/0/s".to_string(),
             serde_json::json!({"approved": true}),
             "run-2",
         );
         assert_eq!(args.workflow_source, None);
         assert_eq!(args.workflow_context, None);
-        assert!(args.from_checkpoint.is_some());
+        assert_eq!(args.input, "");
+        assert_eq!(args.execution_id.as_deref(), Some("run-2"));
+        let from = args
+            .from_checkpoint
+            .expect("resume args name the checkpoint");
+        assert_eq!(from.data, None);
+        assert_eq!(from.position, "/do/0/s");
+        let resume_output: serde_json::Value =
+            serde_json::from_str(from.resume_output.as_deref().unwrap()).unwrap();
+        assert_eq!(resume_output, serde_json::json!({"approved": true}));
     }
 }

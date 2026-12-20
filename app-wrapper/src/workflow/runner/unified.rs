@@ -8,12 +8,16 @@
 //! - If workflow_source is specified in settings, 'run' method runs it. Args that also set
 //!   workflow_source are rejected unless settings enable `allow_workflow_source_override`.
 //! - If workflow_source is not in settings, 'run' method args must include workflow_source
-//! - 'create' method always uses workflow_source from args (ignores settings)
+//! - 'create' method always uses workflow_source from args (ignores settings). A worker whose
+//!   settings fix the workflow rejects it.
 
 use crate::modules::AppWrapperModule;
 use crate::workflow::create_workflow::CreateWorkflowRunnerImpl;
 use crate::workflow::definition::workflow::WorkflowSchema;
-use crate::workflow::execute::checkpoint::CheckPointContext;
+use crate::workflow::execute::checkpoint::{
+    CheckPointContext, load_resumable_checkpoint, worker_checkpoint_owner,
+};
+use crate::workflow::execute::context::WorkflowPosition;
 use crate::workflow::execute::failure::workflow_failure;
 use crate::workflow::execute::task::ExecutionId;
 use crate::workflow::execute::workflow::WorkflowExecutor;
@@ -60,6 +64,8 @@ pub struct WorkflowUnifiedRunnerImpl {
     allow_workflow_source_override: bool,
     /// Workflow context from settings (optional, pre-parsed in load()). Merged with args.workflow_context (settings keys take precedence).
     settings_workflow_context: Option<Arc<serde_json::Value>>,
+    /// Set when the settings fix the workflow (see [`worker_checkpoint_owner`]).
+    checkpoint_owner: Option<Arc<str>>,
     /// Create runner for 'create' method
     create_runner: CreateWorkflowRunnerImpl,
     spec: WorkflowUnifiedRunnerSpecImpl,
@@ -101,6 +107,31 @@ fn merge_workflow_contexts(
     }
 }
 
+/// The error for what a worker with a fixed workflow refuses. It names only what was
+/// refused, never the caller's value.
+fn fixed_workflow_rejects(what: &str) -> anyhow::Error {
+    JobWorkerError::InvalidParameter(format!(
+        "{what} is not allowed: this worker's settings fix the workflow \
+         (set allow_workflow_source_override in the worker settings to allow it)"
+    ))
+    .into()
+}
+
+fn invalid_checkpoint(message: impl std::fmt::Display) -> anyhow::Error {
+    JobWorkerError::InvalidParameter(format!("from_checkpoint: {message}")).into()
+}
+
+/// Args strings that carry a value (input, resume_output): JSON if they parse,
+/// otherwise the string itself.
+fn json_or_string(value: &str) -> serde_json::Value {
+    serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.to_string()))
+}
+
+fn is_empty_json_object(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .is_ok_and(|v| v.as_object().is_some_and(|m| m.is_empty()))
+}
+
 /// Which workflow definition a 'run' job executes.
 #[derive(Debug, PartialEq, Eq)]
 enum WorkflowSourceChoice<S, A> {
@@ -138,6 +169,7 @@ impl WorkflowUnifiedRunnerImpl {
             settings_workflow: None,
             allow_workflow_source_override: false,
             settings_workflow_context: None,
+            checkpoint_owner: None,
             create_runner: CreateWorkflowRunnerImpl::new(app_module)?,
             spec: WorkflowUnifiedRunnerSpecImpl::new(),
             cancel_helper: None,
@@ -156,6 +188,7 @@ impl WorkflowUnifiedRunnerImpl {
             settings_workflow: None,
             allow_workflow_source_override: false,
             settings_workflow_context: None,
+            checkpoint_owner: None,
             create_runner: CreateWorkflowRunnerImpl::new_with_cancel_monitoring(
                 app_module,
                 cancel_helper.clone(),
@@ -303,12 +336,9 @@ impl WorkflowUnifiedRunnerImpl {
                 Ok(Arc::new(workflow))
             }
             WorkflowSourceChoice::Settings(workflow) => Ok(workflow.clone()),
-            WorkflowSourceChoice::Rejected => Err(JobWorkerError::InvalidParameter(
-                "workflow_source in args is not allowed: this worker's settings fix the workflow \
-                 (set allow_workflow_source_override in the worker settings to allow it)"
-                    .to_string(),
-            )
-            .into()),
+            WorkflowSourceChoice::Rejected => {
+                Err(fixed_workflow_rejects("workflow_source in args"))
+            }
             WorkflowSourceChoice::Missing => Err(JobWorkerError::InvalidParameter(
                 "No workflow_source specified in settings or args".to_string(),
             )
@@ -316,12 +346,122 @@ impl WorkflowUnifiedRunnerImpl {
         }
     }
 
-    /// Resolve workflow context: merges settings and args contexts (settings keys take precedence)
+    /// Whether the settings fix the workflow, so callers may pass only its input.
+    fn fixes_workflow(&self) -> bool {
+        self.settings_workflow.is_some() && !self.allow_workflow_source_override
+    }
+
+    /// Resolve workflow context: merges settings and args contexts (settings keys take precedence).
+    ///
+    /// A worker whose settings fix the workflow refuses a context from the args: it
+    /// would add variables the workflow reads, which callers who can enqueue jobs must
+    /// not control. An unset or empty object context changes nothing and is accepted.
     fn resolve_workflow_context(
         &self,
         args_context: &Option<String>,
     ) -> Result<Arc<serde_json::Value>> {
-        merge_workflow_contexts(&self.settings_workflow_context, args_context)
+        if !self.fixes_workflow() {
+            return merge_workflow_contexts(&self.settings_workflow_context, args_context);
+        }
+        if args_context
+            .as_deref()
+            .is_some_and(|context| !is_empty_json_object(context))
+        {
+            return Err(fixed_workflow_rejects("workflow_context in args"));
+        }
+        merge_workflow_contexts(&self.settings_workflow_context, &None)
+    }
+
+    /// The checkpoint a 'run' resumes from, decided before the run starts so that a
+    /// refused resume never starts the workflow (nor its stream).
+    ///
+    /// Checkpoint data from the args is used as is, except by a worker whose settings
+    /// fix the workflow. Without data, the run resumes from the checkpoint saved at the
+    /// position, which such a worker accepts only if its own settings saved it where
+    /// the workflow waited.
+    async fn resume_checkpoint(
+        &self,
+        workflow: &WorkflowSchema,
+        args: &WorkflowRunArgs,
+    ) -> Result<Option<CheckPointContext>> {
+        let Some(from) = args.from_checkpoint.as_ref() else {
+            return Ok(None);
+        };
+        let checkpoint = match &from.data {
+            Some(_) if self.fixes_workflow() => {
+                return Err(fixed_workflow_rejects("from_checkpoint.data in args"));
+            }
+            Some(data) => CheckPointContext::from_workflow_run(data, &from.position)?,
+            None => {
+                self.saved_checkpoint(workflow, &args.execution_id, &from.position)
+                    .await?
+            }
+        };
+        Ok(Some(match from.resume_output.as_deref() {
+            Some(output) => checkpoint.with_resume_output(json_or_string(output)),
+            None => checkpoint,
+        }))
+    }
+
+    async fn saved_checkpoint(
+        &self,
+        workflow: &WorkflowSchema,
+        execution_id: &Option<String>,
+        position: &str,
+    ) -> Result<CheckPointContext> {
+        let execution_id = ExecutionId::new_opt(execution_id.clone())
+            .ok_or_else(|| invalid_checkpoint("execution_id is required to resume without data"))?;
+        let repository = WorkflowExecutor::checkpoint_repository_for(
+            &self.app_wrapper_module,
+            &self.app_module,
+            workflow,
+        )
+        .ok_or_else(|| invalid_checkpoint("checkpointing is not enabled in the workflow"))?;
+        let position = WorkflowPosition::parse(position)
+            .map_err(|e| invalid_checkpoint(format!("invalid position: {e}")))?
+            .as_json_pointer();
+        load_resumable_checkpoint(
+            repository.as_ref(),
+            &execution_id,
+            &workflow.document.name,
+            &position,
+            self.checkpoint_owner.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| {
+            invalid_checkpoint(format!(
+                "no checkpoint this worker can resume from at {position}"
+            ))
+        })
+    }
+
+    async fn init_executor(
+        &self,
+        workflow: Arc<WorkflowSchema>,
+        input: serde_json::Value,
+        execution_id: Option<ExecutionId>,
+        context: Arc<serde_json::Value>,
+        metadata: Arc<HashMap<String, String>>,
+        checkpoint: Option<CheckPointContext>,
+    ) -> Result<Arc<WorkflowExecutor>> {
+        let executor = WorkflowExecutor::init(
+            self.app_wrapper_module.clone(),
+            self.app_module.clone(),
+            workflow,
+            Arc::new(input),
+            execution_id,
+            context,
+            metadata,
+            checkpoint,
+        )
+        .await?;
+        executor
+            .bind_worker_settings(
+                self.settings_workflow_context.as_deref(),
+                self.checkpoint_owner.clone(),
+            )
+            .await;
+        Ok(Arc::new(executor))
     }
 
     /// Execute workflow run (implementation for 'run' method)
@@ -355,28 +495,20 @@ impl WorkflowUnifiedRunnerImpl {
         let workflow = self.resolve_workflow(args.workflow_source.as_ref()).await?;
         tracing::debug!("Workflow resolved: {:#?}", &workflow);
 
-        let input_json = serde_json::from_str(&args.input)
-            .unwrap_or_else(|_| serde_json::Value::String(args.input.clone()));
+        let input_json = json_or_string(&args.input);
         let context_json = self.resolve_workflow_context(&args.workflow_context)?;
-        let chpoint = if let Some(ch) = args.from_checkpoint.as_ref() {
-            Some(CheckPointContext::from_workflow_run(ch)?)
-        } else {
-            None
-        };
+        let chpoint = self.resume_checkpoint(&workflow, args).await?;
 
-        let executor = Arc::new(
-            WorkflowExecutor::init(
-                self.app_wrapper_module.clone(),
-                self.app_module.clone(),
+        let executor = self
+            .init_executor(
                 workflow,
-                Arc::new(input_json),
+                input_json,
                 execution_id,
                 context_json,
                 Arc::new(metadata),
                 chpoint,
             )
-            .await?,
-        );
+            .await?;
 
         *self.lock_active_run() = Some(executor.clone());
         let result = self.drive_run(executor, cx).await;
@@ -507,28 +639,20 @@ impl WorkflowUnifiedRunnerImpl {
 
         let workflow = self.resolve_workflow(args.workflow_source.as_ref()).await?;
 
-        let input_json = serde_json::from_str(&args.input)
-            .unwrap_or_else(|_| serde_json::Value::String(args.input.clone()));
+        let input_json = json_or_string(&args.input);
         let context_json = self.resolve_workflow_context(&args.workflow_context)?;
-        let chpoint = if let Some(ch) = args.from_checkpoint.as_ref() {
-            Some(CheckPointContext::from_workflow_run(ch)?)
-        } else {
-            None
-        };
+        let chpoint = self.resume_checkpoint(&workflow, args).await?;
 
-        let executor = Arc::new(
-            WorkflowExecutor::init(
-                self.app_wrapper_module.clone(),
-                self.app_module.clone(),
+        let executor = self
+            .init_executor(
                 workflow,
-                Arc::new(input_json),
+                input_json,
                 execution_id,
                 context_json,
                 metadata_arc.clone(),
                 chpoint,
             )
-            .await?,
-        );
+            .await?;
 
         // Wrap the source stream so cancellation is observed between items:
         // on cancel, fan out delete_job to in-flight child jobs and stop the
@@ -778,6 +902,7 @@ impl RunnerTrait for WorkflowUnifiedRunnerImpl {
             let parsed_settings =
                 ProstMessageCodec::deserialize_message::<WorkflowRunnerSettings>(&settings)?;
             self.allow_workflow_source_override = parsed_settings.allow_workflow_source_override;
+            self.checkpoint_owner = worker_checkpoint_owner(&settings, &parsed_settings);
             // If workflow_source is specified in settings, parse and store it
             if let Some(source) = parsed_settings.workflow_source {
                 let args_source = Self::convert_settings_source(&source);
@@ -821,6 +946,9 @@ impl RunnerTrait for WorkflowUnifiedRunnerImpl {
                 let result = self.execute_run(&args, metadata.clone()).await;
                 (result, metadata)
             }
+            Ok(METHOD_CREATE) if self.fixes_workflow() => {
+                (Err(fixed_workflow_rejects("the create method")), metadata)
+            }
             Ok(METHOD_CREATE) => self.create_runner.run(arg, metadata, None).await,
             Ok(_) => (
                 Err(anyhow!("Internal error: unknown method after validation")),
@@ -840,6 +968,9 @@ impl RunnerTrait for WorkflowUnifiedRunnerImpl {
             Ok(METHOD_RUN) => {
                 let args = ProstMessageCodec::deserialize_message::<WorkflowRunArgs>(arg)?;
                 self.execute_run_stream(&args, metadata).await
+            }
+            Ok(METHOD_CREATE) if self.fixes_workflow() => {
+                Err(fixed_workflow_rejects("the create method"))
             }
             Ok(METHOD_CREATE) => self.create_runner.run_stream(arg, metadata, None).await,
             Ok(_) => Err(anyhow!("Internal error: unknown method after validation")),

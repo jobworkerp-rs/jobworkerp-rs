@@ -29,9 +29,9 @@ use crate::runner::test_common::mock::MockCancellationManager;
 use crate::runner::{FeedData, RunnerSpec, RunnerTrait};
 
 const USING: Option<&str> = Some(METHOD_RUN_WITH_CLIENT);
-const WAIT: Duration = Duration::from_secs(10);
+pub(super) const WAIT: Duration = Duration::from_secs(10);
 
-fn session(command: &str, args: &[&str]) -> CommandSessionArgs {
+pub(super) fn session(command: &str, args: &[&str]) -> CommandSessionArgs {
     CommandSessionArgs {
         command: command.to_string(),
         args: args.iter().map(|a| a.to_string()).collect(),
@@ -46,7 +46,7 @@ fn feed(data: &[u8], is_final: bool) -> FeedData {
     }
 }
 
-async fn start(
+pub(super) async fn start(
     runner: &mut CommandRunnerImpl,
     args: &CommandSessionArgs,
 ) -> (mpsc::Sender<FeedData>, BoxStream<'static, ResultOutputItem>) {
@@ -65,14 +65,14 @@ async fn start(
 }
 
 /// What a finished session streamed.
-struct Finished {
+pub(super) struct Finished {
     output: Vec<u8>,
     exit: Option<CommandStreamExit>,
     end: Trailer,
 }
 
 impl Finished {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.output).into_owned()
     }
 
@@ -113,7 +113,7 @@ async fn read_until(stream: &mut BoxStream<'static, ResultOutputItem>, needle: &
     String::from_utf8_lossy(&output).into_owned()
 }
 
-async fn finish(stream: BoxStream<'static, ResultOutputItem>) -> Finished {
+pub(super) async fn finish(stream: BoxStream<'static, ResultOutputItem>) -> Finished {
     let items: Vec<ResultOutputItem> = tokio::time::timeout(WAIT, stream.collect())
         .await
         .expect("session ends");
@@ -142,7 +142,17 @@ async fn finish(stream: BoxStream<'static, ResultOutputItem>) -> Finished {
     finished
 }
 
-fn runner_with_token() -> (CommandRunnerImpl, CancellationToken) {
+/// `run` args of a `sh -c` script.
+pub(super) fn shell(script: &str) -> Vec<u8> {
+    ProstMessageCodec::serialize_message(&crate::jobworkerp::runner::CommandArgs {
+        command: "sh".to_string(),
+        args: vec!["-c".to_string(), script.to_string()],
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+pub(super) fn runner_with_token() -> (CommandRunnerImpl, CancellationToken) {
     let token = CancellationToken::new();
     let helper = CancelMonitoringHelper::new(Box::new(MockCancellationManager::new_with_token(
         token.clone(),
@@ -158,7 +168,7 @@ fn short_timings() -> super::session::SessionTimings {
     }
 }
 
-async fn read_pid(path: &Path) -> i32 {
+pub(super) async fn read_pid(path: &Path) -> i32 {
     tokio::time::timeout(WAIT, async {
         loop {
             if let Ok(text) = std::fs::read_to_string(path)
@@ -176,7 +186,7 @@ async fn read_pid(path: &Path) -> i32 {
 /// Whether `pid` is still running. A zombie has already exited: an orphan is
 /// reaped by PID 1, which in a container without an init (such as a CI job)
 /// never happens, so it is not counted as running.
-fn alive(pid: i32) -> bool {
+pub(super) fn alive(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|stat| {
@@ -187,7 +197,7 @@ fn alive(pid: i32) -> bool {
         .is_some_and(|state| state != 'Z')
 }
 
-async fn assert_stopped(pid: i32) {
+pub(super) async fn assert_stopped(pid: i32) {
     let stopped = tokio::time::timeout(WAIT, async {
         while alive(pid) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -466,6 +476,7 @@ async fn the_session_stops_at_its_time_limit() {
     // The worker default applies when the job sets no limit.
     let settings = CommandRunnerSettings {
         default_stream_timeout_ms: Some(100),
+        ..Default::default()
     };
     runner
         .load(ProstMessageCodec::serialize_message(&settings).unwrap())

@@ -4,7 +4,7 @@
 // `KStringCow` alias, so implementing them requires naming it.
 #![allow(deprecated)]
 
-use super::expression_context::{ExpressionContext, SECRETS_VARIABLE};
+use super::expression_context::ExpressionContext;
 use liquid::model::{
     DisplayCow, KStringCow, Object, ObjectRender, ObjectSource, ObjectView, State, Value, ValueView,
 };
@@ -23,10 +23,11 @@ struct Entry<'a> {
 /// Globals for one render. Liquid looks variables up by name, so only the
 /// variables a template actually reads are converted (once per render).
 ///
-/// Precedence matches the former eager construction: context variables, then
-/// raw input keys (a non-object input is exposed as `raw_input`), then the
-/// context's `secrets`, which raw input must never shadow (otherwise a workflow
-/// input containing `{"secrets": {...}}` could forge authorization headers).
+/// Precedence: context variables, then raw input keys (a non-object input is
+/// exposed as `raw_input`), then the context's protected names, which raw input
+/// must never shadow (otherwise a workflow input containing `{"secrets": {...}}`
+/// could forge authorization headers, and one containing `{"workflow": {...}}`
+/// could stand in for the built-in).
 pub(crate) struct LazyLiquidGlobals<'a> {
     entries: BTreeMap<&'a str, Entry<'a>>,
 }
@@ -52,8 +53,8 @@ impl<'a> LazyLiquidGlobals<'a> {
                 entries.insert("raw_input", entry(Source::Json(other)));
             }
         }
-        if context.contains(SECRETS_VARIABLE) {
-            entries.insert(SECRETS_VARIABLE, entry(Source::Context(context)));
+        for name in context.protected_names() {
+            entries.insert(name, entry(Source::Context(context)));
         }
         Self { entries }
     }
@@ -246,5 +247,32 @@ mod tests {
             .render(&globals)
             .expect_err("missing variable must fail");
         assert!(err.to_string().contains("Unknown variable"), "{err}");
+    }
+
+    #[test]
+    fn protected_variables_win_over_input_keys() {
+        let mut context = ExpressionContext::new();
+        context.insert("workflow", Arc::new(json!({"name": "built-in"})));
+        context.insert("prompt", Arc::new(json!("from settings")));
+        context.insert("summary", Arc::new(json!("set at runtime")));
+        // `workflow` is reserved; a protected name the context does not have is
+        // left to the input.
+        context.set_protected(Arc::new(
+            ["prompt", "absent"].map(String::from).into_iter().collect(),
+        ));
+        let raw_input = json!({
+            "workflow": {"name": "from input"},
+            "prompt": "from input",
+            "summary": "from input",
+            "absent": "from input"
+        });
+        assert_eq!(
+            render(
+                "{{ workflow.name }}|{{ prompt }}|{{ summary }}|{{ absent }}",
+                &raw_input,
+                &context
+            ),
+            "built-in|from settings|from input|from input"
+        );
     }
 }

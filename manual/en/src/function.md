@@ -54,6 +54,11 @@ Other request fields:
 | `options` | Optional: timeout_ms, streaming, metadata |
 | `uniq_key` | Optional: deduplication key |
 
+`args_json` when calling by `worker_name`:
+
+- The `"worker_name___method_name"` form (triple underscore separator) selects a method.
+- For the `run` method (the default) of a WORKFLOW worker, the whole `args_json` becomes the workflow `input`. It is wrapped whole even when it has an `input` key, so `args_json` cannot set fields of `WorkflowRunArgs` such as `workflow_context` or `from_checkpoint`. Anything other than a JSON object or string fails with an invalid parameter error.
+
 ### Searching Functions
 
 | RPC | Description |
@@ -68,8 +73,9 @@ Other request fields:
 | RPC | Description |
 |-----|-------------|
 | `CreateWorker` | Create a Worker from a runner name/ID with settings |
+| `UpsertWorker` | Update the Worker with the same name, or create it if there is none |
 
-> **Note**: To create a workflow Worker, use `WORKFLOW.create` method via `JobService.Enqueue` with `using="create"`. See [Workflow Runner](workflow.md) for details.
+> **Note**: For the `settings_json` of a WORKFLOW Worker, see the runner settings section of [Workflow Runner](workflow.md). The `WORKFLOW.create` method (`JobService.Enqueue` with `using="create"`) also creates a Worker from a workflow definition.
 
 ## LLM Function Calling
 
@@ -109,7 +115,7 @@ To enable AutoSelection, set `auto_select_function_set: true` in the chat reques
 With `MCP_ENABLED=true`, jobworkerp-rs exposes its Workers and Runners as MCP (Model Context Protocol) tools, allowing external LLM agents and MCP clients to use them.
 
 - Function metadata is converted to MCP tool definitions
-- Tool arguments follow the combined schema: `{ "settings": {...}, "arguments": {...} }`
+- Runner tools take `{ "settings": {...}, "arguments": {...} }`. Worker tools take the method arguments at the top level, as `FunctionService.Call` does for a `worker_name`
 - FunctionSet name can be specified in MCP server config to limit exposed tools
 
 For MCP proxy configuration (using external MCP servers as runners), see [MCP Proxy](runners/mcp-proxy.md).

@@ -56,9 +56,11 @@ message FunctionCallRequest {
   // inputSchema, so the same payload works over both transports:
   //   - worker_name: provide the worker method's arguments directly. The
   //     worker's init settings are fixed at creation time, so settings are not
-  //     accepted here. For a WORKFLOW worker's `run` (default) method, provide
-  //     the workflow `input` contents directly; the server wraps them into the
-  //     `input` field automatically.
+  //     accepted here. `<worker>___<method>` selects a method. For a WORKFLOW
+  //     worker's `run` (default) method, the whole value becomes the workflow
+  //     `input`, even when it has an `input` key of its own, so it cannot set
+  //     other `WorkflowRunArgs` fields. It must be a JSON object or string;
+  //     anything else is rejected as an invalid parameter.
   //   - runner_name: provide the method arguments here and the runner init
   //     settings separately in `runner_parameters.settings_json`. For a WORKFLOW
   //     runner's `run` method, provide the workflow `input` contents directly.
@@ -88,6 +90,9 @@ message CreateWorkerRequest {
 
   // Runner settings in JSON format (from Runner's settings_schema)
   // Empty string or null if runner requires no settings
+  // For the WORKFLOW runner the keys may be snake_case or camelCase; an unknown
+  // key or a mistyped value is rejected, and an empty or null `workflow_url` /
+  // `workflow_data` counts as unset.
   optional string settings_json = 5;
 
   // Worker options (execution configuration)

@@ -25,6 +25,7 @@ Creates a new WORKFLOW runner worker from a workflow definition.
 - This is a convenience method that internally calls `WorkerService/Create` with Runner=WORKFLOW. It automates workflow definition validation and `WorkerData` construction, but the resulting Worker is stored in the same storage as any other Worker (no special storage is used).
 - Equivalent to manually creating a Worker via `WorkerService/Create` with `runner_id` set to WORKFLOW and `runner_settings` containing the workflow definition.
 - The created worker can then be executed repeatedly with different inputs using the `run` method
+- A worker whose settings fix the workflow (with `allow_workflow_source_override` disabled) rejects it with an invalid parameter error. To create workers, use a worker without a workflow in its settings or run the runner directly
 
 ### Runner Settings (WorkflowRunnerSettings)
 
@@ -39,6 +40,8 @@ Settings configured in `worker.runner_settings` for the `run` method:
 
 > `workflow_url` and `workflow_data` are mutually exclusive (`oneof workflow_source`). Settings are optional when workflow source is provided in job arguments.
 
+When a WORKFLOW worker is created with `FunctionService.CreateWorker` or `UpsertWorker`, the keys of `settings_json` may be snake_case or camelCase (`workflowUrl` and so on). An unknown key or a mistyped value (such as an object `workflow_context`) fails with an invalid parameter error. An empty or null `workflow_url` / `workflow_data` counts as unset.
+
 ### Job Arguments
 
 #### For `run` method (WorkflowRunArgs)
@@ -48,15 +51,15 @@ Settings configured in `worker.runner_settings` for the `run` method:
 | `workflow_url` | string (oneof, optional) | Workflow source as a URL/path. Required when the settings have no workflow; rejected when they have one, unless `allow_workflow_source_override` is enabled |
 | `workflow_data` | string (oneof, optional) | Workflow source as an inline definition. Same rules as `workflow_url` |
 | `input` | string | Input for the workflow context (JSON or plain string) |
-| `workflow_context` | string (optional) | Additional context information (JSON object). Merged with `workflow_context` in runner settings; settings keys take precedence on conflict |
+| `workflow_context` | string (optional) | Additional context information (JSON object). Merged with `workflow_context` in runner settings; settings keys take precedence on conflict. Not allowed for a worker whose settings fix the workflow (see [Context Variables](#context-variables)) |
 | `execution_id` | string (optional) | Unique identifier for the workflow execution instance. Required to [save checkpoints](#waiting-and-resuming-from-checkpoints); it is not generated automatically |
-| `from_checkpoint` | Checkpoint (optional) | Data for resuming from a specific checkpoint |
+| `from_checkpoint` | Checkpoint (optional) | Resumes from a checkpoint (see [Resuming](#resuming)) |
 
 #### Replacing the workflow at runtime
 
-A worker whose settings specify `workflow_url` or `workflow_data` runs only that workflow. A job whose arguments also specify `workflow_url` or `workflow_data` fails with an invalid parameter error and is not retried. This keeps anyone who can enqueue jobs to the worker from running arbitrary workflows with the worker's settings.
+A worker whose settings specify `workflow_url` or `workflow_data` runs only that workflow. A job whose arguments also specify `workflow_url` or `workflow_data` fails with an invalid parameter error and is not retried. This keeps anyone who can enqueue jobs to the worker from running arbitrary workflows with the worker's settings. Such a worker also rejects a `workflow_context` in the job arguments (see [Context Variables](#context-variables)).
 
-To let job arguments replace the workflow, set `allow_workflow_source_override` to `true` in the settings (the key is snake_case; other spellings are ignored and leave it disabled). The replacing workflow still receives the `workflow_context` of the settings, including `_secrets`. Enable it only when everyone who can enqueue jobs to the worker may run any workflow with that context. Never enable it for workers exposed to untrusted callers, such as LLM tools or free-form trigger arguments.
+To let job arguments replace the workflow, set `allow_workflow_source_override` to `true` in the settings. The replacing workflow still receives the `workflow_context` of the settings, including `_secrets`. Enable it only when everyone who can enqueue jobs to the worker may run any workflow with that context. Never enable it for workers exposed to untrusted callers, such as LLM tools or free-form trigger arguments.
 
 This check covers only workers whose settings specify a workflow. Keep these cases in mind as well:
 
@@ -105,6 +108,30 @@ This check covers only workers whose settings specify a workflow. Keep these cas
 Passing schema validation does not guarantee that waiting and resuming are supported at that placement. If a nested `do` ends with a wait, execution resumes at the next task in the enclosing sequence. If there is no later task in the workflow, it completes without waiting and has status `Completed`.
 
 To save checkpoints, set `checkpointing.enabled: true` in the workflow definition and provide `execution_id` at execution time. `execution_id` is not generated automatically. The `position` in a `Waiting` result identifies the resume position, but does not guarantee that a checkpoint was saved. Resuming requires a saved checkpoint.
+
+#### Resuming
+
+Resume with `from_checkpoint` in the job arguments. A resumed run does not use the `input` of the job arguments; it continues with the input saved in the checkpoint.
+
+| Field | Description |
+|---|---|
+| `position` | The resume position. Pass the `position` of the `Waiting` result |
+| `resume_output` (optional) | The value to resume with. It becomes the output of the checkpointed task, the flow continues with the next task, and the workflow reads it as `$user_input`. Like `input`, it is read as JSON if it parses, otherwise as the string itself (to pass `123` as a string, quote it: `"123"`) |
+| `data` (optional) | The checkpoint content. When set, it is used instead of the saved checkpoint, for this run only, and is not saved |
+
+Without `data`, the run reads the checkpoint saved under `execution_id`. If `execution_id` is missing, checkpointing is disabled in the workflow, or no checkpoint is saved at the position, the job fails with an invalid parameter error and the workflow does not start.
+
+The worker that receives the resume job must be able to read the saved checkpoint. Checkpoints are saved in Redis only with `checkpointing.storage: redis` and Scalable storage; otherwise they are kept in the process memory. When workers run in several processes, use `storage: redis` with Scalable storage.
+
+A worker whose settings fix the workflow (with `allow_workflow_source_override` disabled) has these restrictions, which keep anyone who can enqueue jobs from changing the flow or the state of the fixed workflow:
+
+- `data` is rejected. Use `resume_output` to resume from a wait.
+- It resumes only from checkpoints that a run with the same settings saved at `then: wait`. Checkpoints saved by other workers or by running the runner directly, by tasks with `checkpoint: true`, or by versions before this restriction are not resumable.
+- Updating the worker settings makes runs that were already waiting impossible to resume. Finish waiting runs before updating the settings. For the same reason, finish waiting runs before upgrading to a version with this restriction.
+
+Conversely, checkpoints that such a worker saved hold the `workflow_context` of its settings, so workers that do not fix the workflow and direct runs of the runner cannot resume from them.
+
+A host whose `WorkflowRunArgs.Checkpoint` schema has `resume_output` has these restrictions, and also rejects `workflow_context` in the job arguments and the `create` method on a worker whose settings fix the workflow. Callers can tell hosts apart by it.
 
 ## Workflow Example
 
@@ -386,11 +413,13 @@ $ ./target/release/jobworkerp-client worker create \
 
 Merged with `workflow_context` in runner settings; for keys present in both, the settings value is used.
 
+A worker whose settings fix the workflow (with `allow_workflow_source_override` disabled) rejects a `workflow_context` in the job arguments with an invalid parameter error, and the workflow does not start (an unset value and `{}` are accepted). This keeps anyone who can enqueue jobs from changing the variables the fixed workflow reads.
+
 ```shell
-# Pass context variables at runtime
+# Pass context variables at runtime (to a worker without a workflow in its settings, or to the runner directly)
 $ ./target/release/jobworkerp-client job enqueue \
-    --worker "MyWorkflow" \
-    --args '{"input":"/home", "workflow_context":"{\"api_url\":\"https://api.example.com\",\"max_retries\":3}"}'
+    --worker "AnyWorkflow" \
+    --args '{"workflow_url":"./my-workflow.yaml", "input":"/home", "workflow_context":"{\"api_url\":\"https://api.example.com\",\"max_retries\":3}"}'
 ```
 
 #### How to Reference
@@ -416,6 +445,20 @@ do:
             command: "echo"
             args: ["$${API URL is {{ api_url }}}"]
 ```
+
+#### Precedence Among Variables with the Same Name
+
+In jq syntax (`${}`), the built-in names (`$input`, `$output`, `$context`, `$runtime`, `$workflow`, `$task`) take precedence over context variables with the same name. Keys of the task input are not variables (read them with `.name`).
+
+In Liquid template syntax (`$${}`), the top-level keys of the task input are also variables when the input is a JSON object. When names collide, the higher entry wins:
+
+1. The built-in names (`input`, `output`, `context`, `runtime`, `workflow`, `task`, `secrets`) and the keys of `workflow_context` in the runner settings
+2. The keys of the task input
+3. The keys of `workflow_context` in the job arguments, and variables added at runtime by `set` or `export.as`
+
+The protection in 1 goes by name. When `set` or `export.as` overwrites a variable that has the name of a key of `workflow_context` in the runner settings, the new value still wins over the input keys. In a child workflow run by `run.workflow`, the keys of the context inherited from the parent fall under 3.
+
+In a worker that takes untrusted input (such as an LLM tool), read values that matter for security (destinations, permissions, the fixed part of a prompt and so on) from `workflow_context` in the runner settings or with a jq expression. Do not read a variable set by `set` in Liquid. Rejecting unknown keys with `additionalProperties: false` in the input schema also helps.
 
 #### Adding Context Variables with export.as
 

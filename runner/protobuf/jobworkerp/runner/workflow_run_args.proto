@@ -29,6 +29,8 @@ message WorkflowRunArgs {
   // Additional context information for workflow execution
   // Can be a plain string or JSON formatted string
   // NOTE: If workflow_context is also set in WorkflowRunnerSettings, both are merged (settings keys take precedence).
+  // If the settings specify workflow_source and allow_workflow_source_override is false, a value other
+  // than an empty JSON object fails the job.
   // The `_secrets` key is reserved for secrets of the run (e.g. a CI job token): tasks read them as
   // `$_secrets`, and their values are masked in logs.
   optional string workflow_context = 4;
@@ -65,17 +67,35 @@ message WorkflowRunArgs {
     }
 
     // # Checkpoint Data
-    // If specified, it will override the context data for this checkpoint
+    // If specified, the run resumes from this data instead of the saved checkpoint.
+    // The data is used only for this run and is not saved.
+    // If the settings specify workflow_source and allow_workflow_source_override is false,
+    // setting it fails the job. To resume a run waiting for human input, use resume_output.
     optional CheckPointContext data = 1;
 
     // # Checkpoint Position
     // The position as json pointer in the workflow where this checkpoint is defined
     // Must be a valid position string as defined in the workflow definition
+    // Without data, the run resumes from the checkpoint saved at this position under
+    // execution_id (execution_id is required), and fails if there is none.
     string position = 2;
+
+    // # Resume Output
+    // The value the run resumes with: it becomes the output of the checkpointed task, the
+    // flow continues with the next task, and the workflow reads it as `$user_input`.
+    // Read like input: JSON if the string parses as JSON, otherwise the string itself
+    // (pass "123" with the quotes to resume with a string that looks like JSON).
+    // If the settings specify workflow_source and allow_workflow_source_override is false,
+    // the run resumes only from a checkpoint this worker saved where the workflow waited.
+    // Hosts that have this field also restrict callers of such a worker as described on
+    // workflow_context, data and the 'create' method.
+    optional string resume_output = 3;
   }
 
   // # Checkpoint
   // Optional checkpoint data for the workflow execution
   // This is used to restart the workflow execution from a specific point
+  // When resuming, the input of the args is not used: the run continues with the input
+  // saved in the checkpoint.
   optional Checkpoint from_checkpoint = 6;
 }

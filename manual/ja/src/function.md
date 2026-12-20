@@ -54,6 +54,11 @@ Functionを実行する主要な方法は`Call` RPCです。関数名とJSON引�
 | `options` | オプション：timeout_ms、streaming、metadata |
 | `uniq_key` | オプション：重複排除キー |
 
+`worker_name`で呼び出す場合の`args_json`：
+
+- `"worker_name___method_name"`（アンダースコア3つ区切り）の形で、メソッドを選べます。
+- WORKFLOW Workerの`run`（既定のメソッド）では、`args_json`の全体がワークフローの`input`になります。`input`というキーがあっても全体を包むので、`args_json`から`workflow_context`や`from_checkpoint`などの`WorkflowRunArgs`のフィールドは指定できません。JSONのオブジェクトと文字列以外は、入力パラメータのエラーになります。
+
 ### Functionの検索
 
 | RPC | 説明 |
@@ -68,8 +73,9 @@ Functionを実行する主要な方法は`Call` RPCです。関数名とJSON引�
 | RPC | 説明 |
 |-----|------|
 | `CreateWorker` | Runner名/IDと設定からWorkerを作成 |
+| `UpsertWorker` | 同じ名前のWorkerがあれば更新し、なければ作成 |
 
-> **注意**: ワークフローWorkerの作成には `WORKFLOW.create` メソッドを使用してください（`JobService.Enqueue` に `using="create"` を指定）。詳細は[Workflow Runner](workflow.md)を参照してください。
+> **注意**: WORKFLOW Workerの`settings_json`の書き方は、[Workflow Runner](workflow.md)のランナー設定の節を参照してください。ワークフローの定義からWorkerを作る`WORKFLOW.create`メソッド（`JobService.Enqueue`に`using="create"`を指定）も使えます。
 
 ## LLM Function Calling
 
@@ -109,7 +115,7 @@ AutoSelectionを有効にするには、chatリクエストで`auto_select_funct
 `MCP_ENABLED=true`に設定すると、jobworkerp-rsのWorkerとRunnerをMCP（Model Context Protocol）ツールとして外部に公開し、外部のLLMエージェントやMCPクライアントから利用可能にします。
 
 - FunctionメタデータがMCPツール定義に変換される
-- ツール引数は統合スキーマ`{ "settings": {...}, "arguments": {...} }`に従う
+- Runnerのツールの引数は`{ "settings": {...}, "arguments": {...} }`の形。Workerのツールの引数は、メソッドの引数をそのままトップレベルに置く（`FunctionService.Call`の`worker_name`と同じ扱い）
 - MCPサーバー設定でFunctionSet名を指定し、公開ツールを制限可能
 
 MCPプロキシ設定（外部MCPサーバーをRunnerとして利用）については、[MCPプロキシ](runners/mcp-proxy.md)を参照してください。

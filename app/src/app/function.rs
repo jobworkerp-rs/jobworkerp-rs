@@ -2,7 +2,7 @@ use super::job::{JobApp, UseJobApp};
 use super::runner::RunnerApp;
 use super::worker::WorkerApp;
 use super::{runner::UseRunnerApp, worker::UseWorkerApp};
-use crate::app::job::execute::UseJobExecutor;
+use crate::app::job::execute::{UseJobExecutor, WorkerForEnqueue};
 use crate::app::job_result::{UseJobResultApp, spawn_subscribed_listener, with_deadline};
 use crate::app::runner::{RunnerDataWithDescriptor, UseRunnerParserWithCache, find_method_schema};
 use anyhow::Result;
@@ -51,6 +51,23 @@ pub struct EnqueuedFunction {
     /// Method name for multi-method runners (e.g. "streaming" from "jwp-list-workers___streaming").
     /// Used to decode job results with the correct proto schema.
     pub using: Option<String>,
+}
+
+/// A worker called by name, resolved once together with its runner: the argument
+/// wrapping and the enqueue must see the same worker, so it is not looked up again.
+pub struct ResolvedWorkerCall {
+    pub worker_id: WorkerId,
+    pub worker_data: proto::jobworkerp::data::WorkerData,
+    pub runner_id: proto::jobworkerp::data::RunnerId,
+    pub runner_data: RunnerData,
+    /// The method from the `<worker>___<method>` form of the name.
+    pub using: Option<String>,
+}
+
+impl ResolvedWorkerCall {
+    fn into_enqueue_target(self) -> WorkerForEnqueue {
+        WorkerForEnqueue::existing(self.worker_id, self.worker_data)
+    }
 }
 
 impl std::fmt::Debug for EnqueuedFunction {
@@ -153,8 +170,6 @@ pub trait FunctionApp:
         streaming: bool,
         mode: ResultStreamMode,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<FunctionResult>> + Send + 'a>> {
-        use futures::{StreamExt, stream};
-
         let future = async move {
             tracing::debug!(
                 "handle_runner_for_front: runner_name: {:?}, uniq_key: {:?}, streaming: {}",
@@ -235,17 +250,7 @@ pub trait FunctionApp:
                 Err(JobWorkerError::NotFound("Runner not found".to_string()).into())
             }
         };
-
-        Box::pin(
-            stream::once(future)
-                .then(|result| async move {
-                    match result {
-                        Ok(stream) => stream,
-                        Err(e) => Box::pin(stream::once(async move { Err(e) })),
-                    }
-                })
-                .flatten(),
-        )
+        stream_or_error(future)
     }
 
     // for LLM_CHAT, mcp proxy; `mode` as in `handle_runner_for_front`
@@ -260,97 +265,40 @@ pub trait FunctionApp:
         streaming: bool, // TODO if true, use streaming job
         mode: ResultStreamMode,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<FunctionResult>> + Send + 'a>> {
-        use futures::StreamExt;
-
-        Box::pin(stream! {
+        let future = async move {
             tracing::info!("runner not found, run as worker: {:?}", &name);
-
-            let (worker_name, tool_name_opt) = if let Some((server_name, tool_name)) = Self::divide_names(name) {
-                (server_name, Some(tool_name))
-            } else {
-                (name.to_string(), None)
-            };
-
-            // Resolve the worker's runner up front so we can both normalize the call
-            // arguments (worker tools expose input at the top level) and decode the
-            // result later. runner_data carries the runner_type needed to wrap WORKFLOW
-            // worker input; it stays None when the worker or runner cannot be resolved.
-            let worker_opt = self.worker_app().find_by_name(&worker_name).await.ok().flatten();
-            let runner_id = worker_opt
-                .as_ref()
-                .and_then(|w| w.data.as_ref())
-                .and_then(|d| d.runner_id.as_ref());
-            let runner_data = match runner_id {
-                Some(rid) => self
-                    .runner_app()
-                    .find_runner(rid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|r| r.data),
-                None => None,
-            };
-            let runner_name = runner_data.as_ref().map(|rd| rd.name.clone());
-            if mode == ResultStreamMode::Collected
-                && let Some(rdata) = runner_data.as_ref()
-                && let Err(error) = ensure_callable_as_function(rdata, tool_name_opt.as_deref())
-            {
-                yield Err(error);
-                return;
+            let call = self.resolve_worker_call(name).await?;
+            if mode == ResultStreamMode::Collected {
+                ensure_callable_as_function(&call.runner_data, call.using.as_deref())?;
             }
-
-            // Match the non-streaming worker path: wrap flat worker input (into the
-            // workflow 'input' field for the WORKFLOW run method) instead of forwarding
-            // the raw payload, which the downstream input-key guard would misread.
-            let arguments = prepare_worker_call_arguments(
-                runner_data.as_ref().map(|rd| rd.runner_type()),
-                tool_name_opt.as_deref(),
-                arguments,
-            );
-
+            let runner_name = Some(call.runner_data.name.clone());
+            let using = call.using.clone();
             let streaming_type = if streaming {
                 StreamingType::Response
             } else {
                 StreamingType::None
             };
-            let result = self
-                .enqueue_with_worker_name(
-                    meta.clone(),
-                    &worker_name,
-                    &arguments,
+            let (jid, jres, stream_opt) = self
+                .enqueue_worker_call(
+                    meta,
+                    call,
+                    arguments,
                     unique_key,
                     job_timeout_sec,
                     streaming_type,
-                    tool_name_opt.clone(), // Pass using parameter for worker tools
                 )
-                .await;
-
-            match result {
-                Ok((jid, jres, stream_opt)) => {
-                    let job_id = jid.value.to_string();
-                    let started_at = chrono::Utc::now().timestamp_millis();
-
-                    let stream = self.process_job_result_to_stream(
-                        job_id,
-                        started_at,
-                        jres,
-                        stream_opt,
-                        runner_name,
-                        tool_name_opt,
-                        mode,
-                    );
-
-                    // Yield all results from the stream
-                    let mut stream = std::pin::pin!(stream);
-                    while let Some(result) = stream.next().await {
-                        yield result;
-                    }
-                }
-                Err(e) => {
-                    yield Err(e);
-                }
-            }
-        })
+                .await?;
+            Ok(self.process_job_result_to_stream(
+                jid.value.to_string(),
+                chrono::Utc::now().timestamp_millis(),
+                jres,
+                stream_opt,
+                runner_name,
+                using,
+                mode,
+            ))
+        };
+        stream_or_error(future)
     }
 
     // Common method to process job execution results into FunctionResult stream.
@@ -823,48 +771,22 @@ pub trait FunctionApp:
             )
         })?;
 
-        // Extract workflow_source and workflow_context from settings JSON
-        let (workflow_url, workflow_data) = (
-            settings
-                .get("workflow_url")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string()),
-            settings
-                .get("workflow_data")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string()),
-        );
-        let workflow_context = settings
-            .get("workflow_context")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let allow_workflow_source_override = match settings.get("allow_workflow_source_override") {
-            None | Some(serde_json::Value::Null) => false,
-            Some(serde_json::Value::Bool(allow)) => *allow,
-            Some(other) => {
-                return Err(JobWorkerError::InvalidParameter(format!(
-                    "allow_workflow_source_override must be a boolean, got: {other}"
-                ))
-                .into());
-            }
+        let settings_descriptor = match (runner.id.as_ref(), runner.data.as_ref()) {
+            (Some(rid), Some(rdata)) => self
+                .parse_proto_with_cache(rid, rdata)
+                .await?
+                .get_runner_settings_message()?,
+            _ => None,
+        }
+        .ok_or_else(|| {
+            JobWorkerError::InvalidParameter("WORKFLOW runner has no settings schema".to_string())
+        })?;
+        let (workflow_source, workflow_context, allow_workflow_source_override) =
+            parse_workflow_worker_settings(settings_descriptor, settings)?;
+        let (workflow_url, workflow_data) = match workflow_source {
+            WorkflowSource::WorkflowUrl(url) => (Some(url), None),
+            WorkflowSource::WorkflowData(data) => (None, Some(data)),
         };
-
-        if workflow_url.is_some() && workflow_data.is_some() {
-            return Err(JobWorkerError::InvalidParameter(
-                "Only one of workflow_url or workflow_data should be specified, not both"
-                    .to_string(),
-            )
-            .into());
-        }
-        if workflow_url.is_none() && workflow_data.is_none() {
-            return Err(JobWorkerError::InvalidParameter(
-                "Either workflow_url or workflow_data is required in settings_json for WORKFLOW runner"
-                    .to_string(),
-            )
-            .into());
-        }
 
         // Load and validate workflow definition via WorkflowLoader
         let workflow_schema = self
@@ -1053,40 +975,26 @@ pub trait FunctionApp:
                 .await
             }
             Ok(None) => {
-                let (worker_data, tool_name_opt) = self
-                    .find_worker_by_name_with_mcp(name)
+                let call = self
+                    .resolve_worker_call(name)
                     .await
-                    .inspect_err(|e| tracing::error!("Failed to find worker: {}", e))?
-                    .ok_or_else(|| {
-                        JobWorkerError::WorkerNotFound(format!(
-                            "worker or method not found: {name}"
-                        ))
-                    })?;
-                let runner = self.find_worker_runner(&worker_data).await?;
-                if runner.as_ref().is_some_and(|(_, rdata)| {
-                    is_streaming_only_method(rdata, tool_name_opt.as_deref())
-                }) {
+                    .inspect_err(|e| tracing::error!("Failed to find worker: {}", e))?;
+                if is_streaming_only_method(&call.runner_data, call.using.as_deref()) {
                     let enqueued = self
-                        .handle_worker_enqueue_for_llm(
-                            meta,
-                            name,
-                            tool_name_opt,
-                            runner,
-                            arguments,
-                            timeout_sec,
-                        )
+                        .handle_worker_enqueue_for_llm(meta, call, arguments, timeout_sec)
                         .await?;
-                    return self.await_enqueued_function(enqueued).await;
+                    self.await_enqueued_function(enqueued).await
+                } else {
+                    self.handle_worker_call_for_llm(
+                        meta,
+                        &call.worker_data,
+                        call.using,
+                        arguments,
+                        None,
+                        false,
+                    )
+                    .await
                 }
-                self.handle_worker_call_for_llm(
-                    meta,
-                    &worker_data,
-                    tool_name_opt,
-                    arguments,
-                    None,
-                    false,
-                )
-                .await
             }
             Err(e) => {
                 tracing::error!("error: {:#?}", &e);
@@ -1249,23 +1157,9 @@ pub trait FunctionApp:
                     .await
             }
             Ok(None) => {
-                // Worker path: find worker and enqueue
-                let (worker_data, tool_name_opt) = self
-                    .find_worker_by_name_with_mcp(name)
-                    .await?
-                    .ok_or_else(|| {
-                    JobWorkerError::WorkerNotFound(format!("worker or method not found: {name}"))
-                })?;
-                let runner = self.find_worker_runner(&worker_data).await?;
-                self.handle_worker_enqueue_for_llm(
-                    meta,
-                    name,
-                    tool_name_opt,
-                    runner,
-                    arguments,
-                    timeout_sec,
-                )
-                .await
+                let call = self.resolve_worker_call(name).await?;
+                self.handle_worker_enqueue_for_llm(meta, call, arguments, timeout_sec)
+                    .await
             }
             Err(e) => {
                 tracing::error!("enqueue_function_for_llm error: {:#?}", &e);
@@ -1274,105 +1168,131 @@ pub trait FunctionApp:
         }
     }
 
-    /// The runner of a worker, when both are registered.
-    async fn find_worker_runner(
-        &self,
-        worker_data: &proto::jobworkerp::data::WorkerData,
-    ) -> Result<Option<(proto::jobworkerp::data::RunnerId, RunnerData)>> {
-        let Some(runner_id) = worker_data.runner_id.as_ref() else {
-            return Ok(None);
-        };
-        Ok(match self.runner_app().find_runner(runner_id).await? {
-            Some(RunnerWithSchema {
-                id: Some(rid),
-                data: Some(rdata),
-                ..
-            }) => Some((rid, rdata)),
-            _ => None,
+    /// Resolves a worker called by name and its runner. Without its runner the
+    /// arguments cannot be wrapped for it, so the call fails instead of passing them
+    /// through.
+    async fn resolve_worker_call(&self, name: &str) -> Result<ResolvedWorkerCall> {
+        let (worker_id, worker_data, using) = self
+            .find_worker_by_name_with_mcp(name)
+            .await?
+            .ok_or_else(|| {
+                JobWorkerError::WorkerNotFound(format!("worker or method not found: {name}"))
+            })?;
+        let (runner_id, runner_data) = self.find_worker_runner(&worker_data).await?;
+        Ok(ResolvedWorkerCall {
+            worker_id,
+            worker_data,
+            runner_id,
+            runner_data,
+            using,
         })
     }
 
-    /// Worker part of `enqueue_function_for_llm`, for a worker found by name and
-    /// its runner resolved by `find_worker_runner`.
+    /// The runner of a worker; a worker without a registered runner is an error.
+    async fn find_worker_runner(
+        &self,
+        worker_data: &proto::jobworkerp::data::WorkerData,
+    ) -> Result<(proto::jobworkerp::data::RunnerId, RunnerData)> {
+        let runner = match worker_data.runner_id.as_ref() {
+            Some(runner_id) => self.runner_app().find_runner(runner_id).await?,
+            None => None,
+        };
+        match runner {
+            Some(RunnerWithSchema {
+                id: Some(runner_id),
+                data: Some(runner_data),
+                ..
+            }) => Ok((runner_id, runner_data)),
+            _ => Err(JobWorkerError::NotFound(format!(
+                "runner of worker '{}' not found: {:?}",
+                worker_data.name, worker_data.runner_id
+            ))
+            .into()),
+        }
+    }
+
+    /// The job arguments for a resolved worker: `arguments` wrapped for its runner
+    /// and method, then encoded with the runner's schema.
+    async fn worker_call_job_args(
+        &self,
+        call: &ResolvedWorkerCall,
+        arguments: serde_json::Value,
+    ) -> Result<Vec<u8>> {
+        let using = call.using.as_deref();
+        let arguments =
+            prepare_worker_call_arguments(call.runner_data.runner_type(), using, arguments)?;
+        self.transform_job_args(&call.runner_id, &call.runner_data, &arguments, using)
+            .await
+    }
+
+    /// Wraps `arguments` for the resolved worker and enqueues them to that worker.
+    async fn enqueue_worker_call(
+        &self,
+        meta: Arc<HashMap<String, String>>,
+        call: ResolvedWorkerCall,
+        arguments: serde_json::Value,
+        uniq_key: Option<String>,
+        timeout_sec: u32,
+        streaming_type: StreamingType,
+    ) -> Result<(
+        proto::jobworkerp::data::JobId,
+        Option<proto::jobworkerp::data::JobResult>,
+        Option<futures::stream::BoxStream<'static, proto::jobworkerp::data::ResultOutputItem>>,
+    )> {
+        let job_args = self.worker_call_job_args(&call, arguments).await?;
+        let using = call.using.clone();
+        self.enqueue_with_worker_or_temp(
+            meta,
+            call.into_enqueue_target(),
+            job_args,
+            uniq_key,
+            timeout_sec,
+            None,
+            streaming_type,
+            using,
+            None,
+        )
+        .await
+    }
+
+    /// Worker part of `enqueue_function_for_llm`, for a worker resolved by
+    /// `resolve_worker_call`.
     async fn handle_worker_enqueue_for_llm(
         &self,
         meta: Arc<HashMap<String, String>>,
-        name: &str,
-        tool_name_opt: Option<String>,
-        runner: Option<(proto::jobworkerp::data::RunnerId, RunnerData)>,
+        call: ResolvedWorkerCall,
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
         timeout_sec: u32,
     ) -> Result<EnqueuedFunction> {
-        let (runner_name, runner_type_opt, supports_streaming, runner_for_args) = match runner {
-            Some((rid, rdata)) => {
-                ensure_callable_as_function(&rdata, tool_name_opt.as_deref())?;
-                let streaming = check_method_supports_streaming(&rdata, tool_name_opt.as_deref());
-                (
-                    rdata.name.clone(),
-                    Some(rdata.runner_type()),
-                    streaming,
-                    Some((rid, rdata)),
-                )
-            }
-            None => (name.to_string(), None, false, None),
-        };
+        let using = call.using.clone();
+        ensure_callable_as_function(&call.runner_data, using.as_deref())?;
+        let supports_streaming =
+            check_method_supports_streaming(&call.runner_data, using.as_deref());
         let deadline = streaming_deadline(supports_streaming, timeout_sec)?;
-
-        let (worker_name, tool_name_for_worker) =
-            if let Some((server_name, tool_name)) = Self::divide_names(name) {
-                (server_name, Some(tool_name))
-            } else {
-                (name.to_string(), tool_name_opt)
-            };
-        let using_for_result = tool_name_for_worker.clone();
-
-        // Worker path: wrap flat input into the workflow 'input' field for the
-        // WORKFLOW run method (using-aware, so non-run methods like create keep
-        // their own schema).
-        let request_args = prepare_worker_call_arguments(
-            runner_type_opt,
-            tool_name_for_worker.as_deref(),
-            serde_json::Value::Object(arguments.unwrap_or_default()),
-        );
+        let runner_name = call.runner_data.name.clone();
+        let arguments = serde_json::Value::Object(arguments.unwrap_or_default());
 
         if supports_streaming {
-            let (rid, rdata) = runner_for_args.ok_or_else(|| {
-                JobWorkerError::NotFound(
-                    "Runner data required for streaming args serialization".to_string(),
-                )
-            })?;
-
-            // Streaming path: use overrides + pre-started listener
-            let streaming_overrides = streaming_no_wait_overrides();
-
             let job_id = proto::jobworkerp::data::JobId {
                 value: self.id_generator().generate_id()?,
             };
             let (job_args, result_handle) = prepare_streaming_pair(
                 deadline,
-                self.transform_job_args(
-                    &rid,
-                    &rdata,
-                    &request_args,
-                    tool_name_for_worker.as_deref(),
-                ),
+                self.worker_call_job_args(&call, arguments),
                 spawn_subscribed_listener(self.job_result_app().clone(), job_id, deadline),
             )
             .await?;
 
-            let enqueue_future = self.job_app().enqueue_job(
+            let enqueue_future = self.enqueue_with_worker_or_temp(
                 meta,
-                None,
-                Some(&worker_name),
+                call.into_enqueue_target(),
                 job_args,
                 None,
-                0,
-                proto::jobworkerp::data::Priority::Medium as i32,
-                (timeout_sec as u64) * 1000,
+                timeout_sec,
                 Some(job_id),
                 StreamingType::Internal,
-                tool_name_for_worker,
-                streaming_overrides,
+                using.clone(),
+                streaming_no_wait_overrides(),
             );
             await_streaming_enqueue(deadline, enqueue_future).await?;
 
@@ -1383,19 +1303,17 @@ pub trait FunctionApp:
                 raw_result: None,
                 is_streaming: true,
                 result_handle: Some(result_handle),
-                using: using_for_result,
+                using,
             })
         } else {
-            // Non-streaming: synchronous wait via enqueue_with_worker_name
             let (job_id, job_result, _stream) = self
-                .enqueue_with_worker_name(
+                .enqueue_worker_call(
                     meta,
-                    &worker_name,
-                    &request_args,
+                    call,
+                    arguments,
                     None,
                     timeout_sec,
                     StreamingType::None,
-                    tool_name_for_worker,
                 )
                 .await?;
 
@@ -1408,7 +1326,7 @@ pub trait FunctionApp:
                                 None,
                                 Some(&runner_name),
                                 &bytes,
-                                using_for_result.as_deref(),
+                                using.as_deref(),
                             )
                             .await
                         {
@@ -1434,7 +1352,7 @@ pub trait FunctionApp:
                 raw_result,
                 is_streaming: false,
                 result_handle: None,
-                using: using_for_result,
+                using,
             })
         }
     }
@@ -1619,9 +1537,8 @@ pub trait FunctionApp:
                         args,
                         None,
                         timeout_sec,
-                        // RunnerData is not available in the worker-based call path,
-                        // so streaming is enabled by default. The actual streaming behavior
-                        // is determined by the worker's job execution.
+                        // Streaming is requested by default; the actual streaming
+                        // behavior is determined by the worker's job execution.
                         true,
                         ResultStreamMode::Collected,
                     );
@@ -1882,6 +1799,96 @@ pub trait UseFunctionApp {
     fn function_app(&self) -> &FunctionAppImpl;
 }
 
+type FunctionResultStream<'a> =
+    std::pin::Pin<Box<dyn futures::Stream<Item = Result<FunctionResult>> + Send + 'a>>;
+
+/// The stream `future` resolves to, or a stream of its error alone, so callers of a
+/// front call see setup failures as stream items.
+fn stream_or_error<'a>(
+    future: impl std::future::Future<Output = Result<FunctionResultStream<'a>>> + Send + 'a,
+) -> FunctionResultStream<'a> {
+    use futures::{StreamExt, stream};
+    Box::pin(
+        stream::once(future)
+            .map(|result| result.unwrap_or_else(|e| Box::pin(stream::iter([Err(e)]))))
+            .flatten(),
+    )
+}
+
+/// Settings keys of the workflow source, in both protobuf JSON name styles.
+const WORKFLOW_URL_KEYS: [&str; 2] = ["workflow_url", "workflowUrl"];
+const WORKFLOW_DATA_KEYS: [&str; 2] = ["workflow_data", "workflowData"];
+
+/// Parses the `settings_json` of a WORKFLOW worker strictly: an unknown key or a
+/// mistyped value fails instead of being dropped, so a worker is never stored with
+/// settings other than the ones its creator wrote. Returns the workflow source, the
+/// `workflow_context` and `allow_workflow_source_override`.
+fn parse_workflow_worker_settings(
+    descriptor: prost_reflect::MessageDescriptor,
+    settings: serde_json::Value,
+) -> Result<(
+    jobworkerp_runner::jobworkerp::runner::workflow_runner_settings::WorkflowSource,
+    Option<String>,
+    bool,
+)> {
+    use jobworkerp_runner::jobworkerp::runner::WorkflowRunnerSettings;
+    let mut settings = match settings {
+        serde_json::Value::Object(settings) => Ok(settings),
+        _ => Err(JobWorkerError::InvalidParameter(
+            "settings_json for WORKFLOW runner must be a JSON object".to_string(),
+        )),
+    }?;
+    // An empty or null source counts as unset, so `{"workflow_url": "", "workflow_data": ...}`
+    // keeps working.
+    for key in WORKFLOW_URL_KEYS.iter().chain(&WORKFLOW_DATA_KEYS) {
+        if settings
+            .get(*key)
+            .is_some_and(|v| v.is_null() || v.as_str() == Some(""))
+        {
+            settings.remove(*key);
+        }
+    }
+    // Checked before parsing, which would report both as a duplicate oneof field.
+    ensure_single_workflow_source(&settings)?;
+    let invalid = |e: &dyn std::fmt::Display| -> anyhow::Error {
+        JobWorkerError::InvalidParameter(format!("Invalid settings_json for WORKFLOW runner: {e}"))
+            .into()
+    };
+    let WorkflowRunnerSettings {
+        workflow_source,
+        workflow_context,
+        allow_workflow_source_override,
+    } = prost_reflect::DynamicMessage::deserialize(descriptor, serde_json::Value::Object(settings))
+        .map_err(|e| invalid(&e))?
+        .transcode_to()
+        .map_err(|e| invalid(&e))?;
+    let workflow_source = workflow_source.ok_or_else(|| {
+        JobWorkerError::InvalidParameter(
+            "Either workflow_url or workflow_data is required in settings_json for WORKFLOW runner"
+                .to_string(),
+        )
+    })?;
+    Ok((
+        workflow_source,
+        workflow_context,
+        allow_workflow_source_override,
+    ))
+}
+
+fn ensure_single_workflow_source(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let has_any = |keys: &[&str]| keys.iter().any(|key| settings.contains_key(*key));
+    if has_any(&WORKFLOW_URL_KEYS) && has_any(&WORKFLOW_DATA_KEYS) {
+        Err(JobWorkerError::InvalidParameter(
+            "Only one of workflow_url or workflow_data should be specified, not both".to_string(),
+        )
+        .into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether a WORKFLOW method should receive workflow `input` wrapping.
 ///
 /// Only the `run` method (the default, when `using` is None or `"run"`) takes
@@ -1941,32 +1948,43 @@ pub(crate) fn wrap_workflow_args_if_needed(
 /// schema and the `arguments` key must be unwrapped. Worker tools do not use that
 /// wrapper, so no unwrapping happens here.
 ///
-/// `runner_type` is optional because the worker's runner may be unresolved; when
-/// absent the payload is left flat (no workflow wrapping).
-///
 /// `using` is the worker method. Input wrapping only applies to the WORKFLOW `run`
 /// method (the default), whose args are `WorkflowRunArgs` with an `input` field.
 /// Other WORKFLOW methods such as `create` take a different schema
 /// (`CreateWorkflowArgs` with `workflow_data`/`name`), so their payload is left
 /// untouched for the method-specific protobuf conversion downstream.
+///
+/// The workflow input of `run` is an object or a string; any other payload is
+/// rejected rather than forwarded, because forwarding it unwrapped would let it be
+/// read as `WorkflowRunArgs`.
 pub(crate) fn prepare_worker_call_arguments(
-    runner_type: Option<RunnerType>,
+    runner_type: RunnerType,
     using: Option<&str>,
     arguments: serde_json::Value,
-) -> serde_json::Value {
-    if runner_type != Some(RunnerType::Workflow) || !is_workflow_run_method(using) {
-        return arguments;
-    }
-    match arguments {
-        // Always wrap the whole payload as the workflow input, even when it has a
-        // top-level `input` field of its own.
-        serde_json::Value::Object(_) => {
-            let input_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string());
-            serde_json::json!({ "input": input_json })
+) -> Result<serde_json::Value> {
+    if runner_type != RunnerType::Workflow || !is_workflow_run_method(using) {
+        Ok(arguments)
+    } else {
+        match arguments {
+            // Always wrap the whole payload as the workflow input, even when it has a
+            // top-level `input` field of its own.
+            serde_json::Value::Object(_) => {
+                Ok(serde_json::json!({ "input": serde_json::to_string(&arguments)? }))
+            }
+            serde_json::Value::String(s) => Ok(serde_json::json!({ "input": s })),
+            serde_json::Value::Array(_) => Err(non_input_arguments("an array")),
+            serde_json::Value::Number(_) => Err(non_input_arguments("a number")),
+            serde_json::Value::Bool(_) => Err(non_input_arguments("a boolean")),
+            serde_json::Value::Null => Err(non_input_arguments("null")),
         }
-        serde_json::Value::String(s) => serde_json::json!({ "input": s }),
-        other => other,
     }
+}
+
+fn non_input_arguments(kind: &str) -> anyhow::Error {
+    JobWorkerError::InvalidParameter(format!(
+        "the arguments of a WORKFLOW worker are its workflow input and must be a JSON object or string, got {kind}"
+    ))
+    .into()
 }
 
 /// Transform `{ settings, arguments }`-wrapped arguments for the runner
@@ -2953,14 +2971,16 @@ mod tests {
         assert_eq!(inner["repo"], "bar");
     }
 
+    // The `prepare_worker_call_arguments` tests below pin the documented contract of
+    // `FunctionService.Call` for worker names (`args_json` is the whole workflow
+    // input). Callers rely on it as a boundary, so changing what they assert is a
+    // breaking change.
+
     /// Exercise the shared WORKFLOW worker argument preparation for the default
     /// `run` method (using = None), as used by all worker enqueue paths.
     fn workflow_worker_path(args: serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
-        prepare_worker_call_arguments(
-            Some(RunnerType::Workflow),
-            None,
-            serde_json::Value::Object(args),
-        )
+        prepare_worker_call_arguments(RunnerType::Workflow, None, serde_json::Value::Object(args))
+            .unwrap()
     }
 
     #[test]
@@ -3060,19 +3080,11 @@ mod tests {
             ("name".to_string(), json!("x")),
         ]);
         let prepared = prepare_worker_call_arguments(
-            Some(RunnerType::Command),
+            RunnerType::Command,
             None,
             serde_json::Value::Object(args.clone()),
-        );
-        assert_eq!(prepared, serde_json::Value::Object(args));
-    }
-
-    #[test]
-    fn test_prepare_worker_call_unresolved_runner_leaves_flat() {
-        // When the runner type is unknown, the payload is left flat (no wrapping).
-        let args = serde_json::Map::from_iter([("owner".to_string(), json!("foo"))]);
-        let prepared =
-            prepare_worker_call_arguments(None, None, serde_json::Value::Object(args.clone()));
+        )
+        .unwrap();
         assert_eq!(prepared, serde_json::Value::Object(args));
     }
 
@@ -3087,10 +3099,11 @@ mod tests {
             ("name".to_string(), json!("wf")),
         ]);
         let prepared = prepare_worker_call_arguments(
-            Some(RunnerType::Workflow),
+            RunnerType::Workflow,
             Some("create"),
             serde_json::Value::Object(args.clone()),
-        );
+        )
+        .unwrap();
         assert_eq!(
             prepared,
             serde_json::Value::Object(args),
@@ -3103,13 +3116,40 @@ mod tests {
         // Explicitly passing the default `run` method behaves like None: wrapped.
         let args = serde_json::Map::from_iter([("owner".to_string(), json!("foo"))]);
         let prepared = prepare_worker_call_arguments(
-            Some(RunnerType::Workflow),
+            RunnerType::Workflow,
             Some(proto::DEFAULT_METHOD_NAME),
             serde_json::Value::Object(args),
-        );
+        )
+        .unwrap();
         assert!(
             prepared.get("input").and_then(|v| v.as_str()).is_some(),
             "run method payload must be wrapped into 'input'"
+        );
+    }
+
+    #[test]
+    fn test_prepare_worker_call_workflow_run_rejects_non_object_non_string_args() {
+        for args in [
+            json!([1, 2]),
+            json!(3),
+            json!(true),
+            serde_json::Value::Null,
+        ] {
+            let error = prepare_worker_call_arguments(RunnerType::Workflow, None, args.clone())
+                .expect_err(&format!("{args} must be rejected"));
+            assert!(
+                matches!(
+                    error.downcast_ref::<JobWorkerError>(),
+                    Some(JobWorkerError::InvalidParameter(_))
+                ),
+                "{error:?}"
+            );
+        }
+        // Only the workflow input of `run` has to be an object or a string.
+        let args = json!([1, 2]);
+        assert_eq!(
+            prepare_worker_call_arguments(RunnerType::Command, None, args.clone()).unwrap(),
+            args
         );
     }
 

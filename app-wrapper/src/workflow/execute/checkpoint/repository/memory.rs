@@ -312,6 +312,8 @@ mod tests {
             workflow: workflow_checkpoint,
             task: task_checkpoint,
             position,
+            owner: None,
+            wait: false,
         }
     }
 }

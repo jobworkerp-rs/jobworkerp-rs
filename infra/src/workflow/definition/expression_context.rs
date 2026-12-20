@@ -4,7 +4,7 @@
 use super::workflow::{self, errors::ErrorFactory};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{Arc, OnceLock},
 };
@@ -12,6 +12,18 @@ use std::{
 /// Variable holding authentication secrets for call tasks. Reserved: raw
 /// workflow input must never shadow it in templates.
 pub const SECRETS_VARIABLE: &str = "secrets";
+
+/// Variables the engine defines; a raw input key with the same name must not
+/// stand in for them in Liquid templates.
+pub const RESERVED_VARIABLES: [&str; 7] = [
+    "input",
+    "output",
+    "context",
+    "runtime",
+    "workflow",
+    "task",
+    SECRETS_VARIABLE,
+];
 
 /// Workflow context variable reserved for secrets the caller passes to the run
 /// (e.g. a CI job token). Unlike `$secrets` it reaches every task type, and its
@@ -57,6 +69,9 @@ impl LazyValue {
 pub struct ExpressionContext {
     values: BTreeMap<String, Arc<Value>>,
     lazy: BTreeMap<String, Arc<LazyValue>>,
+    /// Names besides `RESERVED_VARIABLES` that a Liquid template reads from this
+    /// context even when the raw input has a same-named top-level key.
+    protected: Option<Arc<BTreeSet<String>>>,
 }
 
 impl ExpressionContext {
@@ -88,6 +103,25 @@ impl ExpressionContext {
                 value: OnceLock::new(),
             }),
         );
+    }
+
+    /// Keep `names` from being shadowed by a raw input key in Liquid templates,
+    /// in addition to `RESERVED_VARIABLES`.
+    pub fn set_protected(&mut self, names: Arc<BTreeSet<String>>) {
+        self.protected = Some(names);
+    }
+
+    /// Names that a raw input key must not shadow and this context has a
+    /// variable for.
+    pub fn protected_names(&self) -> impl Iterator<Item = &str> {
+        RESERVED_VARIABLES
+            .into_iter()
+            .chain(
+                self.protected
+                    .iter()
+                    .flat_map(|names| names.iter().map(String::as_str)),
+            )
+            .filter(|name| self.contains(name))
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -137,7 +171,7 @@ impl FromIterator<(String, Arc<Value>)> for ExpressionContext {
     fn from_iter<I: IntoIterator<Item = (String, Arc<Value>)>>(iter: I) -> Self {
         Self {
             values: iter.into_iter().collect(),
-            lazy: BTreeMap::new(),
+            ..Default::default()
         }
     }
 }

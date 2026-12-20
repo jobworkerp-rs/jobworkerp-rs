@@ -1,6 +1,12 @@
+mod env;
+#[cfg(test)]
+mod env_tests;
 mod method;
 mod result;
 mod session;
+mod session_child;
+#[cfg(test)]
+mod session_kill_tests;
 #[cfg(test)]
 mod session_tests;
 
@@ -9,6 +15,7 @@ use crate::jobworkerp::runner::{
 };
 use crate::schema_to_json_string;
 use method::Method;
+use session_child::SessionChild;
 
 use super::terminal_session::{stream_timeout, terminal_size};
 
@@ -77,11 +84,13 @@ async fn write_stdin(mut stdin: tokio::process::ChildStdin, input: String) -> st
     stdin.shutdown().await
 }
 
+/// Without input the child gets `/dev/null`: inheriting the worker's stdin would let
+/// it read (and block on) the terminal when the worker runs in the foreground.
 fn configure_stdin(command: &mut Command, has_input: bool) {
     command.stdin(if has_input {
         Stdio::piped()
     } else {
-        Stdio::inherit()
+        Stdio::null()
     });
 }
 
@@ -222,21 +231,24 @@ fn stdin_write_error_result(message: String, started_at: u64) -> CommandResult {
  */
 #[async_trait]
 trait CommandRunner: RunnerTrait {
-    fn child(&mut self) -> &mut Option<Box<Child>>;
-    fn set_child(&mut self, child: Option<Child>);
-    fn consume_child(&mut self) -> Option<Box<Child>>;
+    fn child(&mut self) -> &mut Option<Box<SessionChild>>;
+    fn set_child(&mut self, child: Option<SessionChild>);
+    fn consume_child(&mut self) -> Option<Box<SessionChild>>;
 }
 
 #[derive(Debug)]
 pub struct CommandRunnerImpl {
-    pub process: Option<Box<Child>>,
-    pub stream_process_pid: Arc<RwLock<Option<u32>>>,
+    process: Option<Box<SessionChild>>,
+    /// The session of the running `run_stream` command, for stopping it from
+    /// outside the stream.
+    stream_leader: Arc<RwLock<Option<session::SessionHandle>>>,
     // Helper for DI integration (Optional)
     cancel_helper: Option<CancelMonitoringHelper>,
     /// Client input of the next `run_with_client` session, registered by the
     /// worker before `run_stream`.
     feed_receiver: Option<mpsc::Receiver<FeedData>>,
     default_stream_timeout_ms: Option<u64>,
+    env: env::EnvPolicy,
     session_timings: session::SessionTimings,
 }
 impl Default for CommandRunnerImpl {
@@ -246,64 +258,15 @@ impl Default for CommandRunnerImpl {
 }
 
 impl CommandRunnerImpl {
-    /// Gracefully kill a child process with SIGTERM, fallback to SIGKILL
-    async fn graceful_kill_process(child: &mut tokio::process::Child) -> bool {
-        if let Some(pid) = child.id() {
-            #[cfg(unix)]
-            {
-                use nix::sys::signal::{Signal, kill};
-                use nix::unistd::Pid;
-
-                // First try SIGTERM for graceful shutdown
-                if let Err(e) = kill(Pid::from_raw(pid as i32), Signal::SIGTERM) {
-                    tracing::warn!("Failed to send SIGTERM to process {}: {}", pid, e);
-                    return false;
-                } else {
-                    tracing::debug!("Sent SIGTERM to process {} for graceful shutdown", pid);
-                }
-
-                // Wait for graceful shutdown with 5 second timeout
-                match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
-                    Ok(Ok(status)) => {
-                        tracing::debug!(
-                            "Process {} terminated gracefully with status: {}",
-                            pid,
-                            status
-                        );
-                        return true;
-                    }
-                    Ok(Err(e)) => {
-                        tracing::warn!("Error waiting for process {}: {}", pid, e);
-                    }
-                    Err(_) => {
-                        // Force kill with SIGKILL if timeout
-                        tracing::warn!(
-                            "Process {} did not terminate gracefully, force killing",
-                            pid
-                        );
-                        if let Err(e) = kill(Pid::from_raw(pid as i32), Signal::SIGKILL) {
-                            tracing::error!("Failed to send SIGKILL to process {}: {}", pid, e);
-                        }
-                        let _ = child.kill().await;
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = child.kill().await;
-            }
-        }
-        false
-    }
-
     /// Constructor without cancellation monitoring (backward compatibility)
     pub fn new() -> Self {
         Self {
             process: None,
-            stream_process_pid: Arc::new(RwLock::new(None)),
+            stream_leader: Arc::new(RwLock::new(None)),
             cancel_helper: None, // Explicitly None
             feed_receiver: None,
             default_stream_timeout_ms: None,
+            env: env::EnvPolicy::default(),
             session_timings: session::SessionTimings::default(),
         }
     }
@@ -312,12 +275,25 @@ impl CommandRunnerImpl {
     pub fn new_with_cancel_monitoring(cancel_helper: CancelMonitoringHelper) -> Self {
         Self {
             process: None,
-            stream_process_pid: Arc::new(RwLock::new(None)),
+            stream_leader: Arc::new(RwLock::new(None)),
             cancel_helper: Some(cancel_helper), // Explicitly Some
             feed_receiver: None,
             default_stream_timeout_ms: None,
+            env: env::EnvPolicy::default(),
             session_timings: session::SessionTimings::default(),
         }
+    }
+
+    /// A command for `run`, with only the environment the settings allow.
+    fn pipe_command(&self, program: &str, working_dir: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .envs(self.env.build(std::env::vars_os()));
+        if !working_dir.is_empty() {
+            command.current_dir(working_dir);
+        }
+        command
     }
 
     #[cfg(test)]
@@ -337,27 +313,38 @@ impl CommandRunnerImpl {
         }
     }
 
+    /// Stops the running non-streaming command with every process it started.
+    /// Returns whether there was one.
+    async fn stop_child(&mut self) -> bool {
+        match self.consume_child() {
+            Some(mut child) => {
+                child.stop().await;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub async fn reset(&mut self) -> Result<()> {
         self.process = None;
-        let mut pid = self.stream_process_pid.write().await;
-        *pid = None; // Reset the stream process PID
+        *self.stream_leader.write().await = None;
         Ok(())
     }
 }
 
 #[async_trait]
 impl CommandRunner for CommandRunnerImpl {
-    fn child(&mut self) -> &mut Option<Box<Child>> {
+    fn child(&mut self) -> &mut Option<Box<SessionChild>> {
         &mut self.process
     }
 
-    fn consume_child(&mut self) -> Option<Box<Child>> {
+    fn consume_child(&mut self) -> Option<Box<SessionChild>> {
         let mut p = None;
         mem::swap(&mut self.process, &mut p);
         p
     }
 
-    fn set_child(&mut self, child: Option<Child>) {
+    fn set_child(&mut self, child: Option<SessionChild>) {
         self.process = child.map(Box::new);
     }
 }
@@ -469,6 +456,7 @@ impl RunnerTrait for CommandRunnerImpl {
         // which decode to the defaults.
         let settings = ProstMessageCodec::deserialize_message::<CommandRunnerSettings>(&settings)
             .context("on decoding COMMAND runner settings")?;
+        self.env = env::EnvPolicy::from_options(&settings.env_options.unwrap_or_default())?;
         self.default_stream_timeout_ms = settings.default_stream_timeout_ms;
         Ok(())
     }
@@ -495,10 +483,7 @@ impl RunnerTrait for CommandRunnerImpl {
         let mut data =
             ProstMessageCodec::deserialize_message::<CommandArgs>(args).context("on run job")?;
         let (cmd_name, parsed_args) = parse_command_with_args(&data.command, &data.args);
-        let mut command = Command::new(cmd_name.as_str());
-        if !data.working_dir.is_empty() {
-            command.current_dir(&data.working_dir);
-        }
+        let mut command = self.pipe_command(&cmd_name, &data.working_dir);
         let args = &parsed_args;
         let mut stdout_messages = Vec::<String>::new();
         let mut stderr_messages = Vec::<String>::new();
@@ -529,14 +514,7 @@ impl RunnerTrait for CommandRunnerImpl {
         let stdin_input = (!data.stdin.is_empty()).then(|| mem::take(&mut data.stdin));
         configure_stdin(&mut command, stdin_input.is_some());
         let spawn_result = tokio::select! {
-            spawn_result = async {
-                command
-                    .args(args)
-                    .kill_on_drop(true)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-            } => spawn_result,
+            spawn_result = async { SessionChild::spawn(command.args(args)) } => spawn_result,
             _ = cancellation_token.cancelled() => {
                 tracing::info!("Command execution was cancelled before spawn");
                 return Err(JobWorkerError::CancelledError("Command execution was cancelled before spawn".to_string()).into());
@@ -550,15 +528,11 @@ impl RunnerTrait for CommandRunnerImpl {
                 let mut stdin_write = self
                     .child()
                     .as_mut()
-                    .and_then(|child| spawn_stdin_writer(child, stdin_input));
+                    .and_then(|child| spawn_stdin_writer(child.child_mut(), stdin_input));
 
                 // Memory monitoring task handle - initialize as None
                 let memory_monitor_handle = if should_monitor_memory {
-                    let pid = if let Some(c) = self.child() {
-                        c.id().map(|id| id as usize)
-                    } else {
-                        None
-                    };
+                    let pid = self.child().as_ref().map(|c| c.pid() as usize);
 
                     // Set up memory monitoring if we have a valid PID
                     if let Some(process_pid) = pid {
@@ -576,8 +550,8 @@ impl RunnerTrait for CommandRunnerImpl {
                 };
 
                 if let Some(c) = self.child() {
-                    let stdout = c.stdout.take().unwrap();
-                    let stderr = c.stderr.take().unwrap();
+                    let stdout = c.child_mut().stdout.take().unwrap();
+                    let stderr = c.child_mut().stderr.take().unwrap();
 
                     let mut stdout_reader = output_lines(stdout);
                     let mut stderr_reader = output_lines(stderr);
@@ -630,24 +604,18 @@ impl RunnerTrait for CommandRunnerImpl {
                                     }
                                 }
 
-                                if let Some(mut child) = self.consume_child() {
-                                    Self::graceful_kill_process(&mut child).await;
-                                }
+                                self.stop_child().await;
                                 return Err(JobWorkerError::CancelledError("Command execution was cancelled during output reading".to_string()).into());
                             }
                             write_result = wait_for_stdin_writer(&mut stdin_write), if stdin_write.is_some() => {
                                 match write_result {
                                     Ok(Ok(())) => stdin_write = None,
                                     Ok(Err(e)) => {
-                                        if let Some(mut child) = self.consume_child() {
-                                            Self::graceful_kill_process(&mut child).await;
-                                        }
+                                        self.stop_child().await;
                                         return Err(anyhow::Error::new(e).context("failed to write command stdin"));
                                     }
                                     Err(e) => {
-                                        if let Some(mut child) = self.consume_child() {
-                                            Self::graceful_kill_process(&mut child).await;
-                                        }
+                                        self.stop_child().await;
                                         return Err(anyhow::Error::new(e).context("command stdin writer task failed"));
                                     }
                                 }
@@ -669,10 +637,8 @@ impl RunnerTrait for CommandRunnerImpl {
                             tracing::info!("Command execution cancelled while writing stdin");
                             handle.abort();
 
-                            if let Some(mut child) = self.consume_child()
-                                && let Err(e) = child.kill().await
-                            {
-                                tracing::warn!("Failed to immediately terminate cancelled command: {:?}", e);
+                            if let Some(mut child) = self.consume_child() {
+                                child.kill().await;
                             }
                             return Err(JobWorkerError::CancelledError("Command execution was cancelled while writing stdin".to_string()).into());
                         }
@@ -710,6 +676,7 @@ impl RunnerTrait for CommandRunnerImpl {
                         // Monitor cancellation during process execution
                         tokio::select! {
                             wait_result = child.wait() => {
+                                child.release();
                                 match wait_result {
                                     Ok(status) => status,
                                     Err(e) => {
@@ -721,7 +688,7 @@ impl RunnerTrait for CommandRunnerImpl {
                             _ = cancellation_token.cancelled() => {
                                 tracing::info!("Command execution was cancelled during process execution");
                                 // Gracefully kill the child process using shared function
-                                Self::graceful_kill_process(&mut child).await;
+                                child.stop().await;
                                 return Err(JobWorkerError::CancelledError("Command execution was cancelled during process execution".to_string()).into());
                             }
                         }
@@ -815,17 +782,13 @@ impl RunnerTrait for CommandRunnerImpl {
         let success_exit_codes = data.success_exit_codes.clone();
         let stdin_input = (!data.stdin.is_empty()).then(|| mem::take(&mut data.stdin));
 
-        // Clone stream_process_pid for use within the stream
-        let stream_pid_ref = self.stream_process_pid.clone();
+        let stream_leader = self.stream_leader.clone();
 
         // Note: cancellation token is already cloned above, no need for helper
 
         // Note: Cancellation manager lifecycle is now handled by DI Helper system
 
-        let mut command = Command::new(command_str.as_str());
-        if !data.working_dir.is_empty() {
-            command.current_dir(&data.working_dir);
-        }
+        let mut command = self.pipe_command(&command_str, &data.working_dir);
         configure_stdin(&mut command, stdin_input.is_some());
 
         let started_at = SystemTime::now()
@@ -854,31 +817,20 @@ impl RunnerTrait for CommandRunnerImpl {
 
         let trailer = Arc::new(proto::stream_error::normal_trailer(metadata.clone()));
 
-        // Stream_process_pid already cloned above
-
         let stream = stream! {
-            match command
-                .args(&args_vec)  // Use the cloned args vector
-                .kill_on_drop(true)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-            {
+            match SessionChild::spawn(command.args(&args_vec)) {
                 Ok(mut child) => {
                     tracing::debug!("spawned child in stream mode: {:?}", child);
-                    let mut stdin_write = spawn_stdin_writer(&mut child, stdin_input);
+                    let mut stdin_write = spawn_stdin_writer(child.child_mut(), stdin_input);
                     let mut cancelled = false;
-                    let process_id = child.id();
+                    let pid = child.pid();
 
                     // Store the process ID for cancellation from outside the stream
-                    if let Some(pid) = process_id {
-                        let mut pid_guard = stream_pid_ref.write().await;
-                        *pid_guard = Some(pid);
-                        tracing::debug!("Set stream process PID for cancellation: {}", pid);
-                    }
+                    *stream_leader.write().await = Some(child.handle());
+                    tracing::debug!("Set stream process PID for cancellation: {}", pid);
 
                     // Set up memory monitoring if enabled
-                    let memory_monitor_handle = if let Some(pid) = process_id.filter(|_| should_monitor_memory) {
+                    let memory_monitor_handle = if should_monitor_memory {
                         let process_pid = pid as usize;
                         let max_mem = Arc::clone(&max_memory);
 
@@ -889,7 +841,7 @@ impl RunnerTrait for CommandRunnerImpl {
                     };
 
                     // Take stdout and stderr
-                    let mut stdout = match child.stdout.take() {
+                    let mut stdout = match child.child_mut().stdout.take() {
                         Some(stdout) => stdout,
                         None => {
                             // Error handling - create CommandResult with error message
@@ -914,7 +866,7 @@ impl RunnerTrait for CommandRunnerImpl {
                         }
                     };
 
-                    let mut stderr = match child.stderr.take() {
+                    let mut stderr = match child.child_mut().stderr.take() {
                         Some(stderr) => stderr,
                         None => {
                             // Error handling - create CommandResult with error message
@@ -1088,12 +1040,9 @@ impl RunnerTrait for CommandRunnerImpl {
                                 }
 
                                 // Gracefully kill the process
-                                Self::graceful_kill_process(&mut child).await;
+                                child.stop().await;
 
-                                // Clear the PID from stream_pid_ref
-                                let mut pid_guard = stream_pid_ref.write().await;
-                                *pid_guard = None;
-                                drop(pid_guard);
+                                *stream_leader.write().await = None;
 
                                 cancelled = true;
                                 break;
@@ -1107,10 +1056,8 @@ impl RunnerTrait for CommandRunnerImpl {
                                     Ok(Err(e)) => format!("Failed to write command stdin: {e}"),
                                     Err(e) => format!("Command stdin writer task failed: {e}"),
                                 };
-                                Self::graceful_kill_process(&mut child).await;
-                                let mut pid_guard = stream_pid_ref.write().await;
-                                *pid_guard = None;
-                                drop(pid_guard);
+                                child.stop().await;
+                                *stream_leader.write().await = None;
                                 let error_result = stdin_write_error_result(message.clone(), started_at);
                                 if let Ok(serialized) = ProstMessageCodec::serialize_message(&error_result) {
                                     yield ResultOutputItem { item: Some(Item::Data(serialized)) };
@@ -1139,7 +1086,7 @@ impl RunnerTrait for CommandRunnerImpl {
                                 match write_result {
                                     Ok(Ok(())) => stdin_write = None,
                                     Ok(Err(e)) => {
-                                        Self::graceful_kill_process(&mut child).await;
+                                        child.stop().await;
                                         let message = format!("Failed to write command stdin: {e}");
                                         let error_result = stdin_write_error_result(message.clone(), started_at);
                                         if let Ok(serialized) = ProstMessageCodec::serialize_message(&error_result) {
@@ -1149,7 +1096,7 @@ impl RunnerTrait for CommandRunnerImpl {
                                         return;
                                     }
                                     Err(e) => {
-                                        Self::graceful_kill_process(&mut child).await;
+                                        child.stop().await;
                                         let message = format!("Command stdin writer task failed: {e}");
                                         let error_result = stdin_write_error_result(message.clone(), started_at);
                                         if let Ok(serialized) = ProstMessageCodec::serialize_message(&error_result) {
@@ -1165,12 +1112,15 @@ impl RunnerTrait for CommandRunnerImpl {
                                 if let Some(handle) = stdin_write.take() {
                                     handle.abort();
                                 }
-                                Self::graceful_kill_process(&mut child).await;
+                                child.stop().await;
                                 cancelled = true;
                                 break None;
                             }
                         }
                     };
+                    if !cancelled {
+                        child.release();
+                    }
 
                     // Wait for memory monitor to finish if it was started
                     if let Some((handle, stop_tx)) = memory_monitor_handle {
@@ -1236,9 +1186,7 @@ impl RunnerTrait for CommandRunnerImpl {
                     }
 
                     // Reset stream process PID and cancellation helper
-                    let mut pid_guard = stream_pid_ref.write().await;
-                    *pid_guard = None;
-                    drop(pid_guard);
+                    *stream_leader.write().await = None;
                     // Note: token cleanup is handled by Manager
 
                     // Stream completed - cancellation monitoring cleanup is handled by process lifecycle
@@ -1284,9 +1232,7 @@ impl RunnerTrait for CommandRunnerImpl {
                     }
 
                     // Reset stream process PID and cancellation helper on error
-                    let mut pid_guard = stream_pid_ref.write().await;
-                    *pid_guard = None;
-                    drop(pid_guard);
+                    *stream_leader.write().await = None;
                     // Note: token cleanup is handled by Manager
 
                     // Stream failed - cancellation monitoring cleanup is handled by process lifecycle
@@ -1352,6 +1298,7 @@ impl CommandRunnerImpl {
                 program,
                 args: program_args,
                 working_dir: args.working_dir,
+                env: self.env.build_for_terminal(std::env::vars_os()),
                 size,
                 monitor_memory: args.with_memory_monitoring,
             },
@@ -1405,49 +1352,18 @@ impl CancelMonitoring for CommandRunnerImpl {
         }
 
         // 2. Terminate CommandRunner-specific processes
-        if let Some(mut child) = self.consume_child() {
-            Self::graceful_kill_process(&mut child).await;
+        if self.stop_child().await {
             tracing::info!("CommandRunner: cancelled child process directly");
         }
 
         // 3. Terminate streaming processes
-        let stream_pid = {
-            let mut pid_guard = self.stream_process_pid.write().await;
-            pid_guard.take()
-        };
-        if let Some(stream_pid) = stream_pid {
-            #[cfg(unix)]
-            {
-                use nix::sys::signal::{Signal, kill};
-                use nix::unistd::Pid;
-
-                // First try SIGTERM for graceful shutdown
-                if let Err(e) = kill(Pid::from_raw(stream_pid as i32), Signal::SIGTERM) {
-                    tracing::warn!(
-                        "Failed to send SIGTERM to stream process {}: {}",
-                        stream_pid,
-                        e
-                    );
-                } else {
-                    tracing::debug!("Sent SIGTERM to stream process {}", stream_pid);
-                    // Give it a moment for graceful shutdown
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    if kill(Pid::from_raw(stream_pid as i32), None).is_ok() {
-                        tracing::warn!(
-                            "Stream process {} still running, sending SIGKILL",
-                            stream_pid
-                        );
-                        let _ = kill(Pid::from_raw(stream_pid as i32), Signal::SIGKILL);
-                    }
-                }
-            }
-            #[cfg(windows)]
-            {
-                tracing::debug!("Windows stream process termination not implemented");
-            }
+        // Taken before stopping, so the lock is not held through the grace period.
+        let stream_leader = self.stream_leader.write().await.take();
+        if let Some(leader) = stream_leader {
+            leader.guard(session_child::STREAM_STOP_GRACE).stop().await;
             tracing::info!(
                 "CommandRunner: cancelled stream process by PID: {}",
-                stream_pid
+                leader.pid()
             );
         }
 
@@ -1455,13 +1371,10 @@ impl CancelMonitoring for CommandRunnerImpl {
     }
 
     /// Complete state reset for pool recycling
-    /// Resets CommandRunner-specific state (stream_process_pid etc.) to prevent state contamination for next job
+    /// Resets CommandRunner-specific state (stream_leader etc.) to prevent state contamination for next job
     async fn reset_for_pooling(&mut self) -> Result<()> {
         self.feed_receiver = None;
-        let has_active_stream_process = {
-            let pid_guard = self.stream_process_pid.read().await;
-            pid_guard.is_some()
-        };
+        let has_active_stream_process = self.stream_leader.read().await.is_some();
 
         if has_active_stream_process {
             // Maintain cancellation monitoring during streaming process execution
@@ -1480,8 +1393,7 @@ impl CancelMonitoring for CommandRunnerImpl {
 
         // CommandRunner-specific state reset (non-streaming only)
         if !has_active_stream_process {
-            let mut pid_guard = self.stream_process_pid.write().await;
-            *pid_guard = None;
+            *self.stream_leader.write().await = None;
         }
 
         tracing::debug!(
@@ -1782,6 +1694,30 @@ mod tests {
 
         assert_eq!(stdout, vec!["stdin for stream execution"]);
         assert!(found_end);
+    }
+
+    /// Prints what the child's stdin is, then reads it to the end: a child that
+    /// shared the worker's terminal or pipe would block here.
+    #[cfg(target_os = "linux")]
+    const STDIN_PROBE: &str = "readlink /proc/self/fd/0; cat";
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_run_without_stdin_gives_the_child_dev_null() {
+        let result = run_shell(STDIN_PROBE).await;
+        assert_eq!(result.stdout.as_deref(), Some("/dev/null"));
+        assert_eq!(result.exit_code, Some(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_run_stream_without_stdin_gives_the_child_dev_null() {
+        let (stdout, stderr) =
+            tokio::time::timeout(Duration::from_secs(10), stream_output_lines(STDIN_PROBE))
+                .await
+                .expect("the child must not wait for the worker's stdin");
+        assert_eq!(stdout, vec!["/dev/null"]);
+        assert!(stderr.is_empty(), "{stderr:?}");
     }
 
     #[tokio::test]

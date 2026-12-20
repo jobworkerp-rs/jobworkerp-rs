@@ -6,7 +6,7 @@ use jobworkerp_base::error::JobWorkerError;
 use proto::DEFAULT_METHOD_NAME;
 use proto::jobworkerp::data::{
     JobResult, Priority, QueueType, ResponseType, RetryPolicy, RetryType, RunnerId, RunnerType,
-    StreamingType, WorkerData,
+    StreamingType, Worker, WorkerData, WorkerId,
 };
 use serde_json::{Map, Value};
 use std::{
@@ -88,31 +88,37 @@ pub trait FunctionCallHelper: UseJobExecutor + McpNameConverter + Send + Sync {
         }
     }
 
+    /// A worker by its name, or by the `<worker>___<method>` form with the method.
     fn find_worker_by_name_with_mcp<'a>(
         &'a self,
         name: &'a str,
-    ) -> impl Future<Output = Result<Option<(WorkerData, Option<String>)>>> + Send + 'a {
+    ) -> impl Future<Output = Result<Option<(WorkerId, WorkerData, Option<String>)>>> + Send + 'a
+    {
+        fn registered(worker: Option<Worker>) -> Option<(WorkerId, WorkerData)> {
+            match worker? {
+                Worker {
+                    id: Some(id),
+                    data: Some(data),
+                } => Some((id, data)),
+                _ => None,
+            }
+        }
         async move {
-            match self.worker_app().find_by_name(name).await {
-                Ok(Some(worker)) => {
-                    tracing::debug!("found worker: {:?}", &worker);
-                    Ok(worker.data.map(|w| (w, None)))
-                }
-                Ok(None) => match Self::divide_names(name) {
-                    Some((server_name, tool_name)) => {
-                        tracing::debug!(
-                            "found calling to mcp server: {}:{}",
-                            &server_name,
-                            &tool_name
-                        );
-                        self.worker_app()
-                            .find_by_name(&server_name)
-                            .await
-                            .map(|res| res.and_then(|r| r.data.map(|d| (d, Some(tool_name)))))
-                    }
-                    None => Ok(None),
-                },
-                Err(e) => Err(e),
+            if let Some((id, data)) = registered(self.worker_app().find_by_name(name).await?) {
+                tracing::debug!("found worker: {:?}", &data.name);
+                Ok(Some((id, data, None)))
+            } else if let Some((server_name, tool_name)) = Self::divide_names(name) {
+                tracing::debug!(
+                    "found calling to mcp server: {}:{}",
+                    &server_name,
+                    &tool_name
+                );
+                Ok(
+                    registered(self.worker_app().find_by_name(&server_name).await?)
+                        .map(|(id, data)| (id, data, Some(tool_name))),
+                )
+            } else {
+                Ok(None)
             }
         }
     }
@@ -282,10 +288,10 @@ pub trait FunctionCallHelper: UseJobExecutor + McpNameConverter + Send + Sync {
                     // (using-aware, so non-run methods like create keep their own schema).
                     // Shared with enqueue_function_for_llm.
                     let arguments = crate::app::function::prepare_worker_call_arguments(
-                        Some(rdata.runner_type()),
+                        rdata.runner_type(),
                         using.as_deref(),
                         arguments,
-                    );
+                    )?;
                     tracing::debug!(
                         "job args (using: {:?}): {:#?}",
                         using,

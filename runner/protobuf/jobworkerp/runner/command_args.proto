@@ -3,6 +3,10 @@ syntax = "proto3";
 package jobworkerp.runner;
 
 // # shell command arguments
+// The command starts in a new session without a controlling terminal. Cancelling or timing
+// out the job stops every process of that session (SIGTERM, then SIGKILL after a grace
+// period); a command that finishes normally leaves the processes it started running.
+// Processes that leave the session themselves (setsid) are not stopped.
 message CommandArgs {
   // # shell command name or command with args (e.g. "echo 'hello world'").
   // # when args is empty, split by POSIX shell quoting rules. Quote paths with spaces.
@@ -19,6 +23,6 @@ message CommandArgs {
   // # working directory for the command
   string working_dir = 6;
   // # standard input passed to the command
-  // # when empty, the command inherits the worker process standard input.
+  // # when empty, the command reads /dev/null (it does not share the worker's standard input).
   string stdin = 7;
 }

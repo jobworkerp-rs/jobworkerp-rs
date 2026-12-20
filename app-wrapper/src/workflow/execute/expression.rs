@@ -18,6 +18,16 @@ pub trait UseExpression {
     {
         async move {
             let mut expression = ExpressionContext::new();
+            // Workflow variables win over task-scoped ones, and the built-in names
+            // are inserted last so that no variable (e.g. one set from caller
+            // input) can stand in for `$input`, `$workflow` and the like.
+            for (k, v) in task_context.context_variables.lock().await.iter() {
+                expression.insert(k.clone(), v.clone());
+            }
+            for (k, v) in workflow_context.context_variables.lock().await.iter() {
+                expression.insert(k.clone(), v.clone());
+            }
+
             expression.insert("input", task_context.input.clone());
             expression.insert("output", task_context.output.clone());
 
@@ -32,14 +42,7 @@ pub trait UseExpression {
             let task = task_context.clone();
             expression.insert_lazy("task", move || serde_json::to_value(task.to_descriptor()));
 
-            // Workflow variables are applied last so they win over task-scoped
-            // ones and the built-in names, as before.
-            for (k, v) in task_context.context_variables.lock().await.iter() {
-                expression.insert(k.clone(), v.clone());
-            }
-            for (k, v) in workflow_context.context_variables.lock().await.iter() {
-                expression.insert(k.clone(), v.clone());
-            }
+            expression.set_protected(workflow_context.settings_context_keys.clone());
             Ok(expression)
         }
     }
@@ -104,12 +107,9 @@ mod tests {
         task.add_context_value("both".into(), json!("task")).await;
         task.add_context_value("task_only".into(), json!(1)).await;
         wf.add_context_value("both".into(), json!("workflow")).await;
-        wf.add_context_value("input".into(), json!("shadowed"))
-            .await;
         let ctx = build(&wf, &task).await;
         assert_eq!(value(&ctx, "both"), json!("workflow"));
         assert_eq!(value(&ctx, "task_only"), json!(1));
-        assert_eq!(value(&ctx, "input"), json!("shadowed"));
 
         // Values are shared, not copied.
         let stored = wf
@@ -120,5 +120,34 @@ mod tests {
             .cloned()
             .unwrap();
         assert!(Arc::ptr_eq(&stored, &ctx.get("both").unwrap().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn built_in_names_win_over_context_variables() {
+        let mut wf = WorkflowContext::new_empty();
+        let mut task = TaskContext::new_empty();
+        task.set_input(Arc::new(json!({"task_in": 1})));
+        for name in ["input", "output", "context", "runtime", "workflow", "task"] {
+            task.add_context_value(name.into(), json!("task variable"))
+                .await;
+            wf.add_context_value(name.into(), json!("workflow variable"))
+                .await;
+        }
+        let ctx = build(&wf, &task).await;
+        assert_eq!(value(&ctx, "input"), json!({"task_in": 1}));
+        assert_eq!(value(&ctx, "output"), json!({"task_in": 1}));
+        assert_eq!(value(&ctx, "context"), serde_json::to_value(&wf).unwrap());
+        assert_eq!(
+            value(&ctx, "runtime"),
+            serde_json::to_value(wf.to_runtime_descriptor()).unwrap()
+        );
+        assert_eq!(
+            value(&ctx, "workflow"),
+            serde_json::to_value(wf.to_descriptor()).unwrap()
+        );
+        assert_eq!(
+            value(&ctx, "task"),
+            serde_json::to_value(task.to_descriptor()).unwrap()
+        );
     }
 }

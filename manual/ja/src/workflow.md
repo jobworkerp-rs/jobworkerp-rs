@@ -27,6 +27,7 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 - 内部的には`WorkerService/Create`をRunner=WORKFLOWで呼び出すヘルパーメソッドです。ワークフロー定義のバリデーションと`WorkerData`の構築を自動化しますが、作成されるWorkerは通常のWorkerと同じストレージに保存されます（特別な保存先はありません）。
 - `WorkerService/Create`で`runner_id`にWORKFLOW、`runner_settings`にワークフロー定義を設定して手動でWorkerを作成するのと同等です。
 - 作成されたワーカーは`run`メソッドで異なる入力で繰り返し実行可能
+- 設定でワークフローを固定したワーカー（`allow_workflow_source_override`が無効）では、不正なパラメータのエラーになります。ワーカーを作るには、設定にワークフローが無いワーカーか、ランナーの直接実行を使います
 
 ### ランナー設定（WorkflowRunnerSettings）
 
@@ -41,6 +42,8 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 
 > `workflow_url`と`workflow_data`は排他的です（`oneof workflow_source`）。ジョブ引数でワークフローソースを指定する場合、設定は省略可能です。
 
+`FunctionService.CreateWorker` / `UpsertWorker`でWORKFLOWワーカーを作る場合、`settings_json`のキーはsnake_caseとcamelCase（`workflowUrl`など）のどちらでも書けます。知らないキーや型の誤り（オブジェクトの`workflow_context`など）は、不正なパラメータのエラーになります。空文字列とnullの`workflow_url` / `workflow_data`は、未指定とみなします。
+
 ### ジョブ引数
 
 #### `run`メソッド用（WorkflowRunArgs）
@@ -50,15 +53,15 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 | `workflow_url` | string (oneof, 省略可) | URL/パスで指定するワークフローソース。設定にワークフローが無い場合は必須。設定にワークフローがある場合は、`allow_workflow_source_override`が有効でない限りエラーになる |
 | `workflow_data` | string (oneof, 省略可) | インライン定義で指定するワークフローソース。扱いは`workflow_url`と同じ |
 | `input` | string | ワークフローコンテキストへの入力（JSONまたはプレーン文字列） |
-| `workflow_context` | string (省略可) | 追加のコンテキスト情報（JSONオブジェクト）。ランナー設定側の`workflow_context`とマージされ、キーが重複した場合は設定側が優先される |
+| `workflow_context` | string (省略可) | 追加のコンテキスト情報（JSONオブジェクト）。ランナー設定側の`workflow_context`とマージされ、キーが重複した場合は設定側が優先される。設定でワークフローを固定したワーカーでは指定できない（[コンテキスト変数](#コンテキスト変数)を参照） |
 | `execution_id` | string (省略可) | ワークフロー実行インスタンスの一意識別子。[チェックポイントを保存する場合](#待機とチェックポイントからの再開)は指定が必要です（自動生成されません） |
-| `from_checkpoint` | Checkpoint (省略可) | 特定のチェックポイントから再開するためのデータ |
+| `from_checkpoint` | Checkpoint (省略可) | チェックポイントから再開する（[再開する](#再開する)を参照） |
 
 #### 実行時にワークフローを差し替える
 
-設定で`workflow_url`または`workflow_data`を指定したワーカーは、そのワークフローだけを実行します。ジョブ引数でも`workflow_url`または`workflow_data`を指定すると、ジョブは不正なパラメータのエラーで失敗し、リトライされません。ワーカーにジョブを投入できる者が、ワーカーの設定を使って任意のワークフローを実行できないようにするためです。
+設定で`workflow_url`または`workflow_data`を指定したワーカーは、そのワークフローだけを実行します。ジョブ引数でも`workflow_url`または`workflow_data`を指定すると、ジョブは不正なパラメータのエラーで失敗し、リトライされません。ワーカーにジョブを投入できる者が、ワーカーの設定を使って任意のワークフローを実行できないようにするためです。このようなワーカーでは、ジョブ引数の`workflow_context`も指定できません（[コンテキスト変数](#コンテキスト変数)を参照）。
 
-ジョブ引数でワークフローを差し替えたい場合は、設定の`allow_workflow_source_override`を`true`にします（キーは snake_case で書きます。それ以外の書き方は無視され、無効のままになります）。差し替えたワークフローにも、設定の`workflow_context`（`_secrets`を含む）が渡ります。ワーカーにジョブを投入できる全員が、そのコンテキストで任意のワークフローを実行してよい場合にだけ有効にしてください。LLM のツールやトリガーの自由入力など、信頼できない呼び出し元に公開するワーカーでは有効にしてはいけません。
+ジョブ引数でワークフローを差し替えたい場合は、設定の`allow_workflow_source_override`を`true`にします。差し替えたワークフローにも、設定の`workflow_context`（`_secrets`を含む）が渡ります。ワーカーにジョブを投入できる全員が、そのコンテキストで任意のワークフローを実行してよい場合にだけ有効にしてください。LLM のツールやトリガーの自由入力など、信頼できない呼び出し元に公開するワーカーでは有効にしてはいけません。
 
 この制限の対象は、設定でワークフローを指定したワーカーだけです。次の点にも注意してください。
 
@@ -107,6 +110,30 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 スキーマ検証に成功しても、その配置で待機と再開がサポートされるとは限りません。入れ子の `do` の末尾で待機した場合、再開位置はその外側にある次のタスクです。ワークフロー全体に後続タスクがなければ待機せず、`Completed` になります。
 
 チェックポイントを保存するには、ワークフロー定義で `checkpointing.enabled: true` とし、実行時に `execution_id` を指定してください。`execution_id` は自動生成されません。`Waiting` の結果にある `position` は再開位置を示しますが、チェックポイントが保存されたことまでは保証しません。再開には保存済みのチェックポイントが必要です。
+
+#### 再開する
+
+ジョブ引数の`from_checkpoint`で再開します。再開するときはジョブ引数の`input`を使わず、チェックポイントに保存した入力で続けます。
+
+| フィールド | 説明 |
+|---|---|
+| `position` | 再開位置。`Waiting`の結果の`position`を指定する |
+| `resume_output` (省略可) | 再開時の値。チェックポイントのタスクの出力になり、フローは次のタスクに進む。ワークフローからは`$user_input`で読める。`input`と同じく、JSONとして読めればその値、読めなければ文字列のまま使う（`123`を文字列として渡すには`"123"`と引用符を付ける） |
+| `data` (省略可) | チェックポイントの内容。指定すると、保存済みのチェックポイントの代わりに使う。この実行でだけ使い、保存はしない |
+
+`data`を指定しない場合は、`execution_id`で保存済みのチェックポイントを読みます。`execution_id`が無い、ワークフローのcheckpointingが無効、または指定した位置にチェックポイントが無い場合は、不正なパラメータのエラーになり、ワークフローは始まりません。
+
+再開のジョブを受けたワーカーから、保存済みのチェックポイントが読める必要があります。チェックポイントは、`checkpointing.storage: redis`でストレージがScalableのときだけRedisに保存し、それ以外はプロセスのメモリに保存します。ワーカーが複数のプロセスに分かれる構成では、`storage: redis`とScalableが必要です。
+
+設定でワークフローを固定したワーカー（`allow_workflow_source_override`が無効）には、次の制限があります。ジョブを投入できる者が、固定したワークフローの流れや状態を変えられないようにするためです。
+
+- `data`は指定できません。待機からの再開には`resume_output`を使います。
+- 再開できるのは、そのワーカーと同じ設定の実行が`then: wait`で保存したチェックポイントだけです。ほかのワーカーやランナーの直接実行が保存したもの、`checkpoint: true`のタスクが保存したもの、この制限が入る前の版で保存したものからは再開できません。
+- ワーカーの設定を更新すると、更新前から待機している実行は再開できなくなります。待機中の実行を終えてから設定を更新してください。この制限が入る版に上げるときも、上げる前から待機している実行は再開できないため、先に終えておいてください。
+
+逆に、固定したワーカーが保存したチェックポイントには、そのワーカーの設定の`workflow_context`が入っているため、ワークフローを固定していないワーカーやランナーの直接実行からは再開できません。
+
+`WorkflowRunArgs.Checkpoint`のスキーマに`resume_output`があるホストには、この制限と、固定したワーカーでのジョブ引数の`workflow_context`と`create`メソッドの拒否が入っています。呼び出し側は、これでホストを判別できます。
 
 ## ワークフロー例
 
@@ -388,11 +415,13 @@ $ ./target/release/jobworkerp-client worker create \
 
 ランナー設定の `workflow_context` とマージされます。両方に同じキーがある場合は設定側の値が使われます。
 
+設定でワークフローを固定したワーカー（`allow_workflow_source_override`が無効）では、ジョブ引数の`workflow_context`は不正なパラメータのエラーになり、ワークフローは始まりません（未指定と`{}`は受け付けます）。ジョブを投入できる者が、固定したワークフローが読む変数を変えられないようにするためです。
+
 ```shell
-# 実行時にコンテキスト変数を渡す
+# 実行時にコンテキスト変数を渡す（設定にワークフローを持たないワーカー、またはランナーの直接実行）
 $ ./target/release/jobworkerp-client job enqueue \
-    --worker "MyWorkflow" \
-    --args '{"input":"/home", "workflow_context":"{\"api_url\":\"https://api.example.com\",\"max_retries\":3}"}'
+    --worker "AnyWorkflow" \
+    --args '{"workflow_url":"./my-workflow.yaml", "input":"/home", "workflow_context":"{\"api_url\":\"https://api.example.com\",\"max_retries\":3}"}'
 ```
 
 #### 参照方法
@@ -418,6 +447,20 @@ do:
             command: "echo"
             args: ["$${API URL is {{ api_url }}}"]
 ```
+
+#### 同じ名前の変数の優先順位
+
+jq構文（`${}`）では、組み込みの名前（`$input`、`$output`、`$context`、`$runtime`、`$workflow`、`$task`）が、同じ名前のコンテキスト変数より優先されます。タスクの入力のキーは変数になりません（`.name` で読みます）。
+
+Liquidテンプレート構文（`$${}`）では、タスクの入力がJSONオブジェクトのとき、そのトップレベルのキーも変数として読めます。同じ名前があるときは、上にあるものが優先されます。
+
+1. 組み込みの名前（`input`、`output`、`context`、`runtime`、`workflow`、`task`、`secrets`）と、ランナー設定の`workflow_context`のキー
+2. タスクの入力のキー
+3. ジョブ引数の`workflow_context`のキーと、`set`や`export.as`で実行中に足した変数
+
+1の保護は名前で決まります。`set`や`export.as`でランナー設定の`workflow_context`と同じ名前の変数を上書きすると、上書きした値が入力のキーより優先されます。`run.workflow`で実行する子ワークフローでは、親から受け継いだコンテキストのキーは3になります。
+
+信頼しない入力を受けるワーカー（LLMのツールなど）では、安全に関わる値（宛先、権限、プロンプトの固定部分など）は、ランナー設定の`workflow_context`か、jqの式で読んでください。`set`した変数をLiquidで読んではいけません。入力のスキーマで`additionalProperties: false`にして、知らないキーを断る方法もあります。
 
 #### export.asによるコンテキスト変数の追加
 

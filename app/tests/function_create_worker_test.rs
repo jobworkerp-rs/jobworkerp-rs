@@ -694,13 +694,134 @@ fn test_create_workflow_worker_rejects_non_bool_override_flag() -> Result<()> {
         )
         .await
         .expect_err("a string flag must be rejected");
-        assert!(
-            matches!(
-                error.downcast_ref::<JobWorkerError>(),
-                Some(JobWorkerError::InvalidParameter(_))
-            ),
-            "expected InvalidParameter, got: {error:?}"
+        assert_invalid_parameter(&error);
+        Ok(())
+    })
+}
+
+fn assert_invalid_parameter(error: &anyhow::Error) {
+    assert!(
+        matches!(
+            error.downcast_ref::<JobWorkerError>(),
+            Some(JobWorkerError::InvalidParameter(_))
+        ),
+        "expected InvalidParameter, got: {error:?}"
+    );
+}
+
+#[test]
+fn test_create_workflow_worker_rejects_unknown_and_mistyped_settings() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let app = setup_test_app_module().await?;
+        let cases = [
+            serde_json::json!({ "workflow_data": OVERRIDE_TEST_WORKFLOW, "unknown_key": 1 }),
+            serde_json::json!({
+                "workflow_data": OVERRIDE_TEST_WORKFLOW,
+                "workflow_source": { "workflow_data": OVERRIDE_TEST_WORKFLOW }
+            }),
+            serde_json::json!({
+                "workflow_data": OVERRIDE_TEST_WORKFLOW,
+                "workflow_context": { "key": "value" }
+            }),
+            serde_json::json!({ "workflow_url": 123 }),
+        ];
+        for (i, settings_json) in cases.into_iter().enumerate() {
+            let error = create_workflow_worker_settings(
+                &app,
+                &format!("wf-invalid-settings-{i}"),
+                settings_json.clone(),
+            )
+            .await
+            .expect_err(&format!("settings must be rejected: {settings_json}"));
+            assert_invalid_parameter(&error);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn test_create_workflow_worker_accepts_camel_case_settings() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        use jobworkerp_runner::jobworkerp::runner::workflow_runner_settings::WorkflowSource;
+        let app = setup_test_app_module().await?;
+        let settings = create_workflow_worker_settings(
+            &app,
+            "wf-camel-case-data",
+            serde_json::json!({
+                "workflowData": OVERRIDE_TEST_WORKFLOW,
+                "workflowContext": r#"{"key":"value"}"#,
+                "allowWorkflowSourceOverride": true
+            }),
+        )
+        .await?;
+        assert!(matches!(
+            settings.workflow_source,
+            Some(WorkflowSource::WorkflowData(_))
+        ));
+        assert_eq!(
+            settings.workflow_context.as_deref(),
+            Some(r#"{"key":"value"}"#)
         );
+        assert!(settings.allow_workflow_source_override);
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workflow.json");
+        std::fs::write(&path, OVERRIDE_TEST_WORKFLOW)?;
+        let settings = create_workflow_worker_settings(
+            &app,
+            "wf-camel-case-url",
+            serde_json::json!({ "workflowUrl": path.to_str().unwrap() }),
+        )
+        .await?;
+        // A URL source is stored as a snapshot of the loaded workflow.
+        assert!(matches!(
+            settings.workflow_source,
+            Some(WorkflowSource::WorkflowData(_))
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn test_create_workflow_worker_treats_empty_or_null_source_as_unset() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let app = setup_test_app_module().await?;
+        for (i, settings_json) in [
+            serde_json::json!({ "workflow_url": "", "workflow_data": OVERRIDE_TEST_WORKFLOW }),
+            serde_json::json!({ "workflowUrl": null, "workflow_data": OVERRIDE_TEST_WORKFLOW }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            create_workflow_worker_settings(&app, &format!("wf-empty-url-{i}"), settings_json)
+                .await?;
+        }
+
+        let error = create_workflow_worker_settings(
+            &app,
+            "wf-empty-both",
+            serde_json::json!({ "workflow_url": "", "workflowData": "" }),
+        )
+        .await
+        .expect_err("a source is still required");
+        assert!(
+            error
+                .to_string()
+                .contains("workflow_url or workflow_data is required"),
+            "{error:?}"
+        );
+
+        let error = create_workflow_worker_settings(
+            &app,
+            "wf-camel-and-snake-both",
+            serde_json::json!({
+                "workflowUrl": "https://example.com/workflow.json",
+                "workflow_data": OVERRIDE_TEST_WORKFLOW
+            }),
+        )
+        .await
+        .expect_err("url and data are exclusive in either case style");
+        assert!(error.to_string().contains("not both"), "{error:?}");
         Ok(())
     })
 }

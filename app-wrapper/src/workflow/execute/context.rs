@@ -84,6 +84,20 @@ pub struct WorkflowContext {
     /// `serde(skip)` keeps them out of checkpoints and expression contexts.
     #[serde(skip)]
     pub log_secret_values: SecretValues,
+    /// Context variables that Liquid templates read even when the task input has
+    /// a same-named key: the keys of the worker settings' `workflow_context`,
+    /// which callers who enqueue jobs must not be able to replace.
+    #[serde(skip)]
+    pub settings_context_keys: Arc<std::collections::BTreeSet<String>>,
+    /// Recorded in the checkpoints this run saves (see
+    /// [`checkpoint::CheckPointContext::is_resumable_by`]).
+    #[serde(skip)]
+    pub checkpoint_owner: Option<Arc<str>>,
+    /// The checkpoint the run resumes from, chosen and checked before the run starts.
+    /// Never saved, so checkpoint data from a caller cannot replace another run's.
+    /// Dropped once the run reaches it.
+    #[serde(skip)]
+    pub start_checkpoint: Option<Arc<checkpoint::CheckPointContext>>,
 }
 
 /// Secret values to mask in logs. Its `Debug` prints only the count so that
@@ -317,7 +331,18 @@ impl WorkflowContext {
                 .map(secret::context_secret_values)
                 .unwrap_or_default()
                 .into(),
+            settings_context_keys: Default::default(),
+            checkpoint_owner: None,
+            start_checkpoint: None,
         }
+    }
+
+    /// Restores the checkpoint the run was started with and returns the state of its
+    /// task, or None when the run did not start from one.
+    pub fn restore_start_checkpoint(&mut self) -> Option<TaskContext> {
+        let checkpoint = self.start_checkpoint.clone()?;
+        self.restore_checkpoint(&checkpoint);
+        Some(TaskContext::new_from_cp(None, &checkpoint.task))
     }
 
     /// Resume from `checkpoint`: take its position, input and context, and
@@ -387,6 +412,9 @@ impl WorkflowContext {
             authentications: Arc::new(std::collections::HashMap::new()),
             declared_secrets: Arc::new(HashSet::new()),
             log_secret_values: SecretValues::default(),
+            settings_context_keys: Default::default(),
+            checkpoint_owner: None,
+            start_checkpoint: None,
         }
     }
 
