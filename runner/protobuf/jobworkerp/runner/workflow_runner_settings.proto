@@ -10,7 +10,9 @@ package jobworkerp.runner;
 message WorkflowRunnerSettings {
   // # Workflow Source (optional)
   // Workflow definition for 'run' method
-  // If not specified here, workflow_source must be provided in WorkflowRunArgs
+  // If not specified here, workflow_source must be provided in WorkflowRunArgs.
+  // If specified here, WorkflowRunArgs.workflow_source is rejected unless
+  // allow_workflow_source_override is true.
   oneof workflow_source {
     // # Workflow URL
     // Path or URL to the workflow definition file (JSON or YAML)
@@ -25,4 +27,16 @@ message WorkflowRunnerSettings {
   // If set, merged with WorkflowRunArgs.workflow_context at runtime (settings keys take precedence on conflict).
   // The `_secrets` key is reserved for secrets: tasks read them as `$_secrets`, and their values are masked in logs.
   optional string workflow_context = 3;
+
+  // # Allow Workflow Source Override (optional, default false)
+  // Whether WorkflowRunArgs.workflow_source may replace the workflow_source set here.
+  // - false (default): a job that sets workflow_source in its args fails with an
+  //   invalid parameter error, so callers can only run the workflow fixed here.
+  // - true: the args workflow runs instead of the one set here.
+  // workflow_context set here (including `_secrets`) is still merged into the
+  // replacing workflow, so enable this only when everyone who can enqueue jobs
+  // to this worker may run any workflow with this context. Never enable it for
+  // workers exposed to untrusted callers such as LLM tools or free-form triggers.
+  // Has no effect when workflow_source is not set here.
+  bool allow_workflow_source_override = 4;
 }

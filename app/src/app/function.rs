@@ -840,6 +840,16 @@ pub trait FunctionApp:
             .get("workflow_context")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let allow_workflow_source_override = match settings.get("allow_workflow_source_override") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(allow)) => *allow,
+            Some(other) => {
+                return Err(JobWorkerError::InvalidParameter(format!(
+                    "allow_workflow_source_override must be a boolean, got: {other}"
+                ))
+                .into());
+            }
+        };
 
         if workflow_url.is_some() && workflow_data.is_some() {
             return Err(JobWorkerError::InvalidParameter(
@@ -896,6 +906,7 @@ pub trait FunctionApp:
         let proto_settings = WorkflowRunnerSettings {
             workflow_source: Some(WorkflowSource::WorkflowData(workflow_json)),
             workflow_context,
+            allow_workflow_source_override,
         };
         let mut runner_settings_bytes = Vec::new();
         proto_settings.encode(&mut runner_settings_bytes)?;

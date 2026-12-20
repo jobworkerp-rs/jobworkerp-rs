@@ -105,6 +105,7 @@ fn workflow_settings() -> Vec<u8> {
     WorkflowRunnerSettings {
         workflow_source: Some(WorkflowSource::WorkflowData(CALL_HTTP_WORKFLOW.to_string())),
         workflow_context: None,
+        ..Default::default()
     }
     .encode_to_vec()
 }
@@ -148,6 +149,7 @@ do:
     WorkflowRunnerSettings {
         workflow_source: Some(WorkflowSource::WorkflowData(yaml)),
         workflow_context: None,
+        ..Default::default()
     }
     .encode_to_vec()
 }
@@ -178,6 +180,7 @@ do:
     WorkflowRunnerSettings {
         workflow_source: Some(WorkflowSource::WorkflowData(yaml)),
         workflow_context: None,
+        ..Default::default()
     }
     .encode_to_vec()
 }

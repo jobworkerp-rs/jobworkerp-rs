@@ -8,6 +8,7 @@ use app::module::test::create_hybrid_test_app;
 use app_wrapper::modules::AppWrapperModule;
 use app_wrapper::workflow::runner::unified::WorkflowUnifiedRunnerImpl;
 use infra_utils::infra::test::TEST_RUNTIME;
+use jobworkerp_base::error::JobWorkerError;
 use jobworkerp_runner::jobworkerp::runner::create_workflow_args::WorkflowSource as CreateWorkflowSource;
 use jobworkerp_runner::jobworkerp::runner::workflow_run_args::WorkflowSource as RunWorkflowSource;
 use jobworkerp_runner::jobworkerp::runner::workflow_runner_settings::WorkflowSource as SettingsWorkflowSource;
@@ -74,13 +75,11 @@ fn create_workflow_settings(workflow_json: &str) -> Vec<u8> {
 
 /// Create runner settings with workflow definition and optional context
 fn create_workflow_settings_with_context(workflow_json: &str, context: Option<&str>) -> Vec<u8> {
-    let settings = WorkflowRunnerSettings {
-        workflow_source: Some(SettingsWorkflowSource::WorkflowData(
-            workflow_json.to_string(),
-        )),
-        workflow_context: context.map(|s| s.to_string()),
-    };
-    settings.encode_to_vec()
+    runner_settings(
+        SettingsWorkflowSource::WorkflowData(workflow_json.to_string()),
+        context,
+        false,
+    )
 }
 
 #[test]
@@ -645,6 +644,255 @@ fn test_unified_runner_stream_reports_execution_failure_on_end() -> Result<()> {
             .expect("a workflow execution error must be reported on the End");
         assert_eq!(error.code, StreamErrorCode::ExecutionFailed as i32);
         assert_eq!(error.origin, "WORKFLOW");
+        Ok(())
+    })
+}
+
+// --- workflow_source override policy ---
+// These runs use only `set` tasks, so they need no child jobs or backend workers.
+
+fn set_workflow_json(name: &str, set: serde_json::Value) -> String {
+    serde_json::json!({
+        "document": {
+            "dsl": "1.0.0",
+            "namespace": "test",
+            "name": name,
+            "version": "1.0.0"
+        },
+        "do": [{ "emit": { "set": set } }]
+    })
+    .to_string()
+}
+
+fn runner_settings(
+    source: SettingsWorkflowSource,
+    context: Option<&str>,
+    allow_override: bool,
+) -> Vec<u8> {
+    WorkflowRunnerSettings {
+        workflow_source: Some(source),
+        workflow_context: context.map(str::to_string),
+        allow_workflow_source_override: allow_override,
+    }
+    .encode_to_vec()
+}
+
+fn settings_marker_workflow() -> SettingsWorkflowSource {
+    SettingsWorkflowSource::WorkflowData(set_workflow_json(
+        "settings-workflow",
+        serde_json::json!({ "ran": "settings" }),
+    ))
+}
+
+/// A runner whose settings fix `settings_marker_workflow()`.
+async fn runner_with_settings_workflow(allow_override: bool) -> Result<WorkflowUnifiedRunnerImpl> {
+    let mut runner = create_test_unified_runner().await?;
+    runner
+        .load(runner_settings(
+            settings_marker_workflow(),
+            None,
+            allow_override,
+        ))
+        .await?;
+    Ok(runner)
+}
+
+const ARGS_MARKER: &str = "args-workflow-marker";
+
+fn run_args(source: Option<RunWorkflowSource>) -> Vec<u8> {
+    WorkflowRunArgs {
+        workflow_source: source,
+        input: "{}".to_string(),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+fn marker_args() -> Vec<u8> {
+    run_args(Some(args_marker_source()))
+}
+
+fn args_marker_source() -> RunWorkflowSource {
+    RunWorkflowSource::WorkflowData(set_workflow_json(
+        "args-workflow",
+        serde_json::json!({ "ran": ARGS_MARKER }),
+    ))
+}
+
+fn workflow_output(bytes: &[u8]) -> Result<serde_json::Value> {
+    let result = WorkflowResult::decode(bytes)?;
+    assert_eq!(result.status, 0, "workflow did not complete: {result:?}");
+    Ok(serde_json::from_str(&result.output)?)
+}
+
+fn assert_invalid_parameter(error: &anyhow::Error) {
+    assert!(
+        matches!(
+            error.downcast_ref::<JobWorkerError>(),
+            Some(JobWorkerError::InvalidParameter(_))
+        ),
+        "expected InvalidParameter, got: {error:?}"
+    );
+}
+
+fn assert_override_rejected(error: &anyhow::Error) {
+    assert_invalid_parameter(error);
+    let message = error.to_string();
+    assert!(
+        message.contains("allow_workflow_source_override"),
+        "message should name the flag: {message}"
+    );
+    assert!(
+        !message.contains(ARGS_MARKER),
+        "message must not echo the args workflow: {message}"
+    );
+}
+
+#[test]
+fn missing_workflow_source_is_an_invalid_parameter() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut runner = create_test_unified_runner().await?;
+        runner.load(vec![]).await?;
+        let (result, _) = runner.run(&run_args(None), HashMap::new(), None).await;
+        assert_invalid_parameter(&result.expect_err("nothing to run"));
+        Ok(())
+    })
+}
+
+#[test]
+fn missing_workflow_source_is_an_invalid_parameter_before_the_stream_starts() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut runner = create_test_unified_runner().await?;
+        runner.load(vec![]).await?;
+        let result = runner
+            .run_stream(&run_args(None), HashMap::new(), Some("run"))
+            .await;
+        match result {
+            Ok(_) => panic!("nothing to stream"),
+            Err(error) => assert_invalid_parameter(&error),
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn settings_workflow_runs_when_args_have_no_source() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut runner = runner_with_settings_workflow(false).await?;
+        let (result, _) = runner.run(&run_args(None), HashMap::new(), None).await;
+        assert_eq!(workflow_output(&result?)?["ran"], "settings");
+        Ok(())
+    })
+}
+
+#[test]
+fn args_source_is_rejected_when_settings_fix_the_workflow() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut runner = runner_with_settings_workflow(false).await?;
+        let (result, _) = runner.run(&marker_args(), HashMap::new(), None).await;
+        assert_override_rejected(&result.expect_err("args workflow must not run"));
+        Ok(())
+    })
+}
+
+#[test]
+fn args_source_is_rejected_before_the_stream_starts() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut runner = runner_with_settings_workflow(false).await?;
+        let result = runner
+            .run_stream(&marker_args(), HashMap::new(), Some("run"))
+            .await;
+        match result {
+            Ok(_) => panic!("args workflow must not start streaming"),
+            Err(error) => assert_override_rejected(&error),
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn rejected_args_source_is_never_loaded() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut runner = runner_with_settings_workflow(false).await?;
+        // Loading either source would fail with a fetch or parse error, so getting
+        // InvalidParameter shows the decision comes before any loading.
+        for source in [
+            RunWorkflowSource::WorkflowUrl("http://127.0.0.1:1/unreachable.yaml".to_string()),
+            RunWorkflowSource::WorkflowData("do: [ {broken".to_string()),
+        ] {
+            let (result, _) = runner
+                .run(&run_args(Some(source)), HashMap::new(), None)
+                .await;
+            assert_override_rejected(&result.expect_err("args workflow must not run"));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn args_source_is_rejected_when_settings_use_a_workflow_url() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let path = std::env::temp_dir().join(format!(
+            "workflow-override-settings-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            set_workflow_json("settings-url-workflow", serde_json::json!({ "ran": "url" })),
+        )?;
+        let mut runner = create_test_unified_runner().await?;
+        let loaded = runner
+            .load(runner_settings(
+                SettingsWorkflowSource::WorkflowUrl(path.to_string_lossy().into_owned()),
+                None,
+                false,
+            ))
+            .await;
+        std::fs::remove_file(&path)?;
+        loaded?;
+        let (result, _) = runner.run(&marker_args(), HashMap::new(), None).await;
+        assert_override_rejected(&result.expect_err("args workflow must not run"));
+        Ok(())
+    })
+}
+
+#[test]
+fn args_source_replaces_settings_when_override_is_allowed() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut runner = runner_with_settings_workflow(true).await?;
+        let (result, _) = runner.run(&marker_args(), HashMap::new(), None).await;
+        assert_eq!(workflow_output(&result?)?["ran"], ARGS_MARKER);
+        Ok(())
+    })
+}
+
+#[test]
+fn allowed_override_still_merges_settings_context() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut runner = create_test_unified_runner().await?;
+        runner
+            .load(runner_settings(
+                settings_marker_workflow(),
+                Some(r#"{"a":"s","shared":"s"}"#),
+                true,
+            ))
+            .await?;
+        let args = WorkflowRunArgs {
+            workflow_source: Some(RunWorkflowSource::WorkflowData(set_workflow_json(
+                "context-probe",
+                serde_json::json!({ "a": "${$a}", "b": "${$b}", "shared": "${$shared}" }),
+            ))),
+            input: "{}".to_string(),
+            workflow_context: Some(r#"{"b":"a","shared":"a"}"#.to_string()),
+            ..Default::default()
+        };
+        let (result, _) = runner
+            .run(&args.encode_to_vec(), HashMap::new(), None)
+            .await;
+        let output = workflow_output(&result?)?;
+        assert_eq!(output["a"], "s");
+        assert_eq!(output["b"], "a");
+        assert_eq!(output["shared"], "s");
         Ok(())
     })
 }

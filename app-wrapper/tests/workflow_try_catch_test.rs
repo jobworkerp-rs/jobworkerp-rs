@@ -264,6 +264,7 @@ fn create_workflow_settings(workflow_json: &str) -> Vec<u8> {
             workflow_json.to_string(),
         )),
         workflow_context: None,
+        ..Default::default()
     };
     settings.encode_to_vec()
 }

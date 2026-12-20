@@ -87,8 +87,6 @@ struct RedisHitlWaitingInfo {
     #[serde(default)]
     pending_tool_calls: Vec<RedisPendingToolCallInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workflow_context: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     registered_worker_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_id: Option<String>,
@@ -108,7 +106,6 @@ impl From<&HitlWaitingInfo> for RedisHitlWaitingInfo {
                 .iter()
                 .map(RedisPendingToolCallInfo::from)
                 .collect(),
-            workflow_context: info.workflow_context.clone(),
             registered_worker_name: info.registered_worker_name.clone(),
             execution_id: info.execution_id.clone(),
             interrupts: info.interrupts.clone(),
@@ -128,7 +125,6 @@ impl From<RedisHitlWaitingInfo> for HitlWaitingInfo {
                 .into_iter()
                 .map(PendingToolCallInfo::from)
                 .collect(),
-            workflow_context: data.workflow_context,
             registered_worker_name: data.registered_worker_name,
             execution_id: data.execution_id,
             interrupts: data.interrupts,
@@ -734,21 +730,53 @@ mod tests {
     /// Backwards-compatibility test: legacy Redis payloads written before this
     /// field existed must still decode (with an empty set) thanks to
     /// `#[serde(default)]`.
-    #[test]
-    fn test_redis_session_data_decodes_legacy_payload_without_emitted_field() {
-        let legacy_json = r#"{
+    /// Decodes a stored session made of the minimal header plus `extra` fields.
+    fn decode_legacy_session(state: &str, extra: serde_json::Value) -> Session {
+        let mut stored = serde_json::json!({
             "session_id": "s",
             "run_id": "r",
             "thread_id": "t",
             "created_at": "2026-01-01T00:00:00Z",
             "last_event_id": 0,
-            "state": "active"
-        }"#;
+            "state": state,
+        });
+        if let (Some(stored), serde_json::Value::Object(extra)) = (stored.as_object_mut(), extra) {
+            stored.extend(extra);
+        }
         let decoded: RedisSessionData =
-            serde_json::from_str(legacy_json).expect("legacy payload should decode");
-        let restored = Session::from(decoded);
+            serde_json::from_value(stored).expect("legacy payload should decode");
+        Session::from(decoded)
+    }
+
+    #[test]
+    fn test_redis_session_data_decodes_legacy_payload_without_emitted_field() {
+        let restored = decode_legacy_session("active", serde_json::json!({}));
         assert!(restored.emitted_tool_call_ids.is_empty());
         assert!(restored.emitted_tool_call_end_ids.is_empty());
+    }
+
+    /// Sessions paused before the HITL info stopped keeping the workflow context still
+    /// decode; the old field is dropped instead of failing the resume.
+    #[test]
+    fn test_redis_session_data_decodes_legacy_hitl_workflow_context() {
+        let restored = decode_legacy_session(
+            "paused",
+            serde_json::json!({
+                "hitl_waiting_info": {
+                    "interrupt_id": "i",
+                    "tool_call_id": "call",
+                    "checkpoint_position": "/do/0/wait",
+                    "workflow_name": "wf",
+                    "workflow_context": {"_secrets": {"token": "x"}},
+                    "registered_worker_name": "worker"
+                }
+            }),
+        );
+        let info = restored
+            .hitl_waiting_info
+            .expect("HITL info should survive");
+        assert_eq!(info.workflow_name, "wf");
+        assert_eq!(info.registered_worker_name.as_deref(), Some("worker"));
     }
 
     // Integration tests require running Redis instance
@@ -967,17 +995,17 @@ mod tests {
                     fn_arguments: "{}".into(),
                 },
             ],
-            Some(serde_json::json!({"empty": [], "large": 18446744073709551615u64})),
             Some("registered".into()),
         );
         let first = info.interrupts[0].interrupt_id.clone();
         manager
             .set_paused_with_hitl_info(&session.session_id, info.clone())
             .await;
+        // Values a lossy JSON round trip would break: an empty array and a u64 beyond i64.
         let entry = ResumeBatchEntry {
             interrupt_id: first,
             status: crate::types::ResumeStatus::Resolved,
-            payload: None,
+            payload: Some(serde_json::json!({"empty": [], "large": 18446744073709551615u64})),
         };
         assert!(matches!(
             manager
@@ -992,26 +1020,15 @@ mod tests {
             ResumeBatchResult::Partial { .. }
         ));
         let stored = manager.get_session(&session.session_id).await.unwrap();
+        let stored_payload = stored.hitl_waiting_info.as_ref().unwrap().interrupts[0]
+            .payload
+            .as_ref()
+            .unwrap();
         assert_eq!(
-            stored
-                .hitl_waiting_info
-                .as_ref()
-                .unwrap()
-                .workflow_context
-                .as_ref()
-                .unwrap()["large"],
+            stored_payload["large"],
             serde_json::json!(18446744073709551615u64)
         );
-        assert_eq!(
-            stored
-                .hitl_waiting_info
-                .as_ref()
-                .unwrap()
-                .workflow_context
-                .as_ref()
-                .unwrap()["empty"],
-            serde_json::json!([])
-        );
+        assert_eq!(stored_payload["empty"], serde_json::json!([]));
         let final_entry = ResumeBatchEntry {
             interrupt_id: info.interrupts[1].interrupt_id.clone(),
             status: crate::types::ResumeStatus::Resolved,

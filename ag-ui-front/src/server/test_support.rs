@@ -338,6 +338,7 @@ pub async fn create_set_workflow_worker(
     let settings = WorkflowRunnerSettings {
         workflow_source: Some(WorkflowSource::WorkflowData(workflow.to_string())),
         workflow_context: None,
+        ..Default::default()
     };
     let worker = WorkerData {
         name: worker_name.to_string(),
@@ -409,6 +410,7 @@ pub async fn create_two_wait_worker_with_channel(
     let settings = WorkflowRunnerSettings {
         workflow_source: Some(WorkflowSource::WorkflowData(workflow.to_string())),
         workflow_context: Some(r#"{"trusted_marker":"server-config"}"#.to_string()),
+        ..Default::default()
     };
     let worker = WorkerData {
         name: worker_name.to_string(),

@@ -144,6 +144,7 @@ fn echo_grpc_workflow(host: &str, port: u16) -> Vec<u8> {
             host, port, "world", None,
         ))),
         workflow_context: None,
+        ..Default::default()
     }
     .encode_to_vec()
 }

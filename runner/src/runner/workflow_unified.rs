@@ -4,12 +4,13 @@
 //! via the `using` parameter.
 //!
 //! # Methods
-//! - `run`: Execute workflow with pre-configured or runtime-specified definition (default if not specified)
+//! - `run`: Execute workflow from the settings, or from the args when settings have none (default if not specified)
 //! - `create`: Create new workflow worker from definition
 //!
 //! # Settings
 //! Uses `WorkflowRunnerSettings` with optional `workflow_source`:
-//! - If workflow_source is specified in settings, 'run' method can use it without args override
+//! - If workflow_source is specified in settings, 'run' method runs it. Args that also set
+//!   workflow_source are rejected unless settings enable `allow_workflow_source_override`.
 //! - If workflow_source is not in settings, 'run' method args must include workflow_source
 //! - 'create' method always uses workflow_source from args (ignores settings)
 //!
@@ -111,7 +112,8 @@ impl RunnerSpec for WorkflowUnifiedRunnerSpecImpl {
                 )
                 .to_string(),
                 description: Some(
-                    "Execute workflow with pre-configured or runtime-specified definition"
+                    "Execute workflow from the worker settings, or from the args when the \
+                     settings have none"
                         .to_string(),
                 ),
                 output_type: StreamingOutputType::Both as i32,
@@ -263,6 +265,7 @@ mod tests {
         WorkflowRunnerSettings {
             workflow_source: Some(WorkflowSource::WorkflowData(data.to_string())),
             workflow_context: None,
+            ..Default::default()
         }
     }
 
@@ -294,6 +297,7 @@ mod tests {
         let settings = WorkflowRunnerSettings {
             workflow_source: None,
             workflow_context: None,
+            ..Default::default()
         };
         assert!(settings.schema().is_none());
     }

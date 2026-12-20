@@ -2,6 +2,8 @@ use anyhow::Result;
 use app::app::function::FunctionApp;
 use app::module::AppModule;
 use infra_utils::infra::test::TEST_RUNTIME;
+use jobworkerp_base::error::JobWorkerError;
+use jobworkerp_runner::jobworkerp::runner::WorkflowRunnerSettings;
 
 #[test]
 fn test_create_worker_from_command_runner() -> Result<()> {
@@ -605,6 +607,99 @@ fn test_create_workflow_worker_rejects_array_workflow_context() -> Result<()> {
             error_msg.contains("workflow_context must be a JSON object"),
             "Expected JSON object error, got: {}",
             error_msg
+        );
+        Ok(())
+    })
+}
+
+const OVERRIDE_TEST_WORKFLOW: &str = r#"{
+    "document": {"dsl": "1.0.0", "namespace": "test-ns", "name": "override-flag", "version": "1.0.0"},
+    "do": [{"step1": {"set": {"ok": true}}}]
+}"#;
+
+/// Create a WORKFLOW worker from `settings_json` and return its decoded settings, deleting
+/// the worker afterwards.
+async fn create_workflow_worker_settings(
+    app: &AppModule,
+    name: &str,
+    settings_json: serde_json::Value,
+) -> Result<WorkflowRunnerSettings> {
+    use prost::Message;
+    let (worker_id, _) = app
+        .function_app
+        .create_worker_from_runner(
+            Some("WORKFLOW".to_string()),
+            None,
+            name.to_string(),
+            None,
+            Some(settings_json.to_string()),
+            None,
+        )
+        .await?;
+    let worker = app
+        .worker_app
+        .find(&worker_id)
+        .await?
+        .expect("Worker should exist");
+    app.worker_app.delete(&worker_id).await?;
+    Ok(WorkflowRunnerSettings::decode(
+        worker.data.unwrap().runner_settings.as_slice(),
+    )?)
+}
+
+#[test]
+fn test_create_workflow_worker_keeps_override_flag() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let app = setup_test_app_module().await?;
+        let settings = create_workflow_worker_settings(
+            &app,
+            "wf-override-allowed",
+            serde_json::json!({
+                "workflow_data": OVERRIDE_TEST_WORKFLOW,
+                "allow_workflow_source_override": true
+            }),
+        )
+        .await?;
+        assert!(settings.allow_workflow_source_override);
+        Ok(())
+    })
+}
+
+#[test]
+fn test_create_workflow_worker_defaults_override_flag_to_false() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let app = setup_test_app_module().await?;
+        let settings = create_workflow_worker_settings(
+            &app,
+            "wf-override-default",
+            serde_json::json!({ "workflow_data": OVERRIDE_TEST_WORKFLOW }),
+        )
+        .await?;
+        assert!(!settings.allow_workflow_source_override);
+        Ok(())
+    })
+}
+
+#[test]
+fn test_create_workflow_worker_rejects_non_bool_override_flag() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let app = setup_test_app_module().await?;
+        let error = create_workflow_worker_settings(
+            &app,
+            "wf-override-invalid",
+            serde_json::json!({
+                "workflow_data": OVERRIDE_TEST_WORKFLOW,
+                "allow_workflow_source_override": "true"
+            }),
+        )
+        .await
+        .expect_err("a string flag must be rejected");
+        assert!(
+            matches!(
+                error.downcast_ref::<JobWorkerError>(),
+                Some(JobWorkerError::InvalidParameter(_))
+            ),
+            "expected InvalidParameter, got: {error:?}"
         );
         Ok(())
     })

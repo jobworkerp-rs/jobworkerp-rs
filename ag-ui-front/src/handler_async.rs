@@ -128,14 +128,10 @@ where
         let thread_id = ThreadId::new(input.thread_id.clone());
 
         // Resolve the server-owned worker before creating session state.
-        let (workflow, workflow_context, live_worker) =
-            self.parse_workflow_from_input(&input, worker_name).await?;
+        let (workflow, live_worker) = self.parse_workflow_from_input(&input, worker_name).await?;
         let workflow_name = workflow.document.name.to_string();
 
-        // Build WorkflowRunArgs
-        let hitl_workflow_context = workflow_context.clone();
-        let args =
-            self.build_workflow_run_args(&input, &workflow, run_id.as_str(), workflow_context)?;
+        let args = Self::build_workflow_run_args(&input, run_id.as_str());
         let args_bytes = args.encode_to_vec();
 
         let (job_id, result_handle) = crate::job_queue::enqueue_live_stream(
@@ -171,9 +167,7 @@ where
             .await
             .insert(run_id.to_string(), job_id);
 
-        // Capture HITL context before consuming workflow_context.
         let hitl_ctx = crate::handler::HitlStreamContext {
-            workflow_context: hitl_workflow_context,
             registered_worker_name: Some(worker_name.to_string()),
             execution_id: Some(run_id.to_string()),
             canonical_session_id: Some(session.session_id.clone()),
@@ -578,7 +572,7 @@ where
         let run_id_typed = session.run_id.clone();
         let run_id = session.run_id.as_str();
 
-        let args = self.build_resume_workflow_args(&hitl_info, checkpoint, user_input, run_id);
+        let args = Self::build_resume_workflow_args(&hitl_info, checkpoint, user_input, run_id);
         let args_bytes = args.encode_to_vec();
 
         let adapter = shared_adapter(run_id_typed.clone(), session.thread_id.clone());
@@ -653,7 +647,6 @@ where
             .insert(run_id.to_string(), job_id);
 
         let hitl_ctx = crate::handler::HitlStreamContext {
-            workflow_context: hitl_info.workflow_context.clone(),
             registered_worker_name: hitl_info.registered_worker_name.clone(),
             execution_id: hitl_info.execution_id.clone(),
             canonical_session_id: Some(canonical_session_id),
@@ -724,18 +717,15 @@ where
         ]))
     }
 
-    /// Parse workflow schema from input context.
-    /// Returns (workflow_schema, workflow_context, registered_worker_name) tuple.
-    /// `registered_worker_name` is `Some` when using `WorkflowDefinition` (registered worker).
+    /// Resolve the registered worker and the workflow fixed in its settings.
+    ///
+    /// The settings context is left out: the worker merges it itself, and keeping it here
+    /// would store it (including `_secrets`) in the HITL session.
     async fn parse_workflow_from_input(
         &self,
         _input: &RunAgentInput,
         workflow_name: &str,
-    ) -> Result<(
-        Arc<WorkflowSchema>,
-        Option<serde_json::Value>,
-        crate::job_queue::LiveStreamWorker,
-    )> {
+    ) -> Result<(Arc<WorkflowSchema>, crate::job_queue::LiveStreamWorker)> {
         let worker = self
             .app_module
             .worker_app
@@ -760,28 +750,22 @@ where
             },
         )?;
 
-        let (schema, settings_ctx) = crate::handler::decode_workflow_from_runner_settings(
+        let (schema, _settings_context) = crate::handler::decode_workflow_from_runner_settings(
             &worker.data().runner_settings,
             workflow_name,
             &self.app_module,
         )
         .await?;
-        Ok((schema, settings_ctx, worker))
+        Ok((schema, worker))
     }
 
     /// Build WorkflowRunArgs for initial execution.
-    fn build_workflow_run_args(
-        &self,
-        input: &RunAgentInput,
-        workflow: &WorkflowSchema,
-        run_id: &str,
-        workflow_context: Option<serde_json::Value>,
-    ) -> Result<WorkflowRunArgs> {
-        use jobworkerp_runner::jobworkerp::runner::workflow_run_args::WorkflowSource;
-
-        let workflow_json = serde_json::to_string(workflow)
-            .map_err(|e| AgUiError::InvalidInput(format!("Failed to serialize workflow: {}", e)))?;
-
+    ///
+    /// The args carry neither a workflow nor a context: the registered worker runs the
+    /// workflow fixed in its settings (it rejects args that replace it) and merges its own
+    /// settings context, so copying either into the args would only fail the run or store
+    /// the settings context (including `_secrets`) with the job.
+    fn build_workflow_run_args(input: &RunAgentInput, run_id: &str) -> WorkflowRunArgs {
         let input_json = serde_json::json!({
             "threadId": input.thread_id,
             "runId": input.run_id,
@@ -794,42 +778,17 @@ where
             "forwardedProps": input.forwarded_props,
         });
 
-        // Parse workflow_context: can be a JSON string or an object
-        // Convert to JSON string for protobuf field
-        let workflow_context_str = match workflow_context {
-            Some(serde_json::Value::String(s)) => {
-                // Already a string - use as-is (may be a JSON string that needs to stay as-is)
-                // But first try to parse it to validate it's valid JSON
-                match serde_json::from_str::<serde_json::Value>(&s) {
-                    Ok(_) => Some(s), // Valid JSON string, use as-is
-                    Err(e) => {
-                        tracing::warn!(
-                            "workflowContext string is not valid JSON: {}, wrapping in object",
-                            e
-                        );
-                        Some(serde_json::json!({ "raw": s }).to_string())
-                    }
-                }
-            }
-            Some(obj) => {
-                // Convert object/array/etc. to JSON string
-                Some(serde_json::to_string(&obj).unwrap_or_else(|_| "{}".to_string()))
-            }
-            None => None,
-        };
-
-        Ok(WorkflowRunArgs {
-            workflow_source: Some(WorkflowSource::WorkflowData(workflow_json)),
+        WorkflowRunArgs {
+            workflow_source: None,
             input: serde_json::to_string(&input_json).unwrap_or_else(|_| "{}".to_string()),
-            workflow_context: workflow_context_str,
+            workflow_context: None,
             execution_id: Some(run_id.to_string()),
             from_checkpoint: None,
-        })
+        }
     }
 
     /// Build WorkflowRunArgs for HITL resume.
     fn build_resume_workflow_args(
-        &self,
         hitl_info: &HitlWaitingInfo,
         checkpoint: CheckPointContext,
         user_input: serde_json::Value,
@@ -867,15 +826,11 @@ where
             }),
         };
 
-        let workflow_context = hitl_info
-            .workflow_context
-            .as_ref()
-            .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string()));
-
+        // The worker merges its own settings context, as for the initial run.
         WorkflowRunArgs {
             workflow_source: None,
             input: serde_json::to_string(checkpoint_input).unwrap_or_else(|_| "{}".to_string()),
-            workflow_context,
+            workflow_context: None,
             execution_id: Some(
                 hitl_info
                     .execution_id
@@ -989,7 +944,6 @@ where
                                     workflow_result.position.clone(),
                                     workflow_name.clone(),
                                     vec![], // Traditional HITL (HUMAN_INPUT)
-                                    hitl_ctx.workflow_context.clone(),
                                     hitl_ctx.registered_worker_name.clone(),
                                 );
                                 hitl_ctx.attach_execution_id(&mut hitl_info);
@@ -1262,4 +1216,71 @@ fn workflow_function_result_stream(
             Err(error) => yield Err(error),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app_wrapper::workflow::execute::checkpoint::{
+        TaskCheckPointContext, WorkflowCheckPointContext,
+    };
+    use app_wrapper::workflow::execute::context::WorkflowPosition;
+
+    type Handler = AsyncAgUiHandler<
+        crate::session::InMemorySessionManager,
+        crate::session::InMemoryEventStore,
+    >;
+
+    fn run_input() -> RunAgentInput {
+        serde_json::from_value(serde_json::json!({
+            "threadId": "thread-1",
+            "runId": "run-1",
+            "messages": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn run_args_leave_workflow_and_context_to_the_worker_settings() {
+        let args = Handler::build_workflow_run_args(&run_input(), "run-1");
+        assert_eq!(args.workflow_source, None);
+        assert_eq!(args.workflow_context, None);
+        assert_eq!(args.execution_id.as_deref(), Some("run-1"));
+        let input: serde_json::Value = serde_json::from_str(&args.input).unwrap();
+        assert_eq!(input["threadId"], "thread-1");
+    }
+
+    #[test]
+    fn resume_args_leave_workflow_and_context_to_the_worker_settings() {
+        let hitl_info = HitlWaitingInfo::new(
+            "call-1".to_string(),
+            "/do/0/s".to_string(),
+            "wf".to_string(),
+            vec![],
+            Some("worker".to_string()),
+        );
+        let checkpoint = CheckPointContext {
+            workflow: WorkflowCheckPointContext {
+                name: "wf".to_string(),
+                input: Arc::new(serde_json::json!({})),
+                context_variables: Arc::new(serde_json::Map::new()),
+            },
+            task: TaskCheckPointContext {
+                input: Arc::new(serde_json::json!({})),
+                output: Arc::new(serde_json::json!({})),
+                context_variables: Arc::new(serde_json::Map::new()),
+                flow_directive: "continue".to_string(),
+            },
+            position: WorkflowPosition::parse("/do/0/s").unwrap(),
+        };
+        let args = Handler::build_resume_workflow_args(
+            &hitl_info,
+            checkpoint,
+            serde_json::json!({"approved": true}),
+            "run-2",
+        );
+        assert_eq!(args.workflow_source, None);
+        assert_eq!(args.workflow_context, None);
+        assert!(args.from_checkpoint.is_some());
+    }
 }

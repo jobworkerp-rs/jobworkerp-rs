@@ -71,8 +71,6 @@ pub struct HitlWaitingInfo {
     /// List of pending tool calls that need client approval
     /// Empty for traditional HITL (HUMAN_INPUT), populated for LLM tool calls
     pub pending_tool_calls: Vec<PendingToolCallInfo>,
-    /// Merged workflow context (settings + client) preserved for HITL resume
-    pub workflow_context: Option<serde_json::Value>,
     /// Registered worker name if the workflow was started via a registered worker.
     /// None for inline workflows.
     pub registered_worker_name: Option<String>,
@@ -151,7 +149,6 @@ impl HitlWaitingInfo {
         checkpoint_position: String,
         workflow_name: String,
         pending_tool_calls: Vec<PendingToolCallInfo>,
-        workflow_context: Option<serde_json::Value>,
         registered_worker_name: Option<String>,
     ) -> Self {
         let interrupt_id = Self::new_interrupt_id();
@@ -184,14 +181,13 @@ impl HitlWaitingInfo {
             checkpoint_position,
             workflow_name,
             pending_tool_calls,
-            workflow_context,
             registered_worker_name,
             execution_id: None,
             interrupts,
         }
     }
 
-    /// Create a HitlWaitingInfo without workflow_context or registered_worker_name.
+    /// Create a HitlWaitingInfo without registered_worker_name.
     pub fn new_simple(
         tool_call_id: String,
         checkpoint_position: String,
@@ -203,7 +199,6 @@ impl HitlWaitingInfo {
             checkpoint_position,
             workflow_name,
             pending_tool_calls,
-            None,
             None,
         )
     }
@@ -1314,7 +1309,6 @@ mod tests {
                 fn_name: "COMMAND___run".to_string(),
                 fn_arguments: r#"{"command":"date"}"#.to_string(),
             }],
-            Some(serde_json::json!({"model": "gpt-4"})),
             Some("my_worker".to_string()),
         );
 
@@ -1499,13 +1493,11 @@ mod tests {
         );
 
         // Pause with HITL info.
-        let hitl = HitlWaitingInfo::new(
+        let hitl = HitlWaitingInfo::new_simple(
             "call_1".to_string(),
             "/0".to_string(),
             "wf".to_string(),
             vec![],
-            None,
-            None,
         );
         assert!(
             manager

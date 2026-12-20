@@ -4,12 +4,12 @@ package jobworkerp.runner;
 
 // # Workflow Run Arguments
 // Arguments for executing a workflow with the 'run' method
-// Note: workflow_source should be pre-configured in WorkflowRunnerSettings,
-//       or can be overridden here if needed
+// Note: workflow_source is normally pre-configured in WorkflowRunnerSettings.
 message WorkflowRunArgs {
-  // # Workflow Source (optional override)
-  // If workflow_source was not specified in settings, it must be provided here
-  // If specified in both settings and args, args takes precedence
+  // # Workflow Source (optional)
+  // If workflow_source was not specified in settings, it must be provided here.
+  // If settings specify workflow_source, setting it here fails the job unless
+  // WorkflowRunnerSettings.allow_workflow_source_override is true.
   oneof workflow_source {
     // # Workflow URL
     // Path or URL to the workflow definition file (JSON or YAML)

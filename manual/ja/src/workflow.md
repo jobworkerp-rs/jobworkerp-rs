@@ -15,7 +15,7 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 ワークフロー定義を実行します。(`using`が指定されない場合のデフォルトメソッドです)
 
 - ワークフローは`worker.runner_settings`に事前設定するか、ジョブ引数で実行時に指定可能
-- 両方指定された場合、ジョブ引数が設定より優先される
+- 設定でワークフローを固定した場合、ジョブ引数でもワークフローを指定するとエラーになる（[実行時にワークフローを差し替える](#実行時にワークフローを差し替える)を参照）
 - jq構文（`${}`）とLiquidテンプレート構文（`$${}`）の両方を使用した動的変数展開をサポート
 - リアルタイム監視のためのストリーミング実行をサポート
 - チェックポイントベースの再開をサポート
@@ -37,6 +37,7 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 | `workflow_url` | string (oneof) | ワークフロー定義ファイルへのパスまたはURL（JSON/YAML） |
 | `workflow_data` | string (oneof) | インラインのワークフロー定義（JSON/YAML文字列） |
 | `workflow_context` | string (省略可) | コンテキスト変数（JSONオブジェクト文字列）。実行時引数の`workflow_context`とマージされ、キーが重複した場合は設定側が優先される |
+| `allow_workflow_source_override` | bool (省略可、既定は`false`) | ジョブ引数で、この設定のワークフローを差し替えることを許可する。有効にする前に[実行時にワークフローを差し替える](#実行時にワークフローを差し替える)を読むこと |
 
 > `workflow_url`と`workflow_data`は排他的です（`oneof workflow_source`）。ジョブ引数でワークフローソースを指定する場合、設定は省略可能です。
 
@@ -46,12 +47,24 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 
 | フィールド | 型 | 説明 |
 |-----------|------|------|
-| `workflow_url` | string (oneof, 省略可) | URL/パスでワークフローソースを上書き |
-| `workflow_data` | string (oneof, 省略可) | インライン定義でワークフローソースを上書き |
+| `workflow_url` | string (oneof, 省略可) | URL/パスで指定するワークフローソース。設定にワークフローが無い場合は必須。設定にワークフローがある場合は、`allow_workflow_source_override`が有効でない限りエラーになる |
+| `workflow_data` | string (oneof, 省略可) | インライン定義で指定するワークフローソース。扱いは`workflow_url`と同じ |
 | `input` | string | ワークフローコンテキストへの入力（JSONまたはプレーン文字列） |
 | `workflow_context` | string (省略可) | 追加のコンテキスト情報（JSONオブジェクト）。ランナー設定側の`workflow_context`とマージされ、キーが重複した場合は設定側が優先される |
 | `execution_id` | string (省略可) | ワークフロー実行インスタンスの一意識別子。[チェックポイントを保存する場合](#待機とチェックポイントからの再開)は指定が必要です（自動生成されません） |
 | `from_checkpoint` | Checkpoint (省略可) | 特定のチェックポイントから再開するためのデータ |
+
+#### 実行時にワークフローを差し替える
+
+設定で`workflow_url`または`workflow_data`を指定したワーカーは、そのワークフローだけを実行します。ジョブ引数でも`workflow_url`または`workflow_data`を指定すると、ジョブは不正なパラメータのエラーで失敗し、リトライされません。ワーカーにジョブを投入できる者が、ワーカーの設定を使って任意のワークフローを実行できないようにするためです。
+
+ジョブ引数でワークフローを差し替えたい場合は、設定の`allow_workflow_source_override`を`true`にします（キーは snake_case で書きます。それ以外の書き方は無視され、無効のままになります）。差し替えたワークフローにも、設定の`workflow_context`（`_secrets`を含む）が渡ります。ワーカーにジョブを投入できる全員が、そのコンテキストで任意のワークフローを実行してよい場合にだけ有効にしてください。LLM のツールやトリガーの自由入力など、信頼できない呼び出し元に公開するワーカーでは有効にしてはいけません。
+
+この制限の対象は、設定でワークフローを指定したワーカーだけです。次の点にも注意してください。
+
+- WORKFLOW ランナーを直接使う場合（設定が空のワーカー、`run.workflow`、ランナーの直接実行）は、引数で渡した任意のワークフローを実行できます。
+- 設定にワークフローが無く`workflow_context`だけがあるワーカーは、ジョブ引数のワークフローにそのコンテキスト（`_secrets`を含む）を渡します。このようなワーカーに`_secrets`を置かないでください。
+- `run.workflow`は親のコンテキストをすべて子ワークフローに引き継ぎます。入力から`workflowData`を組み立てて`run.workflow`で実行するワークフローは、設定の`_secrets`をそのワークフローに渡します。
 
 #### `create`メソッド用（CreateWorkflowArgs）
 
@@ -189,9 +202,14 @@ $ ./target/release/jobworkerp-client job enqueue \
     --worker "MyWorkflow" \
     --args '{"input":"/home"}'
 
-# 実行時にワークフローを上書きして実行
+# 実行時にワークフローを差し替えて実行（許可したワーカーだけ。「実行時にワークフローを差し替える」を参照）
+$ ./target/release/jobworkerp-client worker create \
+    --name "MyOverridableWorkflow" \
+    --runner-name WORKFLOW \
+    --response-type DIRECT \
+    --settings '{"workflow_url":"./ls.yaml", "allow_workflow_source_override":true}'
 $ ./target/release/jobworkerp-client job enqueue \
-    --worker "MyWorkflow" \
+    --worker "MyOverridableWorkflow" \
     --args '{"workflow_url":"./another.yaml", "input":"/tmp"}'
 
 # 再利用可能なワークフローワーカーの作成（createメソッド）

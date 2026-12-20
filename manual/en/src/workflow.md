@@ -13,7 +13,7 @@ The `WORKFLOW` runner is a multi-method runner that provides workflow capabiliti
 Executes a workflow definition. This is the default method when `using` is not specified.
 
 - Workflow can be pre-configured in `worker.runner_settings` or specified at runtime via job arguments
-- When both are provided, job arguments take precedence over settings
+- When settings fix a workflow, job arguments that also specify one are rejected (see [Replacing the workflow at runtime](#replacing-the-workflow-at-runtime))
 - Supports dynamic variable expansion using both jq syntax (`${}`) and Liquid template syntax (`$${}`)
 - Supports streaming execution for real-time monitoring
 - Supports checkpoint-based resume
@@ -35,6 +35,7 @@ Settings configured in `worker.runner_settings` for the `run` method:
 | `workflow_url` | string (oneof) | Path or URL to the workflow definition file (JSON or YAML) |
 | `workflow_data` | string (oneof) | Inline workflow definition as JSON or YAML string |
 | `workflow_context` | string (optional) | Context variables (JSON object string). Merged with `workflow_context` in runtime args; settings keys take precedence on conflict |
+| `allow_workflow_source_override` | bool (optional, default `false`) | Lets job arguments replace the workflow set in these settings. See [Replacing the workflow at runtime](#replacing-the-workflow-at-runtime) before enabling it |
 
 > `workflow_url` and `workflow_data` are mutually exclusive (`oneof workflow_source`). Settings are optional when workflow source is provided in job arguments.
 
@@ -44,12 +45,24 @@ Settings configured in `worker.runner_settings` for the `run` method:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `workflow_url` | string (oneof, optional) | Override workflow source with URL/path |
-| `workflow_data` | string (oneof, optional) | Override workflow source with inline definition |
+| `workflow_url` | string (oneof, optional) | Workflow source as a URL/path. Required when the settings have no workflow; rejected when they have one, unless `allow_workflow_source_override` is enabled |
+| `workflow_data` | string (oneof, optional) | Workflow source as an inline definition. Same rules as `workflow_url` |
 | `input` | string | Input for the workflow context (JSON or plain string) |
 | `workflow_context` | string (optional) | Additional context information (JSON object). Merged with `workflow_context` in runner settings; settings keys take precedence on conflict |
 | `execution_id` | string (optional) | Unique identifier for the workflow execution instance. Required to [save checkpoints](#waiting-and-resuming-from-checkpoints); it is not generated automatically |
 | `from_checkpoint` | Checkpoint (optional) | Data for resuming from a specific checkpoint |
+
+#### Replacing the workflow at runtime
+
+A worker whose settings specify `workflow_url` or `workflow_data` runs only that workflow. A job whose arguments also specify `workflow_url` or `workflow_data` fails with an invalid parameter error and is not retried. This keeps anyone who can enqueue jobs to the worker from running arbitrary workflows with the worker's settings.
+
+To let job arguments replace the workflow, set `allow_workflow_source_override` to `true` in the settings (the key is snake_case; other spellings are ignored and leave it disabled). The replacing workflow still receives the `workflow_context` of the settings, including `_secrets`. Enable it only when everyone who can enqueue jobs to the worker may run any workflow with that context. Never enable it for workers exposed to untrusted callers, such as LLM tools or free-form trigger arguments.
+
+This check covers only workers whose settings specify a workflow. Keep these cases in mind as well:
+
+- A WORKFLOW runner used directly (a worker with empty settings, `run.workflow`, or direct runner execution) runs any workflow given in its arguments.
+- A worker with `workflow_context` but no workflow in its settings passes that context, including `_secrets`, to the workflow in the job arguments. Do not put `_secrets` in such workers.
+- `run.workflow` passes the whole parent context to the child workflow. A workflow that builds `workflowData` from its input and runs it with `run.workflow` hands the settings `_secrets` to that workflow.
 
 #### For `create` method (CreateWorkflowArgs)
 
@@ -187,9 +200,14 @@ $ ./target/release/jobworkerp-client job enqueue \
     --worker "MyWorkflow" \
     --args '{"input":"/home"}'
 
-# Execute workflow with runtime workflow override
+# Replace the workflow at runtime (only for workers that allow it; see "Replacing the workflow at runtime")
+$ ./target/release/jobworkerp-client worker create \
+    --name "MyOverridableWorkflow" \
+    --runner-name WORKFLOW \
+    --response-type DIRECT \
+    --settings '{"workflow_url":"./ls.yaml", "allow_workflow_source_override":true}'
 $ ./target/release/jobworkerp-client job enqueue \
-    --worker "MyWorkflow" \
+    --worker "MyOverridableWorkflow" \
     --args '{"workflow_url":"./another.yaml", "input":"/tmp"}'
 
 # Create a reusable workflow worker (create method)

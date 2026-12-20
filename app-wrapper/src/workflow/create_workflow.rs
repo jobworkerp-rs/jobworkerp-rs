@@ -186,6 +186,7 @@ impl CreateWorkflowRunnerImpl {
             let proto_settings = WorkflowRunnerSettings {
                 workflow_source: Some(WorkflowSource::WorkflowData(workflow_def.to_string())),
                 workflow_context,
+                allow_workflow_source_override: false,
             };
 
             let mut buf = Vec::new();

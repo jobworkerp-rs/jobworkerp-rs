@@ -5,7 +5,8 @@
 //!
 //! # Settings
 //! Uses `WorkflowRunnerSettings` with optional `workflow_source`:
-//! - If workflow_source is specified in settings, 'run' method can use it without args override
+//! - If workflow_source is specified in settings, 'run' method runs it. Args that also set
+//!   workflow_source are rejected unless settings enable `allow_workflow_source_override`.
 //! - If workflow_source is not in settings, 'run' method args must include workflow_source
 //! - 'create' method always uses workflow_source from args (ignores settings)
 
@@ -25,6 +26,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, pin_mut};
 use jobworkerp_base::APP_NAME;
 use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};
+use jobworkerp_base::error::JobWorkerError;
 use jobworkerp_runner::jobworkerp::runner::workflow_result::WorkflowStatus;
 use jobworkerp_runner::jobworkerp::runner::workflow_run_args::WorkflowSource as ArgsWorkflowSource;
 use jobworkerp_runner::jobworkerp::runner::workflow_runner_settings::WorkflowSource as SettingsWorkflowSource;
@@ -52,8 +54,10 @@ use std::sync::Arc;
 pub struct WorkflowUnifiedRunnerImpl {
     app_wrapper_module: Arc<AppWrapperModule>,
     app_module: Arc<AppModule>,
-    /// Workflow from settings (optional, used by 'run' method if args don't specify workflow_source)
+    /// Workflow from settings (optional). When set, 'run' executes it and args may replace it
+    /// only if `allow_workflow_source_override` is true.
     settings_workflow: Option<Arc<WorkflowSchema>>,
+    allow_workflow_source_override: bool,
     /// Workflow context from settings (optional, pre-parsed in load()). Merged with args.workflow_context (settings keys take precedence).
     settings_workflow_context: Option<Arc<serde_json::Value>>,
     /// Create runner for 'create' method
@@ -97,6 +101,32 @@ fn merge_workflow_contexts(
     }
 }
 
+/// Which workflow definition a 'run' job executes.
+#[derive(Debug, PartialEq, Eq)]
+enum WorkflowSourceChoice<S, A> {
+    Settings(S),
+    Args(A),
+    Rejected,
+    Missing,
+}
+
+/// A workflow fixed in settings may be replaced by the args only when the settings
+/// allow it, so that callers who can enqueue jobs cannot run arbitrary workflows with
+/// the worker's context (including `_secrets`).
+fn select_workflow_source<S, A>(
+    settings: Option<S>,
+    args: Option<A>,
+    allow_override: bool,
+) -> WorkflowSourceChoice<S, A> {
+    match (settings, args) {
+        (Some(_), Some(args)) if allow_override => WorkflowSourceChoice::Args(args),
+        (Some(_), Some(_)) => WorkflowSourceChoice::Rejected,
+        (Some(settings), None) => WorkflowSourceChoice::Settings(settings),
+        (None, Some(args)) => WorkflowSourceChoice::Args(args),
+        (None, None) => WorkflowSourceChoice::Missing,
+    }
+}
+
 impl WorkflowUnifiedRunnerImpl {
     pub fn new(
         app_wrapper_module: Arc<AppWrapperModule>,
@@ -106,6 +136,7 @@ impl WorkflowUnifiedRunnerImpl {
             app_wrapper_module,
             app_module: app_module.clone(),
             settings_workflow: None,
+            allow_workflow_source_override: false,
             settings_workflow_context: None,
             create_runner: CreateWorkflowRunnerImpl::new(app_module)?,
             spec: WorkflowUnifiedRunnerSpecImpl::new(),
@@ -123,6 +154,7 @@ impl WorkflowUnifiedRunnerImpl {
             app_wrapper_module,
             app_module: app_module.clone(),
             settings_workflow: None,
+            allow_workflow_source_override: false,
             settings_workflow_context: None,
             create_runner: CreateWorkflowRunnerImpl::new_with_cancel_monitoring(
                 app_module,
@@ -250,26 +282,38 @@ impl WorkflowUnifiedRunnerImpl {
         }
     }
 
-    /// Resolve workflow: args workflow_source takes precedence over settings
+    /// Resolve the workflow to run (see `select_workflow_source`).
     /// Uses WorkflowLoader for proper URL/file loading
     async fn resolve_workflow(
         &self,
         args_source: Option<&ArgsWorkflowSource>,
     ) -> Result<Arc<WorkflowSchema>> {
-        // Args workflow_source takes precedence
-        if let Some(source) = args_source {
-            let workflow = self
-                .app_module
-                .workflow_loader
-                .load_workflow_source(source)
-                .await?;
-            return Ok(Arc::new(workflow));
+        // Decide before loading so that a rejected URL is never fetched.
+        match select_workflow_source(
+            self.settings_workflow.as_ref(),
+            args_source,
+            self.allow_workflow_source_override,
+        ) {
+            WorkflowSourceChoice::Args(source) => {
+                let workflow = self
+                    .app_module
+                    .workflow_loader
+                    .load_workflow_source(source)
+                    .await?;
+                Ok(Arc::new(workflow))
+            }
+            WorkflowSourceChoice::Settings(workflow) => Ok(workflow.clone()),
+            WorkflowSourceChoice::Rejected => Err(JobWorkerError::InvalidParameter(
+                "workflow_source in args is not allowed: this worker's settings fix the workflow \
+                 (set allow_workflow_source_override in the worker settings to allow it)"
+                    .to_string(),
+            )
+            .into()),
+            WorkflowSourceChoice::Missing => Err(JobWorkerError::InvalidParameter(
+                "No workflow_source specified in settings or args".to_string(),
+            )
+            .into()),
         }
-
-        // Fall back to settings workflow
-        self.settings_workflow
-            .clone()
-            .ok_or_else(|| anyhow!("No workflow_source specified in settings or args"))
     }
 
     /// Resolve workflow context: merges settings and args contexts (settings keys take precedence)
@@ -308,7 +352,6 @@ impl WorkflowUnifiedRunnerImpl {
             }
         }
 
-        // Resolve workflow (args takes precedence over settings)
         let workflow = self.resolve_workflow(args.workflow_source.as_ref()).await?;
         tracing::debug!("Workflow resolved: {:#?}", &workflow);
 
@@ -462,7 +505,6 @@ impl WorkflowUnifiedRunnerImpl {
             }
         }
 
-        // Resolve workflow (args takes precedence over settings)
         let workflow = self.resolve_workflow(args.workflow_source.as_ref()).await?;
 
         let input_json = serde_json::from_str(&args.input)
@@ -735,6 +777,7 @@ impl RunnerTrait for WorkflowUnifiedRunnerImpl {
         if !settings.is_empty() {
             let parsed_settings =
                 ProstMessageCodec::deserialize_message::<WorkflowRunnerSettings>(&settings)?;
+            self.allow_workflow_source_override = parsed_settings.allow_workflow_source_override;
             // If workflow_source is specified in settings, parse and store it
             if let Some(source) = parsed_settings.workflow_source {
                 let args_source = Self::convert_settings_source(&source);
@@ -881,6 +924,52 @@ mod tests {
             WorkflowUnifiedRunnerImpl::workflow_result_from_context(&context, "{}".into());
         assert_eq!(completed.position, "/ROOT/do/1/wait_task");
         assert_eq!(completed.error_message, None);
+    }
+
+    #[test]
+    fn select_workflow_source_uses_settings_when_args_have_none() {
+        for allow in [false, true] {
+            assert_eq!(
+                select_workflow_source(Some("settings"), None::<&str>, allow),
+                WorkflowSourceChoice::Settings("settings")
+            );
+        }
+    }
+
+    #[test]
+    fn select_workflow_source_rejects_args_replacing_settings_by_default() {
+        assert_eq!(
+            select_workflow_source(Some("settings"), Some("args"), false),
+            WorkflowSourceChoice::Rejected
+        );
+    }
+
+    #[test]
+    fn select_workflow_source_lets_args_replace_settings_when_allowed() {
+        assert_eq!(
+            select_workflow_source(Some("settings"), Some("args"), true),
+            WorkflowSourceChoice::Args("args")
+        );
+    }
+
+    #[test]
+    fn select_workflow_source_uses_args_when_settings_have_none() {
+        for allow in [false, true] {
+            assert_eq!(
+                select_workflow_source(None::<&str>, Some("args"), allow),
+                WorkflowSourceChoice::Args("args")
+            );
+        }
+    }
+
+    #[test]
+    fn select_workflow_source_reports_missing_when_neither_has_one() {
+        for allow in [false, true] {
+            assert_eq!(
+                select_workflow_source(None::<&str>, None::<&str>, allow),
+                WorkflowSourceChoice::Missing
+            );
+        }
     }
 
     #[test]

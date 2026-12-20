@@ -243,9 +243,7 @@ where
                 .await;
         }
 
-        // Capture HITL context before passing workflow_context to init
         let hitl_ctx = HitlStreamContext {
-            workflow_context: workflow_context.clone(),
             registered_worker_name: registered_worker_name.clone(),
             execution_id: Some(run_id.to_string()),
             canonical_session_id: Some(session.session_id.clone()),
@@ -310,11 +308,9 @@ where
             &self.app_module,
         )
         .await?;
-        let workflow_context = hitl_info
-            .workflow_context
-            .clone()
-            .or(settings_workflow_context)
-            .unwrap_or_else(|| serde_json::json!({}));
+        // The worker settings are the only source of the context. Restoring the checkpoint
+        // still replaces the context variables with the ones saved when the run paused.
+        let workflow_context = settings_workflow_context.unwrap_or_else(|| serde_json::json!({}));
 
         Ok(PreparedCheckpointResume {
             execution_id,
@@ -801,7 +797,6 @@ where
             ..checkpoint
         };
         let schema = prepared.schema;
-        let context_value = prepared.workflow_context;
 
         // 6. Create adapter for event conversion
         let adapter = shared_adapter(run_id_typed.clone(), session.thread_id.clone());
@@ -813,7 +808,7 @@ where
             schema,
             modified_checkpoint.workflow.input.clone(),
             Some(execution_id.clone()),
-            Arc::new(context_value.clone()),
+            Arc::new(prepared.workflow_context),
             Arc::new(HashMap::new()),
             Some(modified_checkpoint),
         )
@@ -841,7 +836,6 @@ where
         let workflow_name_for_stream = hitl_info.workflow_name.clone();
 
         let hitl_ctx = HitlStreamContext {
-            workflow_context: Some(context_value),
             registered_worker_name: hitl_info.registered_worker_name.clone(),
             execution_id: hitl_info.execution_id.clone(),
             canonical_session_id: Some(canonical_session_id),
@@ -1681,7 +1675,6 @@ where
                                         current_position.clone(),
                                         workflow_name.clone(),
                                         pending_tool_calls.clone(),
-                                        hitl_ctx.workflow_context.clone(),
                                         hitl_ctx.registered_worker_name.clone(),
                                     );
                                     hitl_ctx.attach_execution_id(&mut hitl_info);
@@ -2048,7 +2041,6 @@ where
                     checkpoint_position,
                     workflow_name.clone(),
                     vec![],
-                    hitl_ctx.workflow_context.clone(),
                     hitl_ctx.registered_worker_name.clone(),
                 );
                 hitl_ctx.attach_execution_id(&mut hitl_info);
@@ -2336,7 +2328,6 @@ pub(crate) async fn decode_workflow_from_runner_settings(
 /// HITL-related context carried through the event stream for pause/resume.
 #[derive(Debug, Clone)]
 pub(crate) struct HitlStreamContext {
-    pub workflow_context: Option<serde_json::Value>,
     pub registered_worker_name: Option<String>,
     pub execution_id: Option<String>,
     pub canonical_session_id: Option<String>,
@@ -2529,7 +2520,6 @@ mod tests {
             vec![],
         );
         let first_context = HitlStreamContext {
-            workflow_context: None,
             registered_worker_name: Some("registered-worker".into()),
             execution_id: Some("original-execution".into()),
             canonical_session_id: Some("canonical-session".into()),
@@ -2543,7 +2533,6 @@ mod tests {
             vec![],
         );
         let resumed_context = HitlStreamContext {
-            workflow_context: first_wait.workflow_context.clone(),
             registered_worker_name: first_wait.registered_worker_name.clone(),
             execution_id: first_wait.execution_id.clone(),
             canonical_session_id: Some("canonical-session".into()),

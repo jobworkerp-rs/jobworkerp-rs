@@ -396,6 +396,7 @@ mod tests {
                 ),
             ),
             workflow_context: None,
+            ..Default::default()
         };
         WorkerData {
             name: name.to_string(),

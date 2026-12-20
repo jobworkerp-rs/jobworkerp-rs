@@ -95,6 +95,7 @@ pub(super) async fn run_with_worker(workflow: String) -> Result<WorkflowResult> 
     let settings = WorkflowRunnerSettings {
         workflow_source: Some(WorkflowSource::WorkflowData(workflow)),
         workflow_context: None,
+        ..Default::default()
     };
     runner.load(settings.encode_to_vec()).await?;
     let args = WorkflowRunArgs {

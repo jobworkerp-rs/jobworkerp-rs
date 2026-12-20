@@ -129,6 +129,7 @@ fn parent_runner_settings(child_workflow_json: &str) -> Vec<u8> {
             child_workflow_json,
         ))),
         workflow_context: None,
+        ..Default::default()
     }
     .encode_to_vec()
 }
