@@ -74,6 +74,12 @@ pub(crate) fn stream_timeout(
     Ok(Some(Duration::from_millis(timeout_ms)))
 }
 
+/// Checks a worker's default limit on create and update. Loading keeps accepting
+/// zero, which `run` ignores, so that workers saved with it keep running.
+pub(crate) fn check_default_stream_timeout(default_ms: Option<u64>) -> Result<()> {
+    stream_timeout(None, default_ms).map(|_| ())
+}
+
 /// Asserts that `result` failed with InvalidParameter.
 #[cfg(test)]
 pub(crate) fn assert_invalid(result: Result<impl std::fmt::Debug>) {

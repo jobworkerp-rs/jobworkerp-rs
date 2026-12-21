@@ -58,9 +58,10 @@ pub struct WorkflowContext {
     /// Checkpoint to resume from: tasks before it are skipped during recovery.
     #[serde(skip)]
     pub checkpoint_position: Option<WorkflowPosition>,
-    /// Where a waiting workflow resumes, i.e. the key its checkpoint is saved
-    /// under. Kept apart from `checkpoint_position` so recovery never mistakes
-    /// this run's own pause point for a position to skip to.
+    /// Where a waiting workflow resumes: the task that waited, which its
+    /// checkpoint is saved under. Kept apart from `checkpoint_position` so
+    /// recovery never mistakes this run's own pause point for a position to
+    /// skip to.
     #[serde(skip)]
     pub resume_position: Option<WorkflowPosition>,
     #[serde(skip)]
@@ -338,11 +339,16 @@ impl WorkflowContext {
     }
 
     /// Restores the checkpoint the run was started with and returns the state of its
-    /// task, or None when the run did not start from one.
-    pub fn restore_start_checkpoint(&mut self) -> Option<TaskContext> {
+    /// task with whether that task already completed (see
+    /// [`checkpoint::CheckPointContext::completed`]), or None when the run did not
+    /// start from one.
+    pub fn restore_start_checkpoint(&mut self) -> Option<(TaskContext, bool)> {
         let checkpoint = self.start_checkpoint.clone()?;
         self.restore_checkpoint(&checkpoint);
-        Some(TaskContext::new_from_cp(None, &checkpoint.task))
+        Some((
+            TaskContext::new_from_cp(None, &checkpoint.task),
+            checkpoint.completed,
+        ))
     }
 
     /// Resume from `checkpoint`: take its position, input and context, and

@@ -79,6 +79,140 @@ pub async fn find_temp_entry_by_job(
         .find(|e| e.record.job_id == Some(job_id)))
 }
 
+/// Checks shared by every `WorkerApp`: settings a built-in runner would reject
+/// fail on create, update and temp worker creation, and nothing is saved.
+#[cfg(test)]
+pub(crate) async fn assert_invalid_builtin_settings_are_rejected(
+    app: &dyn WorkerApp,
+) -> Result<()> {
+    use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};
+    use jobworkerp_base::error::JobWorkerError;
+    use jobworkerp_runner::jobworkerp::runner::EnvOptions;
+    use jobworkerp_runner::jobworkerp::runner::{
+        CommandRunnerSettings, DockerRunnerSettings, PythonCommandRunnerSettings,
+    };
+    use proto::jobworkerp::data::{RunnerId, RunnerType};
+
+    fn assert_invalid<T: std::fmt::Debug>(result: Result<T>, case: &str) {
+        let error = result.expect_err(case);
+        assert!(
+            matches!(
+                error.downcast_ref::<JobWorkerError>(),
+                Some(JobWorkerError::InvalidParameter(_))
+            ),
+            "{case}: {error:#}"
+        );
+    }
+    let command = |env_options: EnvOptions, default_stream_timeout_ms: Option<u64>| {
+        ProstMessageCodec::serialize_message(&CommandRunnerSettings {
+            env_options: Some(env_options),
+            default_stream_timeout_ms,
+        })
+        .unwrap()
+    };
+    let worker = |name: &str, runner_type: RunnerType, runner_settings: Vec<u8>| WorkerData {
+        name: name.to_string(),
+        runner_id: Some(RunnerId {
+            value: runner_type as i64,
+        }),
+        runner_settings,
+        ..Default::default()
+    };
+    let inherit = |pattern: &str| EnvOptions {
+        inherit_names: vec![pattern.to_string()],
+        ..Default::default()
+    };
+
+    // The rules themselves are tested with the runner; these cases show each
+    // kind of check is applied on every path that saves settings.
+    let invalid = [
+        (
+            "env options",
+            RunnerType::Command,
+            command(inherit("*"), None),
+        ),
+        (
+            "command zero timeout",
+            RunnerType::Command,
+            command(EnvOptions::default(), Some(0)),
+        ),
+        (
+            "python env options",
+            RunnerType::PythonCommand,
+            ProstMessageCodec::serialize_message(&PythonCommandRunnerSettings {
+                python_version: "3.12".to_string(),
+                env_options: Some(inherit("*")),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+        (
+            "docker zero timeout",
+            RunnerType::Docker,
+            ProstMessageCodec::serialize_message(&DockerRunnerSettings {
+                default_stream_timeout_ms: Some(0),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    ];
+    for (case, runner_type, settings) in invalid {
+        let name = format!("invalid_settings_{}", case.replace(' ', "_"));
+        let data = worker(&name, runner_type, settings);
+        assert_invalid(app.create(&data).await, case);
+        assert!(
+            app.find_by_name(&name).await?.is_none(),
+            "{case}: not saved"
+        );
+        assert_invalid(app.upsert_by_name(&data).await, case);
+        let job = TempWorkerJob {
+            job_id: proto::jobworkerp::data::JobId { value: 9_300_001 },
+            timeout: 1_000,
+            streaming: false,
+        };
+        assert_invalid(app.create_temp(data, job).await, case);
+    }
+
+    let valid = command(inherit("CARGO_*"), Some(1_000));
+    let id = app
+        .create(&worker(
+            "valid_command_settings",
+            RunnerType::Command,
+            valid.clone(),
+        ))
+        .await?;
+    assert_invalid(
+        app.update(
+            &id,
+            &Some(worker(
+                "valid_command_settings",
+                RunnerType::Command,
+                command(inherit("*"), None),
+            )),
+        )
+        .await,
+        "update",
+    );
+    let saved = app
+        .find(&id)
+        .await?
+        .and_then(|w| w.data)
+        .expect("worker is saved");
+    assert_eq!(
+        saved.runner_settings, valid,
+        "update must not change the worker"
+    );
+
+    for (name, runner_type, settings) in [
+        ("empty_command_settings", RunnerType::Command, vec![]),
+        ("empty_docker_settings", RunnerType::Docker, vec![]),
+        ("unchecked_runner_settings", RunnerType::HttpRequest, vec![]),
+    ] {
+        app.create(&worker(name, runner_type, settings)).await?;
+    }
+    Ok(())
+}
+
 /// Checks shared by the temp worker tests of every `WorkerApp`.
 #[cfg(test)]
 pub(crate) async fn assert_temp_worker_is_recorded_with_its_job(

@@ -249,12 +249,13 @@ impl TaskExecutor {
         )
     }
 
-    /// The state the checkpointed task resumes with. Checkpointing needs an execution
-    /// id and a repository; without them the run does not resume.
+    /// The state the checkpointed task resumes with, and whether that task already
+    /// completed. Checkpointing needs an execution id and a repository; without them
+    /// the run does not resume.
     async fn load_checkpoint(
         &self,
         execution_id: &Option<Arc<ExecutionId>>,
-    ) -> Option<TaskContext> {
+    ) -> Option<(TaskContext, bool)> {
         if execution_id.is_none() || self.checkpoint_repository.is_none() {
             return None;
         }
@@ -307,6 +308,42 @@ impl TaskExecutor {
         }
     }
 
+    /// Completes a task that completed before the run waited, with its saved output
+    /// (or the resume value), so the flow goes on after it as if the run had not
+    /// waited. Its output transformation and export were applied before the wait.
+    async fn resume_completed_task(
+        task_name: &str,
+        task: Arc<Task>,
+        mut task_context: TaskContext,
+        parent_scope: Option<Arc<ChildJobScope>>,
+    ) -> futures::stream::BoxStream<'static, Result<WorkflowStreamEvent, Box<workflow::Error>>>
+    {
+        let pos_str = task_context.position.read().await.as_json_pointer();
+        task_context.definition = Some(task);
+        task_context.child_job_scope = parent_scope;
+        task_context.flow_directive = Then::Continue;
+        task_context.remove_position().await; // remove task_name
+        Self::completed_without_running("resume", task_name, &pos_str, task_context)
+    }
+
+    /// A stream with only the completed event of a task that does not run.
+    fn completed_without_running(
+        task_type: &str,
+        task_name: &str,
+        position: &str,
+        mut task_context: TaskContext,
+    ) -> futures::stream::BoxStream<'static, Result<WorkflowStreamEvent, Box<workflow::Error>>>
+    {
+        task_context.set_completed_at();
+        let event = WorkflowStreamEvent::task_completed_with_position(
+            task_type,
+            task_name,
+            position,
+            task_context,
+        );
+        futures::stream::once(futures::future::ready(Ok(event))).boxed()
+    }
+
     // input is the output of the previous task
     // return the output of the task, and next task("continue", "exit", "end", or taskName)
     // TODO timeout implementation
@@ -342,9 +379,9 @@ impl TaskExecutor {
                 execution_id
             );
             // If we skip the task, we still need to create a TaskContext with the input
-            let mut task_context = if reached {
+            let task_context = if reached {
                 match self.load_checkpoint(&execution_id).await {
-                    Some(mut cp) => {
+                    Some((mut cp, completed)) => {
                         tracing::debug!(
                             "Loaded checkpoint for task: {}, execution_id: {:?}",
                             self.task_name,
@@ -359,6 +396,15 @@ impl TaskExecutor {
                         // Checkpoints do not persist the live position. Restore it so a later
                         // wait computes its resume position from the full task path.
                         cp.position = position.clone();
+                        if completed {
+                            return Self::resume_completed_task(
+                                &self.task_name,
+                                self.task.clone(),
+                                cp,
+                                parent_task.child_job_scope.clone(),
+                            )
+                            .await;
+                        }
                         cp
                     }
                     None => {
@@ -396,15 +442,13 @@ impl TaskExecutor {
                         .as_ref()
                         .map_or("None".to_string(), |p| p.as_json_pointer().to_string())
                 );
-                task_context.set_completed_at();
                 let pos_str = task_context.position.read().await.as_json_pointer();
-                let event = WorkflowStreamEvent::task_completed_with_position(
+                return Self::completed_without_running(
                     "skip",
                     &self.task_name,
                     &pos_str,
                     task_context,
                 );
-                return futures::stream::once(futures::future::ready(Ok(event))).boxed();
             }
             task_context
         } else {
@@ -485,14 +529,12 @@ impl TaskExecutor {
                             );
                         }
                         task_context.remove_position().await; // remove task_name
-                        task_context.set_completed_at();
-                        let event = WorkflowStreamEvent::task_completed_with_position(
+                        return Self::completed_without_running(
                             "skip_if",
                             &self.task_name,
                             &pos_str,
                             task_context,
                         );
-                        return futures::stream::once(futures::future::ready(Ok(event))).boxed();
                     }
                 }
                 Err(mut e) => {

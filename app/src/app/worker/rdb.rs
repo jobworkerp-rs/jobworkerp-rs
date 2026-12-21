@@ -580,6 +580,14 @@ mod tests {
     }
 
     #[test]
+    fn invalid_builtin_settings_are_rejected() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = create_test_app(false).await?;
+            crate::app::worker::assert_invalid_builtin_settings_are_rejected(&app).await
+        })
+    }
+
+    #[test]
     fn only_the_static_workers_of_a_runner_are_released() -> Result<()> {
         use infra::infra::worker::pubsub::UseChanWorkerPubSubRepository;
         use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};

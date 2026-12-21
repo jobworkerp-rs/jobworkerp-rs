@@ -2,44 +2,18 @@ syntax = "proto3";
 
 package jobworkerp.runner;
 
+import "jobworkerp/runner/env_options.proto";
+
 // # COMMAND runner settings (optional; every field may be omitted)
 message CommandRunnerSettings {
   // # default limit in milliseconds of a `run_with_client` session
-  // # used when CommandSessionArgs.stream_timeout_ms is unset. must be positive;
-  // # unset means no limit. not used by the `run` method.
+  // # used when CommandSessionArgs.stream_timeout_ms is unset. must be positive
+  // # (zero fails worker create and update); unset means no limit. not used by
+  // # the `run` method.
   optional uint64 default_stream_timeout_ms = 1;
-  // # environment of the started processes; see EnvOptions.
+  // # environment of the started processes; see EnvOptions. `run_with_client`
+  // # starts the process on its own terminal, so it does not inherit TERM from
+  // # the base set: TERM is "xterm" unless vars, inherit_names or inherit_all
+  // # gives it.
   EnvOptions env_options = 2;
-
-  // # Environment of the started processes
-  // # By default a started process inherits only these variables of the worker:
-  // # PATH, HOME, USER, LOGNAME, SHELL, LANG, LANGUAGE, LC_*, TZ, TMPDIR, TERM,
-  // # XDG_RUNTIME_DIR, XDG_CONFIG_HOME, XDG_CACHE_HOME, XDG_DATA_HOME,
-  // # SSL_CERT_FILE and SSL_CERT_DIR. Proxy variables, SSH_AUTH_SOCK and
-  // # GIT_CONFIG_* are not among them because they can carry credentials; list
-  // # them in inherit_names when a command needs them.
-  // # `run_with_client` starts the process on its own terminal, so it does not
-  // # inherit TERM from that list: TERM is "xterm" unless vars, inherit_names or
-  // # inherit_all gives it.
-  // # This hides the worker's variables from the started processes. It does not
-  // # protect the worker from its callers: they choose the command, and callers
-  // # that run the runner directly choose these settings too. Files the worker's
-  // # user can read (token files, ~/.docker/config.json, ~/.git-credentials,
-  // # sockets under XDG_RUNTIME_DIR) stay readable.
-  message EnvOptions {
-    // # inherit every variable of the worker. inherit_names is then not needed;
-    // # vars still applies.
-    bool inherit_all = 1;
-    // # names of further worker variables to inherit. a trailing `*` matches every
-    // # name with that prefix (e.g. "DOCKER_*"); `*` is allowed nowhere else.
-    // # names must not be empty, `*` alone, or contain `=` or NUL; jobs of a
-    // # worker with such settings fail with an invalid-parameter error.
-    // # keep secrets in the worker's environment and list their names here.
-    repeated string inherit_names = 2;
-    // # variables set on the started processes, over the inherited values.
-    // # stored in the worker settings, so do not put secrets here. a PATH given
-    // # here is also where the command is looked up. names must not be empty or
-    // # contain `=` or NUL; values must not contain NUL.
-    map<string, string> vars = 3;
-  }
 }

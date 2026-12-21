@@ -1134,7 +1134,7 @@ mod tests {
                 Some(initial_run_id.as_str())
             );
             assert_eq!(initial_hitl.workflow_name, "guardrail-workflow");
-            assert_eq!(initial_hitl.checkpoint_position, "/ROOT/do/1/second_wait");
+            assert_eq!(initial_hitl.checkpoint_position, "/ROOT/do/0/first_wait");
 
             let second_run_id = format!("async-second-{}", uuid::Uuid::new_v4());
             let (second_session, second_stream) = handler
@@ -1186,7 +1186,7 @@ mod tests {
                 second_hitl.execution_id.as_deref(),
                 Some(initial_run_id.as_str())
             );
-            assert_eq!(second_hitl.checkpoint_position, "/ROOT/do/2/publish");
+            assert_eq!(second_hitl.checkpoint_position, "/ROOT/do/1/second_wait");
 
             let final_run_id = format!("async-final-{}", uuid::Uuid::new_v4());
             let (_, final_stream) = handler

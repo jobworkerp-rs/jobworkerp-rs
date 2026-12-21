@@ -30,8 +30,8 @@ use app::app::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jobworkerp_runner::jobworkerp::runner::{
-    PythonCommandArgs, PythonCommandResult, PythonCommandRunnerSettings, python_command_args,
-    python_command_runner_settings,
+    EnvOptions, PythonCommandArgs, PythonCommandResult, PythonCommandRunnerSettings,
+    python_command_args, python_command_runner_settings,
 };
 use proto::jobworkerp::data::{QueueType, ResponseType, StreamingType, WorkerData};
 use std::collections::HashMap;
@@ -210,29 +210,43 @@ impl PythonTaskExecutor {
             with_stderr: true, // Capture stderr for error reporting
         })
     }
+}
 
-    /// Convert script configuration to PYTHON_COMMAND runner settings
-    fn to_python_runner_settings(
-        &self,
-        python_settings: &PythonScriptSettings,
-    ) -> Result<PythonCommandRunnerSettings> {
-        let requirements_spec = if !python_settings.packages.is_empty() {
-            Some(python_command_runner_settings::RequirementsSpec::Packages(
-                python_command_runner_settings::PackagesList {
-                    list: python_settings.packages.clone(),
-                },
-            ))
-        } else {
-            python_settings.requirements_url.as_ref().map(|url| {
-                python_command_runner_settings::RequirementsSpec::RequirementsUrl(url.clone())
-            })
-        };
-
-        Ok(PythonCommandRunnerSettings {
-            python_version: python_settings.version.clone(),
-            uv_path: None, // Use default uv path
-            requirements_spec,
+/// PYTHON_COMMAND settings for a script task: the Python setup from the task
+/// metadata and the worker variables the script inherits.
+fn python_runner_settings(
+    python_settings: &PythonScriptSettings,
+    script_config: &workflow::ScriptConfiguration,
+) -> PythonCommandRunnerSettings {
+    let requirements_spec = if !python_settings.packages.is_empty() {
+        Some(python_command_runner_settings::RequirementsSpec::Packages(
+            python_command_runner_settings::PackagesList {
+                list: python_settings.packages.clone(),
+            },
+        ))
+    } else {
+        python_settings.requirements_url.as_ref().map(|url| {
+            python_command_runner_settings::RequirementsSpec::RequirementsUrl(url.clone())
         })
+    };
+    let inherit_names = match script_config {
+        workflow::ScriptConfiguration::Variant0 {
+            inherit_environment_names,
+            ..
+        }
+        | workflow::ScriptConfiguration::Variant1 {
+            inherit_environment_names,
+            ..
+        } => inherit_environment_names,
+    };
+    PythonCommandRunnerSettings {
+        python_version: python_settings.version.clone(),
+        uv_path: None, // Use default uv path
+        requirements_spec,
+        env_options: (!inherit_names.is_empty()).then(|| EnvOptions {
+            inherit_names: inherit_names.clone(),
+            ..Default::default()
+        }),
     }
 }
 
@@ -318,12 +332,7 @@ impl TaskExecutorTrait<'_> for PythonTaskExecutor {
             .to_python_command_args(script_config, &task_context, &expression)
             .await?;
 
-        let settings = bail_with_position!(
-            task_context,
-            self.to_python_runner_settings(&python_settings),
-            configuration,
-            "Failed to prepare script settings"
-        );
+        let settings = python_runner_settings(&python_settings, script_config);
 
         // Execute via PYTHON_COMMAND runner
         let runner_name = "PYTHON_COMMAND";
@@ -533,6 +542,44 @@ mod tests {
             output: stdout.to_string(),
             output_stderr: stderr.map(str::to_string),
         }
+    }
+
+    fn inline_script(inherit_environment_names: &[&str]) -> workflow::ScriptConfiguration {
+        workflow::ScriptConfiguration::Variant0 {
+            arguments: Default::default(),
+            code: "print(1)".to_string(),
+            environment: Default::default(),
+            inherit_environment_names: inherit_environment_names
+                .iter()
+                .map(|n| n.to_string())
+                .collect(),
+            language: "python".to_string(),
+        }
+    }
+
+    fn python_settings() -> PythonScriptSettings {
+        PythonScriptSettings {
+            version: "3.12".to_string(),
+            packages: vec!["requests".to_string()],
+            requirements_url: None,
+        }
+    }
+
+    #[test]
+    fn inherit_environment_names_become_the_inherited_names_of_the_runner() {
+        let settings =
+            python_runner_settings(&python_settings(), &inline_script(&["CARGO_*", "HOME"]));
+        assert_eq!(
+            settings.env_options.unwrap().inherit_names,
+            ["CARGO_*", "HOME"]
+        );
+        assert_eq!(settings.python_version, "3.12");
+    }
+
+    #[test]
+    fn no_inherit_environment_names_keeps_the_default_environment() {
+        let settings = python_runner_settings(&python_settings(), &inline_script(&[]));
+        assert_eq!(settings.env_options, None);
     }
 
     #[test]

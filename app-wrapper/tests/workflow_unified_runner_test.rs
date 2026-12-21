@@ -1066,7 +1066,8 @@ fn liquid_reads_input_keys_over_args_context() -> Result<()> {
 
 // --- from_checkpoint and create on a worker whose settings fix the workflow ---
 
-const HITL_WAIT_POSITION: &str = "/ROOT/do/2/answer";
+const HITL_WAIT_POSITION: &str = "/ROOT/do/1/ask";
+const HITL_ANSWER_POSITION: &str = "/ROOT/do/2/answer";
 const HITL_PREP_POSITION: &str = "/ROOT/do/0/prep";
 
 /// Waits for human input after `ask`; `prep` saves an ordinary checkpoint.
@@ -1077,7 +1078,7 @@ fn hitl_workflow_json(checkpointing: bool) -> String {
         "do": [
             {"prep": {"set": {"prepared": true}, "checkpoint": true}},
             {"ask": {"set": {"asked": "${ .question }"}, "then": "wait"}},
-            {"answer": {"set": {"from_context": "${ $user_input }"}}}
+            {"answer": {"set": {"answer": "${ . }", "from_context": "${ $user_input }"}}}
         ]
     })
     .to_string()
@@ -1169,9 +1170,21 @@ async fn resume_answer(
     runner: &mut WorkflowUnifiedRunnerImpl,
     args: &WorkflowRunArgs,
 ) -> Result<serde_json::Value> {
+    Ok(resume_output_of(runner, args).await?["from_context"].clone())
+}
+
+/// The output of the resumed workflow, which must complete.
+async fn resume_output_of(
+    runner: &mut WorkflowUnifiedRunnerImpl,
+    args: &WorkflowRunArgs,
+) -> Result<serde_json::Value> {
     let result = run_workflow(runner, args).await?;
-    let output = workflow_output(&result.encode_to_vec())?;
-    Ok(output["from_context"].clone())
+    assert_eq!(
+        result.status,
+        WorkflowStatus::Completed as i32,
+        "resumed workflow did not complete: {result:?}"
+    );
+    workflow_output(&result.encode_to_vec())
 }
 
 /// Both `run` and `run_stream` refuse `args` with InvalidParameter before anything starts.
@@ -1203,6 +1216,53 @@ fn fixed_worker_resumes_its_wait_with_resume_output() -> Result<()> {
         )
         .await?;
         assert_eq!(answer, serde_json::json!({"ok": true}));
+        Ok(())
+    })
+}
+
+/// The task after the wait receives the resume value as its input, like it would
+/// receive the output of the waiting task had the run not waited.
+#[test]
+fn the_next_task_receives_the_resume_output_as_its_input() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut runner = create_test_unified_runner().await?;
+        runner.load(hitl_settings(true)).await?;
+        wait_for_input(&mut runner, &hitl_start_args("k20")).await?;
+        let output = resume_output_of(
+            &mut runner,
+            &resume_args("k20", HITL_WAIT_POSITION, r#"{"ok":true}"#),
+        )
+        .await?;
+        assert_eq!(
+            output,
+            serde_json::json!({"answer": {"ok": true}, "from_context": {"ok": true}})
+        );
+        Ok(())
+    })
+}
+
+/// Without a resume value the next task receives the output of the waiting task,
+/// and the run does not wait again.
+#[test]
+fn resume_without_resume_output_continues_with_the_waiting_task_output() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        // `$user_input` is unset without a resume value, so this workflow does not read it.
+        let mut workflow: serde_json::Value = serde_json::from_str(&hitl_workflow_json(true))?;
+        workflow["do"][1]["ask"]["set"] = serde_json::json!({"asked": "yes"});
+        workflow["do"][2] = serde_json::json!({"answer": {"set": {"answer": "${ . }"}}});
+        let mut runner = create_test_unified_runner().await?;
+        runner
+            .load(runner_settings(
+                SettingsWorkflowSource::WorkflowData(workflow.to_string()),
+                None,
+                false,
+            ))
+            .await?;
+        wait_for_input(&mut runner, &hitl_start_args("k21")).await?;
+        let mut args = resume_args("k21", HITL_WAIT_POSITION, "");
+        args.from_checkpoint.as_mut().unwrap().resume_output = None;
+        let output = resume_output_of(&mut runner, &args).await?;
+        assert_eq!(output["answer"], serde_json::json!({"asked": "yes"}));
         Ok(())
     })
 }
@@ -1382,7 +1442,7 @@ fn checkpoint_data_from_args_is_not_saved() -> Result<()> {
             execution_id: Some("k6".to_string()),
             from_checkpoint: Some(Checkpoint {
                 data: Some(forged_checkpoint_data()),
-                position: HITL_WAIT_POSITION.to_string(),
+                position: HITL_ANSWER_POSITION.to_string(),
                 resume_output: None,
             }),
             ..Default::default()

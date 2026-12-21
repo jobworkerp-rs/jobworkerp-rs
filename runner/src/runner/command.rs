@@ -1,21 +1,20 @@
-mod env;
 #[cfg(test)]
 mod env_tests;
 mod method;
 mod result;
 mod session;
-mod session_child;
 #[cfg(test)]
 mod session_kill_tests;
 #[cfg(test)]
 mod session_tests;
 
+use super::env_policy::{EnvPolicy, inline_env_options_proto};
+use super::process_session::{SessionChild, SessionHandle};
 use crate::jobworkerp::runner::{
     CommandArgs, CommandResult, CommandRunnerSettings, CommandSessionArgs,
 };
 use crate::schema_to_json_string;
 use method::Method;
-use session_child::SessionChild;
 
 use super::terminal_session::{stream_timeout, terminal_size};
 
@@ -96,6 +95,12 @@ fn configure_stdin(command: &mut Command, has_input: bool) {
 
 /// Runner name, as `RunnerType::Command`; also the origin of stream errors.
 const RUNNER_NAME: &str = "COMMAND";
+static SETTINGS_PROTO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    inline_env_options_proto(
+        RUNNER_NAME,
+        include_str!("../../protobuf/jobworkerp/runner/command_runner.proto"),
+    )
+});
 
 fn command_error_end(
     trailer: &Trailer,
@@ -241,14 +246,14 @@ pub struct CommandRunnerImpl {
     process: Option<Box<SessionChild>>,
     /// The session of the running `run_stream` command, for stopping it from
     /// outside the stream.
-    stream_leader: Arc<RwLock<Option<session::SessionHandle>>>,
+    stream_leader: Arc<RwLock<Option<SessionHandle>>>,
     // Helper for DI integration (Optional)
     cancel_helper: Option<CancelMonitoringHelper>,
     /// Client input of the next `run_with_client` session, registered by the
     /// worker before `run_stream`.
     feed_receiver: Option<mpsc::Receiver<FeedData>>,
     default_stream_timeout_ms: Option<u64>,
-    env: env::EnvPolicy,
+    env: EnvPolicy,
     session_timings: session::SessionTimings,
 }
 impl Default for CommandRunnerImpl {
@@ -266,7 +271,7 @@ impl CommandRunnerImpl {
             cancel_helper: None, // Explicitly None
             feed_receiver: None,
             default_stream_timeout_ms: None,
-            env: env::EnvPolicy::default(),
+            env: EnvPolicy::default(),
             session_timings: session::SessionTimings::default(),
         }
     }
@@ -279,17 +284,14 @@ impl CommandRunnerImpl {
             cancel_helper: Some(cancel_helper), // Explicitly Some
             feed_receiver: None,
             default_stream_timeout_ms: None,
-            env: env::EnvPolicy::default(),
+            env: EnvPolicy::default(),
             session_timings: session::SessionTimings::default(),
         }
     }
 
     /// A command for `run`, with only the environment the settings allow.
     fn pipe_command(&self, program: &str, working_dir: &str) -> Command {
-        let mut command = Command::new(program);
-        command
-            .env_clear()
-            .envs(self.env.build(std::env::vars_os()));
+        let mut command = self.env.command(program);
         if !working_dir.is_empty() {
             command.current_dir(working_dir);
         }
@@ -356,7 +358,7 @@ impl RunnerSpec for CommandRunnerImpl {
         RunnerType::Command.as_str_name().to_string()
     }
     fn runner_settings_proto(&self) -> String {
-        include_str!("../../protobuf/jobworkerp/runner/command_runner.proto").to_string()
+        SETTINGS_PROTO.clone()
     }
     fn method_proto_map(&self) -> HashMap<String, proto::jobworkerp::data::MethodSchema> {
         method::method_schemas()
@@ -449,14 +451,32 @@ impl RunnerSpec for CommandRunnerImpl {
     }
 }
 
+/// Time the processes of a cancelled command get to exit after SIGTERM.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+/// The same, when a streaming command is cancelled from outside its stream.
+const STREAM_STOP_GRACE: Duration = Duration::from_millis(500);
+
+/// The settings of a COMMAND worker with the environment policy they give.
+/// Workers created before the settings existed have empty settings, which
+/// decode to the defaults.
+fn decode_settings(settings: &[u8]) -> Result<(CommandRunnerSettings, EnvPolicy)> {
+    let settings = ProstMessageCodec::deserialize_message::<CommandRunnerSettings>(settings)
+        .context("on decoding COMMAND runner settings")?;
+    let env = EnvPolicy::from_options(RUNNER_NAME, settings.env_options.as_ref())?;
+    Ok((settings, env))
+}
+
+/// Checks the settings of a COMMAND worker being created or updated.
+pub(crate) fn validate_settings(settings: &[u8]) -> Result<()> {
+    let (settings, _) = decode_settings(settings)?;
+    super::terminal_session::check_default_stream_timeout(settings.default_stream_timeout_ms)
+}
+
 #[async_trait]
 impl RunnerTrait for CommandRunnerImpl {
     async fn load(&mut self, settings: Vec<u8>) -> Result<()> {
-        // Workers created before the settings existed have empty settings,
-        // which decode to the defaults.
-        let settings = ProstMessageCodec::deserialize_message::<CommandRunnerSettings>(&settings)
-            .context("on decoding COMMAND runner settings")?;
-        self.env = env::EnvPolicy::from_options(&settings.env_options.unwrap_or_default())?;
+        let (settings, env) = decode_settings(&settings)?;
+        self.env = env;
         self.default_stream_timeout_ms = settings.default_stream_timeout_ms;
         Ok(())
     }
@@ -514,7 +534,7 @@ impl RunnerTrait for CommandRunnerImpl {
         let stdin_input = (!data.stdin.is_empty()).then(|| mem::take(&mut data.stdin));
         configure_stdin(&mut command, stdin_input.is_some());
         let spawn_result = tokio::select! {
-            spawn_result = async { SessionChild::spawn(command.args(args)) } => spawn_result,
+            spawn_result = async { SessionChild::spawn(command.args(args), STOP_GRACE) } => spawn_result,
             _ = cancellation_token.cancelled() => {
                 tracing::info!("Command execution was cancelled before spawn");
                 return Err(JobWorkerError::CancelledError("Command execution was cancelled before spawn".to_string()).into());
@@ -818,7 +838,7 @@ impl RunnerTrait for CommandRunnerImpl {
         let trailer = Arc::new(proto::stream_error::normal_trailer(metadata.clone()));
 
         let stream = stream! {
-            match SessionChild::spawn(command.args(&args_vec)) {
+            match SessionChild::spawn(command.args(&args_vec), STOP_GRACE) {
                 Ok(mut child) => {
                     tracing::debug!("spawned child in stream mode: {:?}", child);
                     let mut stdin_write = spawn_stdin_writer(child.child_mut(), stdin_input);
@@ -1360,7 +1380,7 @@ impl CancelMonitoring for CommandRunnerImpl {
         // Taken before stopping, so the lock is not held through the grace period.
         let stream_leader = self.stream_leader.write().await.take();
         if let Some(leader) = stream_leader {
-            leader.guard(session_child::STREAM_STOP_GRACE).stop().await;
+            leader.guard(STREAM_STOP_GRACE).stop().await;
             tracing::info!(
                 "CommandRunner: cancelled stream process by PID: {}",
                 leader.pid()

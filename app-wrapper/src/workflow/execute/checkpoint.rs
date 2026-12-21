@@ -26,6 +26,11 @@ pub struct CheckPointContext {
     /// Whether it was saved where the workflow waited for input.
     #[serde(default)]
     pub wait: bool,
+    /// Whether `position` is a task that already completed, so a resume continues
+    /// after it instead of running it again. Waits saved before this existed point
+    /// at the next task and leave it false.
+    #[serde(default)]
+    pub completed: bool,
 }
 impl CheckPointContext {
     pub async fn new(workflow: &WorkflowContext, task: &TaskContext) -> Self {
@@ -33,8 +38,8 @@ impl CheckPointContext {
         Self::capture(workflow, task, position, false).await
     }
 
-    /// The checkpoint of a wait: it resumes at `position` (the next task) with the
-    /// state of the waiting task.
+    /// The checkpoint of a wait, saved at the waiting task's `position`: a resume
+    /// treats that task as completed with its saved output and continues after it.
     pub async fn new_at_wait(
         workflow: &WorkflowContext,
         task: &TaskContext,
@@ -55,11 +60,14 @@ impl CheckPointContext {
             position,
             owner: workflow.checkpoint_owner.clone(),
             wait,
+            completed: wait,
         }
     }
 
     /// Resume with `value`: the checkpointed task outputs it, the flow continues with
-    /// the next task, and the workflow reads it as `$user_input`.
+    /// the next task, and the workflow reads it as `$user_input`. A completed task
+    /// passes the value to the next task; a task that runs again reads it only as
+    /// `$user_input`.
     pub fn with_resume_output(mut self, value: serde_json::Value) -> Self {
         Arc::make_mut(&mut self.workflow.context_variables)
             .insert(USER_INPUT_VARIABLE.to_string(), value.clone());
@@ -109,6 +117,7 @@ impl CheckPointContext {
             position: WorkflowPosition::parse(position)?,
             owner: None,
             wait: false,
+            completed: false,
         })
     }
 }
@@ -150,6 +159,7 @@ impl CheckPointContext {
             position: WorkflowPosition::parse(position).unwrap(),
             owner: None,
             wait: false,
+            completed: false,
         }
     }
 }
@@ -261,9 +271,24 @@ mod tests {
         let fields = saved.as_object_mut().unwrap();
         fields.remove("owner");
         fields.remove("wait");
+        fields.remove("completed");
         let checkpoint: CheckPointContext = serde_json::from_value(saved).unwrap();
         assert_eq!(checkpoint.owner, None);
         assert!(!checkpoint.wait);
+        assert!(!checkpoint.completed);
+    }
+
+    #[tokio::test]
+    async fn only_a_wait_saves_a_completed_task() {
+        let workflow = WorkflowContext::new_empty();
+        let task = TaskContext::new_empty();
+        let position = WorkflowPosition::parse("/ROOT/do/0/a").unwrap();
+        assert!(
+            CheckPointContext::new_at_wait(&workflow, &task, position)
+                .await
+                .completed
+        );
+        assert!(!CheckPointContext::new(&workflow, &task).await.completed);
     }
 
     #[test]

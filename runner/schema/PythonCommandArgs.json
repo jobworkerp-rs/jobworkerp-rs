@@ -9,7 +9,7 @@
                         "type": "string"
                     },
                     "type": "object",
-                    "description": "# Environment Variables Key-value pairs of environment variables to be set when executing the Python script"
+                    "description": "# Environment Variables Key-value pairs of environment variables set on the script, over the environment the worker settings give (env_options). The caller chooses these, so they are not a place for the worker's secrets."
                 },
                 "script_content": {
                     "type": "string",

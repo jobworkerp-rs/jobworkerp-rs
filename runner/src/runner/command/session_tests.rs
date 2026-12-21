@@ -19,18 +19,17 @@ use tokio_util::sync::CancellationToken;
 
 use super::CommandRunnerImpl;
 use crate::jobworkerp::runner::{
-    CommandRunnerSettings, CommandSessionArgs, CommandStreamExit, CommandStreamResult,
-    command_stream_result,
+    CommandArgs, CommandResult, CommandRunnerSettings, CommandSessionArgs, CommandStreamExit,
+    CommandStreamResult, command_stream_result,
 };
 use crate::runner::cancellation::CancelMonitoring;
 use crate::runner::cancellation_helper::CancelMonitoringHelper;
+use crate::runner::process_session::testing::{WAIT, assert_stopped, read_pid};
 use crate::runner::terminal_session::METHOD_RUN_WITH_CLIENT;
 use crate::runner::test_common::mock::MockCancellationManager;
 use crate::runner::{FeedData, RunnerSpec, RunnerTrait};
 
 const USING: Option<&str> = Some(METHOD_RUN_WITH_CLIENT);
-pub(super) const WAIT: Duration = Duration::from_secs(10);
-
 pub(super) fn session(command: &str, args: &[&str]) -> CommandSessionArgs {
     CommandSessionArgs {
         command: command.to_string(),
@@ -165,51 +164,6 @@ fn short_timings() -> super::session::SessionTimings {
     super::session::SessionTimings {
         drain_limit: Duration::from_millis(300),
         stop_grace: Duration::from_millis(200),
-    }
-}
-
-pub(super) async fn read_pid(path: &Path) -> i32 {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            if let Ok(text) = std::fs::read_to_string(path)
-                && let Ok(pid) = text.trim().parse()
-            {
-                return pid;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("pid file is written")
-}
-
-/// Whether `pid` is still running. A zombie has already exited: an orphan is
-/// reaped by PID 1, which in a container without an init (such as a CI job)
-/// never happens, so it is not counted as running.
-pub(super) fn alive(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            // The state follows the command name, which is in parentheses.
-            let (_, rest) = stat.rsplit_once(')')?;
-            rest.trim_start().chars().next()
-        })
-        .is_some_and(|state| state != 'Z')
-}
-
-pub(super) async fn assert_stopped(pid: i32) {
-    let stopped = tokio::time::timeout(WAIT, async {
-        while alive(pid) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    if stopped.is_err() {
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        panic!("process {pid} of the session is still running");
     }
 }
 
@@ -485,6 +439,30 @@ async fn the_session_stops_at_its_time_limit() {
     let (_sender, stream) = start(&mut runner, &session("cat", &[])).await;
     let finished = finish(stream).await;
     assert_eq!(finished.error_code(), Some(StreamErrorCode::Timeout as i32));
+}
+
+/// Workers saved with a zero default before it was rejected on creation keep
+/// running `run` jobs, which do not use it.
+#[tokio::test]
+async fn a_zero_default_stream_timeout_still_loads_and_runs() {
+    let mut runner = CommandRunnerImpl::new();
+    let settings = CommandRunnerSettings {
+        default_stream_timeout_ms: Some(0),
+        ..Default::default()
+    };
+    runner
+        .load(ProstMessageCodec::serialize_message(&settings).unwrap())
+        .await
+        .unwrap();
+    let args = ProstMessageCodec::serialize_message(&CommandArgs {
+        command: "echo".to_string(),
+        args: vec!["ok".to_string()],
+        ..Default::default()
+    })
+    .unwrap();
+    let (result, _) = runner.run(&args, HashMap::new(), None).await;
+    let result = ProstMessageCodec::deserialize_message::<CommandResult>(&result.unwrap()).unwrap();
+    assert_eq!(result.exit_code, Some(0));
 }
 
 #[tokio::test]

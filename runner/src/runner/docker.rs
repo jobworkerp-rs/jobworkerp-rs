@@ -678,6 +678,12 @@ impl RunnerSpec for DockerExecRunner {
         method::collect_stream(stream, using)
     }
 }
+/// Checks the settings of a DOCKER worker being created or updated.
+pub(crate) fn validate_settings(settings: &[u8]) -> Result<()> {
+    let settings = ProstMessageCodec::deserialize_message::<DockerRunnerSettings>(settings)?;
+    super::terminal_session::check_default_stream_timeout(settings.default_stream_timeout_ms)
+}
+
 #[async_trait]
 impl RunnerTrait for DockerExecRunner {
     // create and start container

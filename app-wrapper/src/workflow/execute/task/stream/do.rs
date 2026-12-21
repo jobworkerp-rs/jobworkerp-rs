@@ -274,13 +274,7 @@ impl DoTaskStreamExecutor {
                 let next_pair = iter.next();
                 // Determine next task
                 current_pair = match &result.flow_directive {
-                    Then::Continue =>{
-                        if next_pair.is_none() {
-                            None
-                        } else {
-                            next_pair.map(|(k, v)| (k.clone(), v.clone()))
-                        }
-                    }
+                    Then::Continue => next_pair.map(|(k, v)| (k.clone(), v.clone())),
                     Then::End => {
                         // End of workflow
                         self.workflow_context.write().await.status = WorkflowStatus::Completed;
@@ -295,8 +289,7 @@ impl DoTaskStreamExecutor {
                         // HITL: Workflow suspension requested
                         tracing::info!("Wait Task: {}, suspending workflow for user input", name);
 
-                        // Determine if this is a valid wait scenario
-                        // NOTE: At this point, result.position is "/do" (both index and task_name removed)
+                        // The task that waited; result.position is "/do" here (index and task name removed).
                         let current_task_position = {
                             let mut position = result.position.read().await.clone();
                             position.push_idx(pos);
@@ -316,56 +309,15 @@ impl DoTaskStreamExecutor {
                                     .relative_path(current_task_position.full())
                                     .is_some_and(|relative_path| !relative_path.is_empty())
                             });
-                        let is_valid_wait = if wait_already_handled {
-                            // A nested task already saved a resume point below this parent task.
-                            false
-                        } else if next_pair.is_some() {
-                            // Next task exists - valid wait
-                            true
-                        } else {
-                            // No next task in this do-list
-                            let current_pos = result.position.read().await;
-                            let pos_len = current_pos.full().len();
-                            drop(current_pos);
-
-                            if pos_len <= 2 {
-                                // Root-level do (e.g., /ROOT/do) - workflow is essentially complete
-                                // Wait at the end of root do-list is meaningless
-                                tracing::warn!(
-                                    "Wait at the last task of root do-list is ineffective. \
-                                     Workflow will complete instead of waiting. \
-                                     Consider moving 'then: wait' to an earlier task or restructuring the workflow."
-                                );
-                                // Set status to Completed instead of Waiting
-                                self.workflow_context.write().await.status = WorkflowStatus::Completed;
-                                false
-                            } else {
-                                // Nested do - valid wait (will resume at parent task)
-                                true
-                            }
-                        };
-
-                        // Save checkpoint if repository is available and wait is valid
-                        if is_valid_wait {
-                            // Execution resumes at the next task, or at the parent task when the
-                            // wait was the last task of a nested do (pop removes "do").
-                            let mut checkpoint_position = result.position.read().await.clone();
-                            match next_pair.as_ref() {
-                                Some((next_name, (next_idx, _))) => {
-                                    checkpoint_position.push_idx(*next_idx);
-                                    checkpoint_position.push(next_name.to_string());
-                                }
-                                None => {
-                                    checkpoint_position.pop();
-                                }
-                            }
-
+                        // A nested task list already saved its wait below this task; the
+                        // resume position stays at the task that waited.
+                        if !wait_already_handled {
                             if let (Some(repo), Some(exec_id)) = (&self.checkpoint_repository, &self.execution_id) {
                                 let wf_ctx = self.workflow_context.read().await;
                                 let checkpoint = crate::workflow::execute::checkpoint::CheckPointContext::new_at_wait(
                                     &wf_ctx,
                                     &result,
-                                    checkpoint_position.clone(),
+                                    current_task_position.clone(),
                                 ).await;
 
                                 if let Err(e) = repo
@@ -376,18 +328,16 @@ impl DoTaskStreamExecutor {
                                 } else {
                                     tracing::info!(
                                         "Checkpoint saved for wait, resume position: {}",
-                                        checkpoint_position.as_json_pointer()
+                                        current_task_position.as_json_pointer()
                                     );
                                 }
-                                drop(wf_ctx);
                             }
 
                             // Expose the same resume point in context and the persisted checkpoint.
                             let mut workflow_context = self.workflow_context.write().await;
-                            workflow_context.resume_position = Some(checkpoint_position);
+                            workflow_context.resume_position = Some(current_task_position);
                             workflow_context.status = WorkflowStatus::Waiting;
                         }
-                        // If not valid wait, status was already set to Completed or Waiting above.
 
                         None  // Exit loop
                     }
@@ -1216,13 +1166,13 @@ mod tests {
                 "Workflow should be in Waiting status after wait directive"
             );
 
-            // Verify checkpoint was saved with correct next task position
+            // The checkpoint is saved at the waiting task.
             // Key format: workflow_name:execution_id:position
             let checkpoint_key = format!(
                 "{}:{}:{}",
                 workflow.document.name.as_str(),
                 execution_id.value,
-                "/ROOT/do/2/task3_after" // Expected: next task position
+                "/ROOT/do/1/task2_wait"
             );
             let saved_checkpoint = checkpoint_repo
                 .checkpoint_repository()
@@ -1232,27 +1182,20 @@ mod tests {
 
             assert!(
                 saved_checkpoint.is_some(),
-                "Checkpoint should be saved at next task position: {}",
+                "Checkpoint should be saved at the waiting task position: {}",
                 checkpoint_key
             );
 
             let checkpoint = saved_checkpoint.unwrap();
-            // Verify the position points to task3_after (index 2)
-            let pos_str = checkpoint.position.as_json_pointer();
-            assert!(
-                pos_str.contains("task3_after"),
-                "Checkpoint position should point to next task 'task3_after', got: {}",
-                pos_str
+            assert_eq!(
+                checkpoint.position.as_json_pointer(),
+                "/ROOT/do/1/task2_wait"
             );
-            assert!(
-                pos_str.contains("/2/"),
-                "Checkpoint position should contain index 2 for task3_after, got: {}",
-                pos_str
-            );
+            assert!(checkpoint.completed && checkpoint.wait);
         })
     }
 
-    /// Test wait directive at last task - verifies position when no next task exists
+    /// A wait at the last task of the root list still waits at its own position.
     #[test]
     fn test_wait_directive_last_task_position() {
         use crate::workflow::execute::checkpoint::repository::{
@@ -1381,31 +1324,35 @@ mod tests {
                 }
             }
 
-            // When wait is at last task of root-level do, workflow should be Completed (not Waiting)
-            // because wait at the end of root do-list is ineffective
             assert_eq!(
                 workflow_context.read().await.status,
-                WorkflowStatus::Completed,
-                "Workflow should be Completed when wait is at last task of root do-list"
+                WorkflowStatus::Waiting,
+                "A wait at the last task of the root list should wait"
+            );
+            assert_eq!(
+                workflow_context
+                    .read()
+                    .await
+                    .resume_position
+                    .as_ref()
+                    .map(|position| position.as_json_pointer()),
+                Some("/ROOT/do/1/task2_wait_last".to_string())
             );
 
-            // No checkpoint should be saved for root-level last task wait
-            // Try a few possible key patterns to verify no checkpoint exists
             let checkpoint_key = format!(
                 "{}:{}:{}",
                 workflow.document.name.as_str(),
                 execution_id.value,
-                "/ROOT/do"
+                "/ROOT/do/1/task2_wait_last"
             );
             let saved_checkpoint = checkpoint_repo
                 .checkpoint_repository()
                 .get_checkpoint(&checkpoint_key)
                 .await
                 .expect("Checkpoint query should succeed");
-
             assert!(
-                saved_checkpoint.is_none(),
-                "No checkpoint should be saved when wait is at last task of root do-list"
+                saved_checkpoint.is_some_and(|checkpoint| checkpoint.completed),
+                "The wait should save a checkpoint at the waiting task"
             );
         })
     }

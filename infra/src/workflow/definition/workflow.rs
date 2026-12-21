@@ -4477,6 +4477,15 @@ impl RunRunner {
 #[doc = "            \"type\": \"string\""]
 #[doc = "          }"]
 #[doc = "        },"]
+#[doc = "        \"inheritEnvironmentNames\": {"]
+#[doc = "          \"title\": \"InheritEnvironmentNames\","]
+#[doc = "          \"description\": \"Names of further worker environment variables the process inherits besides the base set. A trailing `*` matches every name with that prefix. Not evaluated as runtime expressions. (jobworkerp extension)\","]
+#[doc = "          \"default\": [],"]
+#[doc = "          \"type\": \"array\","]
+#[doc = "          \"items\": {"]
+#[doc = "            \"type\": \"string\""]
+#[doc = "          }"]
+#[doc = "        },"]
 #[doc = "        \"language\": {"]
 #[doc = "          \"title\": \"ScriptLanguage\","]
 #[doc = "          \"description\": \"Script language identifier (e.g., 'python', 'javascript'). Validated at runtime.\","]
@@ -5040,6 +5049,15 @@ impl ::std::convert::From<&Self> for Schema {
 #[doc = "        \"type\": \"string\""]
 #[doc = "      }"]
 #[doc = "    },"]
+#[doc = "    \"inheritEnvironmentNames\": {"]
+#[doc = "      \"title\": \"InheritEnvironmentNames\","]
+#[doc = "      \"description\": \"Names of further worker environment variables the process inherits besides the base set. A trailing `*` matches every name with that prefix. Not evaluated as runtime expressions. (jobworkerp extension)\","]
+#[doc = "      \"default\": [],"]
+#[doc = "      \"type\": \"array\","]
+#[doc = "      \"items\": {"]
+#[doc = "        \"type\": \"string\""]
+#[doc = "      }"]
+#[doc = "    },"]
 #[doc = "    \"language\": {"]
 #[doc = "      \"title\": \"ScriptLanguage\","]
 #[doc = "      \"description\": \"Script language identifier (e.g., 'python', 'javascript'). Validated at runtime.\","]
@@ -5070,6 +5088,13 @@ pub enum ScriptConfiguration {
             skip_serializing_if = ":: std :: collections :: HashMap::is_empty"
         )]
         environment: ::std::collections::HashMap<::std::string::String, ::std::string::String>,
+        #[doc = "Names of further worker environment variables the process inherits besides the base set. A trailing `*` matches every name with that prefix. Not evaluated as runtime expressions. (jobworkerp extension)"]
+        #[serde(
+            rename = "inheritEnvironmentNames",
+            default,
+            skip_serializing_if = "::std::vec::Vec::is_empty"
+        )]
+        inherit_environment_names: ::std::vec::Vec<::std::string::String>,
         #[doc = "Script language identifier (e.g., 'python', 'javascript'). Validated at runtime."]
         language: ::std::string::String,
     },
@@ -5083,6 +5108,13 @@ pub enum ScriptConfiguration {
             skip_serializing_if = ":: std :: collections :: HashMap::is_empty"
         )]
         environment: ::std::collections::HashMap<::std::string::String, ::std::string::String>,
+        #[doc = "Names of further worker environment variables the process inherits besides the base set. A trailing `*` matches every name with that prefix. Not evaluated as runtime expressions. (jobworkerp extension)"]
+        #[serde(
+            rename = "inheritEnvironmentNames",
+            default,
+            skip_serializing_if = "::std::vec::Vec::is_empty"
+        )]
+        inherit_environment_names: ::std::vec::Vec<::std::string::String>,
         #[doc = "Script language identifier (e.g., 'python', 'javascript'). Validated at runtime."]
         language: ::std::string::String,
         #[doc = "External script resource reference"]
@@ -5279,6 +5311,23 @@ impl SetTask {
 #[doc = "          \"title\": \"ShellCommandName\","]
 #[doc = "          \"type\": \"string\""]
 #[doc = "        },"]
+#[doc = "        \"environment\": {"]
+#[doc = "          \"title\": \"ShellEnvironmentVariables\","]
+#[doc = "          \"description\": \"Environment variables set on the command. Values are evaluated as runtime expressions and must evaluate to strings; names are not evaluated.\","]
+#[doc = "          \"type\": \"object\","]
+#[doc = "          \"additionalProperties\": {"]
+#[doc = "            \"type\": \"string\""]
+#[doc = "          }"]
+#[doc = "        },"]
+#[doc = "        \"inheritEnvironmentNames\": {"]
+#[doc = "          \"title\": \"InheritEnvironmentNames\","]
+#[doc = "          \"description\": \"Names of further worker environment variables the process inherits besides the base set. A trailing `*` matches every name with that prefix. Not evaluated as runtime expressions. (jobworkerp extension)\","]
+#[doc = "          \"default\": [],"]
+#[doc = "          \"type\": \"array\","]
+#[doc = "          \"items\": {"]
+#[doc = "            \"type\": \"string\""]
+#[doc = "          }"]
+#[doc = "        },"]
 #[doc = "        \"successExitCodes\": {"]
 #[doc = "          \"title\": \"ShellSuccessExitCodes\","]
 #[doc = "          \"description\": \"Additional process exit codes to treat as success. (jobworkerp extension)\","]
@@ -5318,6 +5367,19 @@ pub enum ShellConfiguration {
         #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
         args: ::std::vec::Vec<::std::string::String>,
         command: ::std::string::String,
+        #[doc = "Environment variables set on the command. Values are evaluated as runtime expressions and must evaluate to strings; names are not evaluated."]
+        #[serde(
+            default,
+            skip_serializing_if = ":: std :: collections :: HashMap::is_empty"
+        )]
+        environment: ::std::collections::HashMap<::std::string::String, ::std::string::String>,
+        #[doc = "Names of further worker environment variables the process inherits besides the base set. A trailing `*` matches every name with that prefix. Not evaluated as runtime expressions. (jobworkerp extension)"]
+        #[serde(
+            rename = "inheritEnvironmentNames",
+            default,
+            skip_serializing_if = "::std::vec::Vec::is_empty"
+        )]
+        inherit_environment_names: ::std::vec::Vec<::std::string::String>,
         #[doc = "Additional process exit codes to treat as success. (jobworkerp extension)"]
         #[serde(
             rename = "successExitCodes",

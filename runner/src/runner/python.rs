@@ -1,6 +1,8 @@
 use super::RunnerSpec;
 use super::cancellation::CancelMonitoring;
 use super::cancellation_helper::{CancelMonitoringHelper, UseCancelMonitoringHelper};
+use super::env_policy::{EnvPolicy, inline_env_options_proto};
+use super::process_session::SessionChild;
 use crate::jobworkerp::runner::{
     PythonCommandArgs, PythonCommandResult, PythonCommandRunnerSettings, python_command_args,
     python_command_runner_settings,
@@ -20,18 +22,18 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 use tempfile::TempDir;
-use tokio::process::Command;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 pub struct PythonCommandRunner {
     venv_path: Option<PathBuf>,
     temp_dir: Option<TempDir>,
     settings: Option<PythonCommandRunnerSettings>,
-    process_cancel: Arc<Mutex<bool>>,
-    current_process_id: Arc<Mutex<Option<u32>>>,
+    /// Environment of the script and of `uv`, from the settings.
+    env: EnvPolicy,
+    /// The running script. Kept here, not in the run, so that a cancellation
+    /// requested after the run was dropped (a job timeout) can still stop it.
+    process: Option<SessionChild>,
     cancel_helper: Option<CancelMonitoringHelper>,
 }
 
@@ -42,119 +44,21 @@ impl PythonCommandRunner {
             venv_path: None,
             temp_dir: None,
             settings: None,
-            process_cancel: Arc::new(Mutex::new(false)),
-            current_process_id: Arc::new(Mutex::new(None)),
+            env: EnvPolicy::default(),
+            process: None,
             cancel_helper: None,
         }
     }
 
-    /// Kill a process by PID with platform-specific implementation
-    fn kill_process_by_pid(pid: u32) -> Result<()> {
-        #[cfg(unix)]
-        {
-            use nix::sys::signal::{Signal, kill};
-            use nix::unistd::Pid;
-            kill(Pid::from_raw(pid as i32), Signal::SIGKILL)
-                .context(format!("Failed to send SIGKILL to process {pid}"))?;
+    /// How long the processes of a cancelled script get to exit on SIGTERM
+    /// before SIGKILL.
+    const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Stops the running script with every process it started.
+    async fn stop_process(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            process.stop().await;
         }
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Threading::{
-                OpenProcess, PROCESS_TERMINATE, TerminateProcess,
-            };
-            unsafe {
-                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                if handle != 0 {
-                    if TerminateProcess(handle, 1) == 0 {
-                        return Err(anyhow!("Failed to terminate process {}", pid));
-                    }
-                } else {
-                    return Err(anyhow!("Failed to open process {} for termination", pid));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// How long a cancelled process gets to exit on SIGTERM before SIGKILL.
-    const GRACEFUL_KILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    /// How often a cancelled process is checked for having exited.
-    const EXIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
-
-    /// Kill a process with graceful shutdown attempt (SIGTERM first, then
-    /// SIGKILL once `grace` has passed without the process exiting)
-    async fn graceful_kill_process_by_pid(pid: u32, grace: std::time::Duration) -> Result<()> {
-        #[cfg(unix)]
-        {
-            use nix::errno::Errno;
-            use nix::sys::signal::{Signal, kill};
-            use nix::unistd::Pid;
-
-            match kill(Pid::from_raw(pid as i32), Signal::SIGTERM) {
-                Ok(()) => tracing::debug!("Sent SIGTERM to process {}", pid),
-                Err(Errno::ESRCH) => {
-                    tracing::debug!("Process {} already terminated", pid);
-                    return Ok(());
-                }
-                Err(e) => tracing::warn!("Failed to send SIGTERM to process {}: {}", pid, e),
-            }
-
-            let deadline = tokio::time::Instant::now() + grace;
-            while Self::process_is_alive(pid) {
-                if tokio::time::Instant::now() >= deadline {
-                    tracing::warn!(
-                        "Process {} did not terminate gracefully, force killing",
-                        pid
-                    );
-                    Self::kill_process_by_pid(pid)?;
-                    tracing::debug!("Sent SIGKILL to process {}", pid);
-                    return Ok(());
-                }
-                tokio::time::sleep(Self::EXIT_POLL_INTERVAL).await;
-            }
-            tracing::debug!("Process {} terminated gracefully", pid);
-        }
-
-        #[cfg(windows)]
-        {
-            // Windows doesn't have SIGTERM, so we directly terminate
-            let _ = grace;
-            Self::kill_process_by_pid(pid)?;
-            tracing::debug!("Terminated process {}", pid);
-        }
-
-        Ok(())
-    }
-
-    /// Whether the process still runs. Only ESRCH means it is gone (EPERM
-    /// means it exists), and an exited process that no one has reaped yet
-    /// is a zombie, which still accepts signals.
-    #[cfg(unix)]
-    fn process_is_alive(pid: u32) -> bool {
-        use nix::errno::Errno;
-        use nix::sys::signal::kill;
-        use nix::unistd::Pid;
-
-        match kill(Pid::from_raw(pid as i32), None) {
-            Err(Errno::ESRCH) => false,
-            _ => !Self::is_zombie(pid),
-        }
-    }
-
-    #[cfg(unix)]
-    fn is_zombie(pid: u32) -> bool {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
-
-        let pid = Pid::from_u32(pid);
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        system
-            .process(pid)
-            .is_some_and(|process| process.status() == ProcessStatus::Zombie)
     }
 
     /// Constructor with cancellation monitoring to enable proper resource cleanup
@@ -163,8 +67,8 @@ impl PythonCommandRunner {
             venv_path: None,
             temp_dir: None,
             settings: None,
-            process_cancel: Arc::new(Mutex::new(false)),
-            current_process_id: Arc::new(Mutex::new(None)),
+            env: EnvPolicy::default(),
+            process: None,
             cancel_helper: Some(cancel_helper),
         }
     }
@@ -200,7 +104,7 @@ impl RunnerSpec for PythonCommandRunner {
         RunnerType::PythonCommand.as_str_name().to_string()
     }
     fn runner_settings_proto(&self) -> String {
-        include_str!("../../protobuf/jobworkerp/runner/python_command_runner.proto").to_string()
+        SETTINGS_PROTO.clone()
     }
     fn method_proto_map(&self) -> HashMap<String, proto::jobworkerp::data::MethodSchema> {
         let mut schemas = HashMap::new();
@@ -245,8 +149,7 @@ impl RunnerSpec for PythonCommandRunner {
 #[async_trait]
 impl RunnerTrait for PythonCommandRunner {
     async fn load(&mut self, settings: Vec<u8>) -> Result<()> {
-        let settings = PythonCommandRunnerSettings::decode(settings.as_slice())
-            .context("Failed to decode PythonCommandRunnerSettings")?;
+        let (settings, env) = decode_settings(&settings)?;
 
         let temp_dir = TempDir::new().context("Failed to create temporary directory")?;
         let venv_path = temp_dir.path().join("venv");
@@ -259,7 +162,10 @@ impl RunnerTrait for PythonCommandRunner {
             "uv" // from path
         };
 
-        let output = Command::new(uv_path)
+        // `uv` gets the script's environment: a private index or proxy it needs
+        // has to be allowed for the script too.
+        let output = env
+            .command(uv_path)
             .args(["venv", &venv_path.to_string_lossy()])
             .arg("--python")
             .arg(&settings.python_version)
@@ -286,7 +192,7 @@ impl RunnerTrait for PythonCommandRunner {
 
         // install packages
         if let Some(req_spec) = &settings.requirements_spec {
-            let mut pip_cmd = Command::new(uv_path);
+            let mut pip_cmd = env.command(uv_path);
             pip_cmd.args(vec![
                 "pip",
                 "install",
@@ -327,6 +233,7 @@ impl RunnerTrait for PythonCommandRunner {
         }
 
         self.settings = Some(settings);
+        self.env = env;
         self.venv_path = Some(venv_path);
         self.temp_dir = Some(temp_dir);
 
@@ -418,7 +325,7 @@ impl RunnerTrait for PythonCommandRunner {
                 None
             };
 
-            let mut command = Command::new(&python_bin);
+            let mut command = self.env.command(&python_bin);
             command.arg("-u");
             command.arg(&script_path);
 
@@ -429,37 +336,33 @@ impl RunnerTrait for PythonCommandRunner {
             // The input goes in as a file argument; sharing the worker's stdin would let
             // the script read (and block on) the terminal when the worker runs in the foreground.
             command.stdin(std::process::Stdio::null());
-            command.stdout(std::process::Stdio::piped());
-            command.stderr(std::process::Stdio::piped());
 
-            for (key, value) in &job_args.env_vars {
-                command.env(key, value);
-            }
+            // The caller chooses the script, so its variables hide nothing and
+            // are applied last.
+            command.envs(&job_args.env_vars);
 
             if cancellation_token.is_cancelled() {
                 tracing::info!("Python command execution was cancelled before spawn");
                 return Err(JobWorkerError::CancelledError("Python command execution was cancelled before spawn".to_string()).into());
             }
 
-            let child = command.spawn().context("Failed to execute Python script")?;
-            *self.current_process_id.lock().await = child.id();
-
-            // Monitor cancellation during process execution
-            let child_id = child.id();
+            let process = self.process.insert(
+                SessionChild::spawn(&mut command, Self::STOP_GRACE)
+                    .context("Failed to execute Python script")?,
+            );
             let output = tokio::select! {
-                output_result = child.wait_with_output() => {
-                    output_result.context("Failed to wait for process")?
-                }
+                output = process.wait_with_output() => output,
                 _ = cancellation_token.cancelled() => {
                     tracing::info!("Python command execution was cancelled during process execution");
-                    if let Some(pid) = child_id {
-                        let _ = Self::kill_process_by_pid(pid);
-                    }
+                    self.stop_process().await;
                     return Err(JobWorkerError::CancelledError("Python command execution was cancelled during process execution".to_string()).into());
                 }
             };
-
-            *self.current_process_id.lock().await = None;
+            // Processes the finished script left running may be intended.
+            if let Some(mut process) = self.process.take() {
+                process.release();
+            }
+            let output = output.context("Failed to wait for process")?;
 
             let result = PythonCommandResult {
                 output: String::from_utf8_lossy(&output.stdout).to_string(),
@@ -492,6 +395,28 @@ impl RunnerTrait for PythonCommandRunner {
 
         Err(anyhow!("Stream output not supported by PythonRunner"))
     }
+}
+
+const RUNNER_NAME: &str = "PYTHON_COMMAND";
+static SETTINGS_PROTO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    inline_env_options_proto(
+        RUNNER_NAME,
+        include_str!("../../protobuf/jobworkerp/runner/python_command_runner.proto"),
+    )
+});
+
+/// The settings of a PYTHON_COMMAND worker with the environment policy they
+/// give.
+fn decode_settings(settings: &[u8]) -> Result<(PythonCommandRunnerSettings, EnvPolicy)> {
+    let settings = PythonCommandRunnerSettings::decode(settings)
+        .context("Failed to decode PythonCommandRunnerSettings")?;
+    let env = EnvPolicy::from_options(RUNNER_NAME, settings.env_options.as_ref())?;
+    Ok((settings, env))
+}
+
+/// Checks the settings of a PYTHON_COMMAND worker being created or updated.
+pub(crate) fn validate_settings(settings: &[u8]) -> Result<()> {
+    decode_settings(settings).map(drop)
 }
 
 impl UseCancelMonitoringHelper for PythonCommandRunner {
@@ -534,32 +459,19 @@ impl CancelMonitoring for PythonCommandRunner {
             }
         }
 
-        // Terminate active Python process
-        let mut cancel_flag = self.process_cancel.lock().await;
-        *cancel_flag = true;
-
-        // Forgotten once killed: the pid may later belong to another process.
-        let process_id = self.current_process_id.lock().await.take();
-        match process_id {
+        match self.process.as_ref().map(SessionChild::pid) {
             Some(pid) => {
-                let _ = Self::graceful_kill_process_by_pid(pid, Self::GRACEFUL_KILL_TIMEOUT)
-                    .await
-                    .map_err(|e| tracing::error!("Failed to kill Python process {}: {}", pid, e));
-                tracing::info!("PythonCommandRunner: cancelled process by PID: {}", pid);
+                self.stop_process().await;
+                tracing::info!("PythonCommandRunner: cancelled process {}", pid);
             }
-            _ => {
-                tracing::warn!("PythonCommandRunner: no active process to cancel");
-            }
+            None => tracing::warn!("PythonCommandRunner: no active process to cancel"),
         }
 
         Ok(())
     }
 
     async fn reset_for_pooling(&mut self) -> Result<()> {
-        let has_active_process = {
-            let process_id = self.current_process_id.lock().await;
-            process_id.is_some()
-        };
+        let has_active_process = self.process.is_some();
 
         if has_active_process {
             // Keep monitoring active during execution to allow proper cancellation
@@ -575,15 +487,6 @@ impl CancelMonitoring for PythonCommandRunner {
             }
         }
 
-        // Reset internal state when safe to do so
-        if !has_active_process {
-            let mut cancel_flag = self.process_cancel.lock().await;
-            *cancel_flag = false;
-
-            let mut process_id = self.current_process_id.lock().await;
-            *process_id = None;
-        }
-
         tracing::debug!(
             "PythonCommandRunner reset for pooling (process active: {})",
             has_active_process
@@ -592,102 +495,14 @@ impl CancelMonitoring for PythonCommandRunner {
     }
 }
 
+#[cfg(all(test, unix))]
+mod env_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod session_kill_tests;
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    mod graceful_kill {
-        use super::*;
-        use std::io::BufRead;
-        use std::os::unix::process::ExitStatusExt;
-        use std::time::{Duration, Instant};
-
-        /// A shell that ignores SIGTERM, returned once the trap is installed.
-        fn spawn_sigterm_ignoring() -> std::process::Child {
-            let mut child = std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    "trap '' TERM; echo ready; while :; do sleep 0.05; done",
-                ])
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut line = String::new();
-            std::io::BufReader::new(child.stdout.as_mut().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            assert_eq!(line.trim(), "ready");
-            child
-        }
-
-        #[tokio::test]
-        async fn returns_as_soon_as_the_process_ends_on_sigterm() {
-            let mut child = std::process::Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .unwrap();
-            let started = Instant::now();
-            PythonCommandRunner::graceful_kill_process_by_pid(child.id(), Duration::from_secs(5))
-                .await
-                .unwrap();
-            // Not reaped yet, so the process is a zombie while this waits.
-            assert!(
-                started.elapsed() < Duration::from_secs(1),
-                "{:?}",
-                started.elapsed()
-            );
-            assert_eq!(
-                child.wait().unwrap().signal(),
-                Some(nix::sys::signal::Signal::SIGTERM as i32)
-            );
-        }
-
-        #[tokio::test]
-        async fn kills_a_process_that_ignores_sigterm_after_the_grace_period() {
-            let mut child = spawn_sigterm_ignoring();
-            let grace = Duration::from_millis(200);
-            let started = Instant::now();
-            PythonCommandRunner::graceful_kill_process_by_pid(child.id(), grace)
-                .await
-                .unwrap();
-            let elapsed = started.elapsed();
-            assert!(elapsed >= grace, "{elapsed:?}");
-            assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
-            assert_eq!(
-                child.wait().unwrap().signal(),
-                Some(nix::sys::signal::Signal::SIGKILL as i32)
-            );
-        }
-
-        #[tokio::test]
-        async fn a_process_that_already_ended_is_not_an_error() {
-            let mut child = std::process::Command::new("true").spawn().unwrap();
-            let pid = child.id();
-            child.wait().unwrap();
-            let started = Instant::now();
-            PythonCommandRunner::graceful_kill_process_by_pid(pid, Duration::from_secs(5))
-                .await
-                .unwrap();
-            assert!(started.elapsed() < Duration::from_secs(1));
-        }
-
-        #[tokio::test]
-        async fn cancellation_forgets_the_killed_process() {
-            let mut child = std::process::Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .unwrap();
-            let mut runner = PythonCommandRunner::new();
-            *runner.current_process_id.lock().await = Some(child.id());
-            runner.request_cancellation().await.unwrap();
-            assert_eq!(*runner.current_process_id.lock().await, None);
-            assert_eq!(
-                child.wait().unwrap().signal(),
-                Some(nix::sys::signal::Signal::SIGTERM as i32)
-            );
-        }
-    }
 
     #[tokio::test]
     async fn test_python_runner() {
@@ -712,7 +527,11 @@ pub mod tests {
         let mut settings_bytes = Vec::new();
         settings.encode(&mut settings_bytes).unwrap();
 
-        if Command::new(UV_PATH).arg("--version").spawn().is_ok() {
+        if tokio::process::Command::new(UV_PATH)
+            .arg("--version")
+            .spawn()
+            .is_ok()
+        {
             let load_result = runner.load(settings_bytes).await;
             assert!(
                 load_result.is_ok(),
@@ -816,6 +635,7 @@ print(f"Requests version: {requests.__version__}")
                 uv_path: Some(UV_PATH.to_string()),
                 python_version: "3.11".to_string(),
                 requirements_spec: None,
+                env_options: None,
             };
 
             runner

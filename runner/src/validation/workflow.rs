@@ -589,6 +589,62 @@ do:
           successExitCodes: [0, 2]
 "#;
 
+    const RUN_SHELL_ENVIRONMENT: &str = r#"
+document: { dsl: "1.0.0-jobworkerp", namespace: t, name: run-shell-environment, version: "1.0.0" }
+do:
+  - echo:
+      run:
+        shell:
+          command: env
+          environment:
+            GREETING: hello
+            FROM_INPUT: ${ .value }
+          inheritEnvironmentNames: ["CARGO_*", HOME]
+"#;
+
+    const RUN_SHELL_ENVIRONMENT_NUMBER: &str = r#"
+document: { dsl: "1.0.0-jobworkerp", namespace: t, name: run-shell-environment-number, version: "1.0.0" }
+do:
+  - echo:
+      run:
+        shell:
+          command: env
+          environment:
+            COUNT: 2
+"#;
+
+    const RUN_SHELL_INHERIT_ENVIRONMENT_STRING: &str = r#"
+document: { dsl: "1.0.0-jobworkerp", namespace: t, name: run-shell-inherit-string, version: "1.0.0" }
+do:
+  - echo:
+      run:
+        shell:
+          command: env
+          inheritEnvironmentNames: HOME
+"#;
+
+    const RUN_SCRIPT_INHERIT_ENVIRONMENT: &str = r#"
+document: { dsl: "1.0.0-jobworkerp", namespace: t, name: run-script-inherit, version: "1.0.0" }
+do:
+  - script:
+      run:
+        script:
+          language: python
+          code: "print('hello')"
+          inheritEnvironmentNames: ["CARGO_*"]
+"#;
+
+    const RUN_SCRIPT_INHERIT_ENVIRONMENT_NUMBERS: &str = r#"
+document: { dsl: "1.0.0-jobworkerp", namespace: t, name: run-script-inherit-numbers, version: "1.0.0" }
+do:
+  - script:
+      run:
+        script:
+          language: python
+          code: "print('hello')"
+          inheritEnvironmentNames: [1]
+"#;
+
     const RUN_SHELL_RETURN_ALL: &str = r#"
 document: { dsl: "1.0.0-jobworkerp", namespace: t, name: run-shell-return-all, version: "1.0.0" }
 do:
@@ -1068,6 +1124,29 @@ do:
     #[test]
     fn run_shell_object_passes() {
         run_validate(RUN_SHELL_OBJECT).unwrap();
+    }
+
+    #[test]
+    fn run_shell_and_script_environment_pass() {
+        run_validate(RUN_SHELL_ENVIRONMENT).unwrap();
+        run_validate(RUN_SCRIPT_INHERIT_ENVIRONMENT).unwrap();
+    }
+
+    #[test]
+    fn mistyped_environment_fields_are_rejected() {
+        for (name, workflow) in [
+            ("shell environment number", RUN_SHELL_ENVIRONMENT_NUMBER),
+            (
+                "shell inheritEnvironmentNames string",
+                RUN_SHELL_INHERIT_ENVIRONMENT_STRING,
+            ),
+            (
+                "script inheritEnvironmentNames numbers",
+                RUN_SCRIPT_INHERIT_ENVIRONMENT_NUMBERS,
+            ),
+        ] {
+            assert!(run_validate(workflow).is_err(), "{name}");
+        }
     }
 
     #[test]

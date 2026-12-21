@@ -56,7 +56,7 @@ The processes COMMAND starts inherit only this base set of the worker's environm
 
 `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`
 
-Other variables are given in `env_options` of `worker.runner_settings` (`CommandRunnerSettings`). Job args cannot give them.
+Other variables are given in `env_options` of `worker.runner_settings` (`CommandRunnerSettings`). Job args cannot give them. PYTHON_COMMAND uses the same `env_options` ([Environment of the script and uv](#environment-of-the-script-and-uv)).
 
 | Field | Meaning |
 |---|---|
@@ -75,9 +75,9 @@ Other variables are given in `env_options` of `worker.runner_settings` (`Command
 
 - Proxy variables (`HTTP_PROXY` and so on), `SSH_AUTH_SOCK` and `GIT_CONFIG_*` can carry credentials, so they are not in the base set. List them in `inherit_names` for commands that need them.
 - `vars` is stored in the worker settings. Keep secrets in the worker's environment and list only their names in `inherit_names`.
-- The jobs of a worker whose settings have an empty name, a name that is `*` alone, a name containing `=` or NUL, or a value containing NUL fail with an invalid-parameter error. Worker create and update do not check these.
+- Settings with an empty name, a name that is `*` alone, a name containing `=` or NUL, or a value containing NUL are rejected on worker create and update (temporary workers included) with an invalid-parameter error. The jobs of workers already saved with such settings fail with the same error.
 - `run_with_client` starts the process on its own terminal, so it does not inherit `TERM` from the base set. `TERM` is `xterm` unless `vars`, `inherit_names` or `inherit_all` gives it.
-- In a workflow, `run.runner` takes the same `env_options` in `settings`. `run.shell` has no settings, so use COMMAND through `run.runner` when a command needs variables outside the base set.
+- In a workflow, `run.runner` takes the same `env_options` in `settings`. `run.shell` takes `environment` and `inheritEnvironmentNames` instead (see "Environment of `run.shell` / `run.script`" in [Differences from the Official Open Workflow Specification](../workflow.md#differences-from-the-official-open-workflow-specification)).
 - This hides the worker's variables from the started processes; it does not protect the worker from callers it does not trust. Callers choose the command, and callers that run the runner directly (such as FunctionService with `runner_name`) choose the settings too. Files the worker's user can read (token files, `~/.docker/config.json`, `~/.git-credentials`, sockets under `XDG_RUNTIME_DIR` and so on) are not hidden.
 
 ### run_with_client (interactive terminal on the worker host)
@@ -95,7 +95,7 @@ Other variables are given in `env_options` of `worker.runner_settings` (`Command
 - `run_with_client` jobs are not retried. They cannot run through paths other than `EnqueueWithClientStream`, such as workflows and functions (LLM tool calls, MCP server tools), and they do not appear in tool lists; see [Streaming](../streaming.md).
 - Stopping the worker does not wait for open sessions to end. If the worker process is killed (SIGKILL, for example), processes of a session may remain.
 
-`worker.runner_settings` is `CommandRunnerSettings`. Its fields are `default_stream_timeout_ms` (used only by `run_with_client`) and the environment field `env_options` (see [Environment of the started processes](#environment-of-the-started-processes)), and everything may be omitted. Existing workers without settings keep working, but the processes they start inherit only the base set of environment variables. A worker whose settings cannot be read as `CommandRunnerSettings` is rejected on create and update with an invalid-parameter error, and its jobs fail; clear settings left in an older format.
+`worker.runner_settings` is `CommandRunnerSettings`. Its fields are `default_stream_timeout_ms` (used only by `run_with_client`) and the environment field `env_options` (see [Environment of the started processes](#environment-of-the-started-processes)), and everything may be omitted. Existing workers without settings keep working, but the processes they start inherit only the base set of environment variables. A worker whose settings cannot be read as `CommandRunnerSettings` is rejected on create and update with an invalid-parameter error, and its jobs fail; clear settings left in an older format. Settings with `default_stream_timeout_ms` of 0 are also rejected on create and update.
 
 Security: `run_with_client` gives an interactive shell on the worker host with the privileges of the worker's user and the environment variables the settings pass on. The privileges are the same as with `run`, but any command can be run interactively one after another. Run COMMAND workers as a dedicated user or on a dedicated host, and restrict who can use them.
 
@@ -112,7 +112,7 @@ Security: `run_with_client` gives an interactive shell on the worker host with t
 Time limits:
 
 - With `run_stream`, `JobRequest.timeout` (`JobData.timeout`) limits the gap between outputs, as for other streaming executions. Set 0 (no limit) or a large enough value for commands that run long without output.
-- The limit of the whole execution (`run_stream`, `run_with_client`) is `job.args.stream_timeout_ms`, or `worker.runner_settings.default_stream_timeout_ms` when unset (milliseconds, positive; no limit when both are unset). When it is exceeded the process is stopped and the stream ends with `TIMEOUT`. `stream_timeout_ms` is rejected for `run`.
+- The limit of the whole execution (`run_stream`, `run_with_client`) is `job.args.stream_timeout_ms`, or `worker.runner_settings.default_stream_timeout_ms` when unset (milliseconds, positive; no limit when both are unset). When it is exceeded the process is stopped and the stream ends with `TIMEOUT`. `stream_timeout_ms` is rejected for `run`. Settings with `default_stream_timeout_ms` of 0 are rejected on worker create and update with an invalid-parameter error.
 - `timeout_sec` bounds Docker API calls; it is not an execution time limit.
 
 Stopping:
@@ -149,6 +149,32 @@ These `job.args` fields decide what the container is connected to. All of them a
 | `network_mode` | Network to connect to, with the same values as `docker run --network`: a user-defined network name (e.g. a compose project's `<project>_default`), `bridge`, `host`, `none` or `container:<name\|id>`. Empty or unset keeps Docker's default network. Ignored when `network_disabled` is `true`. |
 
 With a user-defined network in `network_mode`, the container reaches other containers on that network by service name, for example test services started per run with `docker compose -p <project> up -d`.
+
+## PYTHON_COMMAND runner processes
+
+Like COMMAND's `run`, the script starts in a new session, and when the job is cancelled or times out, the processes the script started (including grandchildren) are stopped too. The notes in [COMMAND runner methods](#command-runner-methods) on the missing controlling terminal, processes that leave the session, a grandchild keeping standard output open, and Ctrl-C apply as well. The differences:
+
+- The grace period is 5 seconds for both a cancel and a timeout. (A cancel used to send SIGKILL, and a timeout SIGTERM, to the Python process alone.)
+- When the worker discards the runner, the processes are stopped without a grace period.
+
+### Environment of the script and uv
+
+The script and the `uv` commands that prepare its venv (`uv venv` and `uv pip install`) inherit only the base set of the worker's environment variables that COMMAND uses. (They used to inherit every variable.) Other variables are given in `env_options` of `worker.runner_settings` (`PythonCommandRunnerSettings`). The base set and the `env_options` fields and notes are those in COMMAND's [Environment of the started processes](#environment-of-the-started-processes).
+
+```json
+{
+  "python_version": "3.12",
+  "env_options": {
+    "inherit_names": ["HTTPS_PROXY", "UV_*"],
+    "vars": { "PYTHONIOENCODING": "utf-8" }
+  }
+}
+```
+
+- `uv` runs with the same environment as the script. Where `uv` needs proxy or `UV_*` variables (such as `UV_INDEX_*` credentials of a private index), add them to `inherit_names`. The script sees them as well.
+- Where HOME is not writable, also inherit `UV_CACHE_DIR`, the location of the `uv` cache, or set it in `vars`.
+- The `env_vars` of the job args are set over the environment the settings give; on the same name, `env_vars` wins. The caller chooses the script, so `env_vars` are variables the caller chooses. Keep the worker's secrets in its environment, not in `env_vars`.
+- Workflow `run.script` also runs on PYTHON_COMMAND, so its script and `uv pip install` get the same environment. Worker variables outside the base set are named in the `inheritEnvironmentNames` of `run.script`.
 
 ## GRPC runner proto sources
 

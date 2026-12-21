@@ -4,6 +4,7 @@ mod app_wrapper {
     mod call_grpc_workflow_integration_test;
     mod call_http_workflow_integration_test;
     mod nested_workflow_diagnostics_test;
+    mod run_process_environment_test;
     mod run_script_workflow_integration_test;
     mod run_stream_task_executor_integration_test;
     mod run_stream_task_executor_test;

@@ -1,6 +1,8 @@
 syntax = "proto3";
 package jobworkerp.runner;
 
+import "jobworkerp/runner/env_options.proto";
+
 // # Python Command Runner Settings
 // Configuration settings for the Python environment used to execute scripts
 message PythonCommandRunnerSettings {
@@ -28,4 +30,10 @@ message PythonCommandRunnerSettings {
     // URL pointing to a requirements.txt file to download and use
     string requirements_url = 4;
   }
+
+  // # Environment
+  // Environment of the script and of the `uv` commands that prepare its
+  // virtual environment; see EnvOptions. Proxy or `UV_*` variables `uv` needs
+  // must be listed in inherit_names, which also passes them to the script.
+  EnvOptions env_options = 5;
 }

@@ -10,7 +10,7 @@ use jobworkerp_base::error::JobWorkerError;
 use memory_utils::cache::moka::{MokaCacheImpl, UseMokaCache};
 use prost_reflect::{DynamicMessage, MessageDescriptor};
 use proto::DEFAULT_METHOD_NAME;
-use proto::jobworkerp::data::{RunnerData, RunnerId};
+use proto::jobworkerp::data::{RunnerData, RunnerId, RunnerType};
 use std::{collections::HashMap, fmt, future::Future, sync::Arc};
 
 /// Method schema used for a job: unknown method names fall back to the default
@@ -283,6 +283,12 @@ pub trait UseRunnerParserWithCache: Send + Sync {
             let runner_with_descriptor =
                 self.parse_proto_with_cache(runner_id, runner_data).await?;
             runner_with_descriptor.parse_runner_settings_data(runner_settings)?;
+            if let Ok(runner_type) = RunnerType::try_from(runner_data.runner_type) {
+                jobworkerp_runner::runner::settings_validation::validate_builtin_settings(
+                    runner_type,
+                    runner_settings,
+                )?;
+            }
             Ok(Some(runner_with_descriptor))
         }
     }

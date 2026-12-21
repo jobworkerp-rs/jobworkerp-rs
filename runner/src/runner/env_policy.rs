@@ -1,12 +1,29 @@
-//! Environment of the processes a COMMAND worker starts: the worker's
-//! variables are not passed on unless the worker settings name them.
+//! Environment of the processes a runner starts: the worker's variables are
+//! not passed on unless the worker settings name them.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 use anyhow::Result;
+use command_utils::protobuf::resolve::resolve_proto_imports;
 
-use crate::jobworkerp::runner::command_runner_settings::EnvOptions;
+use crate::jobworkerp::runner::EnvOptions;
+
+const ENV_OPTIONS_PROTO: &str = include_str!("../../protobuf/jobworkerp/runner/env_options.proto");
+const ENV_OPTIONS_PROTO_IMPORT: &str = "jobworkerp/runner/env_options.proto";
+
+/// `settings_proto` with `EnvOptions` inlined: a published settings proto is
+/// read on its own, with its first message as the settings type.
+pub(crate) fn inline_env_options_proto(runner: &str, settings_proto: &str) -> String {
+    resolve_proto_imports(
+        settings_proto,
+        &[(ENV_OPTIONS_PROTO_IMPORT, ENV_OPTIONS_PROTO)],
+    )
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "failed to inline the {runner} settings proto imports");
+        String::new()
+    })
+}
 
 /// Variables inherited by default: they carry no secrets and many commands
 /// expect them.
@@ -36,31 +53,30 @@ const DEFAULT_TERM: &str = "xterm";
 
 /// Which worker variables a started process inherits and what it sets.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct EnvPolicy {
+pub(crate) struct EnvPolicy {
     inherit_all: bool,
     inherit_names: Vec<String>,
     vars: BTreeMap<String, String>,
 }
 
 impl EnvPolicy {
-    /// Checks the options here so that a malformed name fails the worker
-    /// instead of being silently skipped when a process starts.
-    pub(super) fn from_options(options: &EnvOptions) -> Result<Self> {
-        for pattern in &options.inherit_names {
-            check_inherit_pattern(pattern)?;
-        }
-        for (name, value) in &options.vars {
-            check_var(name, value)?;
-        }
+    /// Checks the options of a `runner` worker here so that a malformed name
+    /// fails the worker instead of being silently skipped when a process
+    /// starts. Unset options are the defaults.
+    pub(crate) fn from_options(runner: &str, options: Option<&EnvOptions>) -> Result<Self> {
+        let options = options.cloned().unwrap_or_default();
+        check_options(&options).map_err(|message| {
+            crate::runner::invalid(format!("{runner} runner settings: {message}"))
+        })?;
         Ok(Self {
             inherit_all: options.inherit_all,
-            inherit_names: options.inherit_names.clone(),
-            vars: options.vars.clone().into_iter().collect(),
+            inherit_names: options.inherit_names,
+            vars: options.vars.into_iter().collect(),
         })
     }
 
     /// Environment of a process started with pipes.
-    pub(super) fn build(
+    fn build(
         &self,
         worker_env: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> Vec<(OsString, OsString)> {
@@ -69,9 +85,17 @@ impl EnvPolicy {
             .collect()
     }
 
+    /// A command for `program` started with pipes, with this environment in
+    /// place of the worker's.
+    pub(crate) fn command(&self, program: impl AsRef<OsStr>) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(program);
+        command.env_clear().envs(self.build(std::env::vars_os()));
+        command
+    }
+
     /// Environment of a process started on its own terminal: the worker's
     /// TERM describes a different terminal, so the base set does not supply it.
-    pub(super) fn build_for_terminal(
+    pub(crate) fn build_for_terminal(
         &self,
         worker_env: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> Vec<(OsString, OsString)> {
@@ -122,40 +146,54 @@ fn matches(pattern: &str, name: &str) -> bool {
     }
 }
 
-fn check_inherit_pattern(pattern: &str) -> Result<()> {
+fn check_options(options: &EnvOptions) -> Result<(), String> {
+    options
+        .inherit_names
+        .iter()
+        .try_for_each(|pattern| check_inherit_pattern(pattern))?;
+    options
+        .vars
+        .iter()
+        .try_for_each(|(name, value)| check_var(name, value))
+}
+
+fn check_inherit_pattern(pattern: &str) -> Result<(), String> {
     let name = pattern.strip_suffix('*').unwrap_or(pattern);
     if name.contains('*') {
-        Err(invalid_setting(format!(
+        Err(format!(
             "env_options.inherit_names entry {pattern:?} has `*` before its end; only a trailing `*` is allowed"
-        )))
+        ))
     } else {
         check_name("env_options.inherit_names entry", name)
     }
 }
 
-fn check_var(name: &str, value: &str) -> Result<()> {
+fn check_var(name: &str, value: &str) -> Result<(), String> {
     check_name("env_options.vars name", name)?;
     if value.contains('\0') {
-        Err(invalid_setting(format!(
-            "env_options.vars value of {name:?} contains NUL"
-        )))
+        Err(format!("env_options.vars value of {name:?} contains NUL"))
     } else {
         Ok(())
     }
 }
 
-fn check_name(what: &str, name: &str) -> Result<()> {
+fn check_name(what: &str, name: &str) -> Result<(), String> {
     if name.is_empty() || name.contains(['=', '\0']) {
-        Err(invalid_setting(format!(
-            "{what} {name:?} is empty or contains `=` or NUL"
-        )))
+        Err(format!("{what} {name:?} is empty or contains `=` or NUL"))
     } else {
         Ok(())
     }
 }
 
-fn invalid_setting(message: impl Into<String>) -> anyhow::Error {
-    crate::runner::invalid(format!("COMMAND runner settings: {}", message.into()))
+/// The worker variable tests use to see what a started process inherits.
+#[cfg(test)]
+pub(crate) mod testing {
+    /// Set by cargo on the test process, and not in the base set.
+    pub(crate) const WORKER_ONLY: &str = "CARGO_MANIFEST_DIR";
+
+    pub(crate) fn worker_value() -> String {
+        std::env::var(WORKER_ONLY).expect("cargo sets CARGO_MANIFEST_DIR on tests")
+    }
 }
 
 #[cfg(test)]
@@ -189,7 +227,7 @@ mod tests {
     }
 
     fn policy(options: EnvOptions) -> EnvPolicy {
-        EnvPolicy::from_options(&options).unwrap()
+        EnvPolicy::from_options("COMMAND", Some(&options)).unwrap()
     }
 
     fn names(env: &[(OsString, OsString)]) -> Vec<String> {
@@ -251,8 +289,27 @@ mod tests {
     }
 
     #[test]
-    fn empty_options_are_the_default() {
+    fn empty_or_unset_options_are_the_default() {
         assert_eq!(policy(EnvOptions::default()), EnvPolicy::default());
+        assert_eq!(
+            EnvPolicy::from_options("COMMAND", None).unwrap(),
+            EnvPolicy::default()
+        );
+    }
+
+    #[test]
+    fn the_error_names_the_runner() {
+        let options = EnvOptions {
+            inherit_names: vec!["*".to_string()],
+            ..Default::default()
+        };
+        let error = EnvPolicy::from_options("PYTHON_COMMAND", Some(&options)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("PYTHON_COMMAND runner settings:"),
+            "{error:#}"
+        );
     }
 
     /// A trailing `*` matches a prefix; any other name matches exactly.
@@ -363,20 +420,26 @@ mod tests {
     #[test]
     fn malformed_inherit_names_are_rejected() {
         for name in ["", "*", "A*B", "*A", "A**", "A=B", "A\0B"] {
-            assert_invalid(EnvPolicy::from_options(&EnvOptions {
-                inherit_names: vec![name.to_string()],
-                ..Default::default()
-            }));
+            assert_invalid(EnvPolicy::from_options(
+                "COMMAND",
+                Some(&EnvOptions {
+                    inherit_names: vec![name.to_string()],
+                    ..Default::default()
+                }),
+            ));
         }
     }
 
     #[test]
     fn malformed_vars_are_rejected() {
         for (key, value) in [("", "v"), ("A=B", "v"), ("A\0B", "v"), ("A", "x\0y")] {
-            assert_invalid(EnvPolicy::from_options(&EnvOptions {
-                vars: HashMap::from([(key.to_string(), value.to_string())]),
-                ..Default::default()
-            }));
+            assert_invalid(EnvPolicy::from_options(
+                "COMMAND",
+                Some(&EnvOptions {
+                    vars: HashMap::from([(key.to_string(), value.to_string())]),
+                    ..Default::default()
+                }),
+            ));
         }
     }
 
@@ -387,6 +450,6 @@ mod tests {
             vars: HashMap::from([("PATH".to_string(), String::new())]),
             ..Default::default()
         };
-        assert!(EnvPolicy::from_options(&options).is_ok());
+        assert!(EnvPolicy::from_options("COMMAND", Some(&options)).is_ok());
     }
 }

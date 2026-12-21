@@ -840,7 +840,7 @@ impl TaskExecutorTrait<'_> for RunTaskExecutor {
                     .execute_by_jobworkerp(
                         cx.clone(),
                         normalized.runner_name,
-                        None,
+                        normalized.settings,
                         None,
                         normalized.arguments,
                         task_name,

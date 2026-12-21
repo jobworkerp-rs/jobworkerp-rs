@@ -314,6 +314,7 @@ mod tests {
             position,
             owner: None,
             wait: false,
+            completed: false,
         }
     }
 }

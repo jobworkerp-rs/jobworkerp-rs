@@ -736,6 +736,14 @@ mod tests {
     }
 
     #[test]
+    fn invalid_builtin_settings_are_rejected() -> Result<()> {
+        TEST_RUNTIME.block_on(async {
+            let app = create_test_app(false).await?;
+            crate::app::worker::assert_invalid_builtin_settings_are_rejected(&app).await
+        })
+    }
+
+    #[test]
     fn test_integrated() -> Result<()> {
         // test create 3 workers and find list and update 1 worker and find list and delete 1 worker and find list
         TEST_RUNTIME.block_on(async {

@@ -84,7 +84,7 @@ This check covers only workers whose settings specify a workflow. Keep these cas
 |-------|------|-------------|
 | `id` | string | Unique identifier for the workflow execution (UUID v7) |
 | `output` | string | Result of the workflow execution (JSON or plain string) |
-| `position` | string | Execution position in JSON Pointer format. When `status` is `Waiting`, this is the resume position and can be passed as the `position` of `from_checkpoint`. This value alone does not indicate that a checkpoint was saved |
+| `position` | string | Execution position in JSON Pointer format. When `status` is `Waiting`, this is the position of the task that waited (the resume position) and can be passed as the `position` of `from_checkpoint`. This value alone does not indicate that a checkpoint was saved |
 | `status` | WorkflowStatus | Execution status: `Completed`, `Faulted`, `Cancelled`, `Running`, `Waiting`, `Pending` (internal status, typically not seen in final results) |
 | `error_message` | string (optional) | Error details if the workflow failed |
 
@@ -100,12 +100,24 @@ This check covers only workers whose settings specify a workflow. Keep these cas
 
 | Placement | Behavior |
 |---|---|
-| A task in `do`, including top-level `do` | If another task follows, the workflow waits with that task as the resume position |
+| A task in `do`, including top-level `do` | The workflow waits after the task completes. The resume position is that task itself. It waits even when no task follows |
 | A task in a `for` body | `then: wait` causes a runtime `configuration` error. This restriction also applies inside a nested `do` |
-| The `for` task itself | Waits after all iterations have completed |
-| A task in a `fork` branch | Waiting and resuming are outside the supported behavior. Place wait points outside `fork`; nesting the task in a `do` inside a branch does not change this |
+| The `do`, `for` or `try` task itself | The `then` of these tasks themselves is not applied, so they do not wait. Specify `then: wait` on a task inside them |
+| A task in a `fork` branch or in the `catch` of `try` | Waiting and resuming are outside the supported behavior. Place wait points outside them; nesting the task in a `do` does not change this |
 
-Passing schema validation does not guarantee that waiting and resuming are supported at that placement. If a nested `do` ends with a wait, execution resumes at the next task in the enclosing sequence. If there is no later task in the workflow, it completes without waiting and has status `Completed`.
+Passing schema validation does not guarantee that waiting and resuming are supported at that placement.
+
+On resume, the task that waited is treated as completed with its saved output (or the `resume_output`, when given), and the run continues after it, the same way it would have without the wait.
+
+- The next task receives that value as its input (`.`).
+- If a nested `do` ends with the wait, that `do` ends with the value and the run continues with the next task of the enclosing sequence.
+- If no task follows, the workflow completes with the value as its output.
+- The `output.as` and `export.as` of the task that waited were applied before the wait and are not applied again. Context values it exported keep their values from before the wait.
+
+On the way to the resume position:
+
+- The `if` and `input.from` of the enclosing tasks (such as the `do` that contains the resume position) are evaluated with a value that is not the output of the preceding task. Do not put `if` or `input.from` on the tasks that enclose a resume position.
+- After resuming, `then` cannot go back to a task before the resume position.
 
 To save checkpoints, set `checkpointing.enabled: true` in the workflow definition and provide `execution_id` at execution time. `execution_id` is not generated automatically. The `position` in a `Waiting` result identifies the resume position, but does not guarantee that a checkpoint was saved. Resuming requires a saved checkpoint.
 
@@ -116,10 +128,14 @@ Resume with `from_checkpoint` in the job arguments. A resumed run does not use t
 | Field | Description |
 |---|---|
 | `position` | The resume position. Pass the `position` of the `Waiting` result |
-| `resume_output` (optional) | The value to resume with. It becomes the output of the checkpointed task, the flow continues with the next task, and the workflow reads it as `$user_input`. Like `input`, it is read as JSON if it parses, otherwise as the string itself (to pass `123` as a string, quote it: `"123"`) |
-| `data` (optional) | The checkpoint content. When set, it is used instead of the saved checkpoint, for this run only, and is not saved |
+| `resume_output` (optional) | The value to resume with. It becomes the output of the task that waited and the input (`.`) of the next task, and the workflow can also read it as `$user_input`. Like `input`, it is read as JSON if it parses, otherwise as the string itself (to pass `123` as a string, quote it: `"123"`) |
+| `data` (optional) | The checkpoint content. When set, it is used instead of the saved checkpoint, for this run only, and is not saved. The task at `position` runs from the state in `data` |
+
+With `data`, `position` is the task to run, unlike the `position` of a `Waiting` result (the task that waited). To continue after a wait, pass the position of the task after it.
 
 Without `data`, the run reads the checkpoint saved under `execution_id`. If `execution_id` is missing, checkpointing is disabled in the workflow, or no checkpoint is saved at the position, the job fails with an invalid parameter error and the workflow does not start.
+
+Wait checkpoints saved by versions that saved them at the next task, not at the task that waited, still resume as before: the task at their position runs from the saved state. Conversely, a worker of such a version that resumes a wait saved by a newer version runs the task that waited again and waits once more. When upgrading, upgrade every worker before resuming waiting runs; the same applies when downgrading.
 
 The worker that receives the resume job must be able to read the saved checkpoint. Checkpoints are saved in Redis only with `checkpointing.storage: redis` and Scalable storage; otherwise they are kept in the process memory. When workers run in several processes, use `storage: redis` with Scalable storage.
 
@@ -128,6 +144,8 @@ A worker whose settings fix the workflow (with `allow_workflow_source_override` 
 - `data` is rejected. Use `resume_output` to resume from a wait.
 - It resumes only from checkpoints that a run with the same settings saved at `then: wait`. Checkpoints saved by other workers or by running the runner directly, by tasks with `checkpoint: true`, or by versions before this restriction are not resumable.
 - Updating the worker settings makes runs that were already waiting impossible to resume. Finish waiting runs before updating the settings. For the same reason, finish waiting runs before upgrading to a version with this restriction.
+
+When a worker that untrusted callers can enqueue jobs on waits, treat `resume_output` as untrusted, like the job input, and check it with the `input.schema` of the task after the one that waited. The `output.as` and `export.as` of the task that waited are not applied on resume, so they cannot check it. When the wait is at the end of the workflow, the value becomes the workflow output as is.
 
 Conversely, checkpoints that such a worker saved hold the `workflow_context` of its settings, so workers that do not fix the workflow and direct runs of the runner cannot resume from them.
 
@@ -512,7 +530,11 @@ The jobworkerp-rs workflow DSL adopts the logic construction aspects of the offi
 
 `run.shell`, `run.container`, and `run.workflow` are not exact copies of the official task definitions:
 
-- `run.shell`: `withMemoryMonitoring`, `treatNonzeroAsError`, and `successExitCodes` are jobworkerp extensions. They affect monitoring and exit-code-to-task-failure handling.
+- `run.shell`: `withMemoryMonitoring`, `treatNonzeroAsError`, `successExitCodes`, and `inheritEnvironmentNames` are jobworkerp extensions. The first three affect monitoring and exit-code-to-task-failure handling.
+- Environment of `run.shell` / `run.script`: the started processes inherit only the base set of the worker's environment variables ([Environment of the started processes](runners/builtin.md#environment-of-the-started-processes)). For `run.script` this holds for `uv pip install` too ([Environment of the script and uv](runners/builtin.md#environment-of-the-script-and-uv)).
+  - `environment` (a map of names to values): variables to set. In `run.shell` the values are evaluated as runtime expressions, and one that does not evaluate to a string is a `configuration` error; names are not evaluated. In `run.script` the values are not evaluated either.
+  - `inheritEnvironmentNames` (a list of names): names of further worker variables to inherit besides the base set. A trailing `*` matches every name with that prefix. It is not evaluated as runtime expressions, so the names come from the workflow alone.
+  - For `run.shell`, both are saved in the settings (`env_options`) of the temporary worker that runs COMMAND. For `run.script`, `environment` goes into the job args (`env_vars`) and `inheritEnvironmentNames` into the PYTHON_COMMAND settings (`env_options.inherit_names`). Both are saved, so do not put secrets in `environment` values (in `run.shell`, values given through `$_secrets` or jq's `env` are saved as evaluated). Keep secrets in the worker's environment and name them in `inheritEnvironmentNames`.
 - `run.container`: `timeoutSec`, `treatNonzeroAsError`, and `successExitCodes` are jobworkerp extensions. They affect job timeout and exit-code-to-task-failure handling.
 - `await` is a common run option available on **every** `run.*` instance (`run.runner`, `run.function`, `run.worker`, `run.script`, `run.workflow`, `run.shell`, `run.container`). `await: false` enqueues the job fire-and-forget without waiting and continues with the current task input as the task output. The default is `await: true`. (Under `useStreaming: true`, `await: false` is rejected because streaming must collect a runner result.)
 - `return` is available on the process tasks `run.script`, `run.shell`, and `run.container` because those produce a process result `{code, stdout, stderr}`; runner / function / worker / workflow have runner-defined output types and reject `return`. `return` accepts `stdout`, `stderr`, `code`, `all`, and `none`; the default is `stdout` (the **raw stdout string**), and `return: all` produces `{code, stdout, stderr}`. For `run.script`, the default `stdout` returns the raw stdout text as-is — it is no longer auto-parsed as JSON, matching the Open Workflow v1.0.0 process-result contract. To consume structured output, have the script print JSON and parse the returned string, or use `return: all`.
@@ -532,6 +554,9 @@ do:
         shell:
           command: echo
           args: ["hello"]
+          environment:
+            GREETING: ${ .greeting }
+          inheritEnvironmentNames: ["HTTPS_PROXY"]
   - boxed:
       run:
         container:
@@ -551,6 +576,7 @@ do:
 - **await / return scope**: `await` is supported on every `run.*` instance (`await: false` = fire-and-forget). `return` is available on the process tasks (script / shell / container); runner / function / worker / workflow reject it. Under `useStreaming: true`, `await: false` is rejected for all instances (and `run.script` itself does not support `useStreaming: true`).
 - **Authentication & secret management**: `use.authentications` (named bearer/basic policies referenced via `authentication: { use: <name> }`), `use.secrets` (declared secret names), the official `secretBasedAuthenticationPolicy` (`bearer: { use: <name> }` / `basic: { use: <name> }`), and the `$secrets` variable are supported for `call: http` endpoint authentication. Secret values are never written in the workflow definition: declare names under `use.secrets` and supply each value through the `WORKFLOW_SECRET_<UPPER_SNAKE_NAME>` environment variable (e.g. `github-token` → `WORKFLOW_SECRET_GITHUB_TOKEN`). For a bearer secret the env value is the token string (or `{"token": "..."}` JSON); for basic it is `{"username": "...", "password": "..."}` JSON. A scheme value can be bound to a secret in three ways: (1) the official `bearer: { use: <name> }` / `basic: { use: <name> }` reference; (2) a runtime expression `bearer: { token: "${ $secrets.<name> }" }`; (3) a literal inline value (discouraged for credentials). Only names declared in `use.secrets` resolve, for both `{ use }` and `$secrets`; an undeclared reference is an `authorization` error and the environment is not read (it does not silently expand to a jq `null` or an empty Liquid string). `$secrets` is injected only for `call` task evaluation and is never written back to the workflow context. `secrets` is a reserved name: a workflow input containing `{"secrets": {...}}` cannot override the `$secrets` (authentication material) seen during expression evaluation. Secret-derived `Authorization` header values are masked in debug logs. The `digest` / `oauth2` / `oidc` / `certificate` schemes are not yet supported. (Other credentials such as LLM API keys are still managed through Runner settings or environment variables.)
 - **Secrets passed with a run (`_secrets`)**: `$secrets` is available only to `call` tasks. To hand a secret to other tasks, such as a CI job token given to a COMMAND as `stdin`, pass it in the workflow context under the reserved key `_secrets` (the `workflow_context` of the job arguments or the runner settings, e.g. `{"_secrets": {"token": "..."}}`) and reference it as `${ $_secrets.token }`. Every string under `_secrets` is masked in the logs: the engine's debug logs of task input, output and arguments, the debug logs of the arguments and runner settings of the jobs it enqueues, and the `_secrets` of a WORKFLOW job's `workflow_context`. A value shorter than 4 characters is masked only where a whole log string equals it, since replacing it inside other strings would leave little of the log readable. Numbers and booleans are not masked, and only the `_secrets` the run started with (or resumed with from a checkpoint) count; values a `set` or `export` writes there later do not. The values are not masked where they are stored or returned: job arguments kept with job results, checkpoints of the context, task output (including OpenTelemetry span attributes), and output a command prints. A value transformed by an expression no longer matches and is not masked either. Give a secret to a command through `stdin`, not `args`, which the COMMAND runner logs at info level.
+- **Output schema validation**: `output.schema` (of tasks and of the workflow) is accepted by the schema but not validated. To check a value, use the `input.schema` of the next task
 - **Catalogs & extensions**: `use.catalogs` (external collections of reusable components), `use.extensions` (pre/post task processing injection), and `use.functions` (external function definitions) are not supported
 - **Lifecycle events**: CloudEvents-based workflow/task state change notifications are not supported. Instead, real-time monitoring is available via gRPC streaming
 

@@ -9,12 +9,12 @@ use futures::StreamExt;
 use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};
 
 use super::CommandRunnerImpl;
-use super::session::SessionHandle;
-use super::session_child::SessionChild;
-use super::session_tests::{WAIT, alive, assert_stopped, read_pid, runner_with_token, shell};
+use super::session_tests::{runner_with_token, shell};
 use crate::jobworkerp::runner::CommandResult;
 use crate::runner::RunnerTrait;
 use crate::runner::cancellation::CancelMonitoring;
+use crate::runner::process_session::testing::{WAIT, alive, assert_stopped, kill_now, read_pid};
+use crate::runner::process_session::{SessionChild, SessionHandle};
 
 /// A shell that starts a grandchild, records its pid and waits for it.
 fn waiting_for_grandchild(pidfile: &Path) -> Vec<u8> {
@@ -127,10 +127,7 @@ async fn a_finished_run_leaves_detached_processes_running() {
     result.unwrap();
     let pid = read_pid(&pidfile).await;
     let still_running = alive(pid);
-    let _ = nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid),
-        nix::sys::signal::Signal::SIGKILL,
-    );
+    kill_now(pid);
     assert!(still_running, "the detached process was stopped");
 }
 
@@ -188,8 +185,11 @@ async fn stopping_a_stream_from_outside_after_the_command_exited_stops_the_grand
 /// session; stopping from outside must not signal that session.
 #[tokio::test]
 async fn stopping_a_stream_from_outside_leaves_a_session_that_reused_the_pid() {
-    let mut unrelated =
-        SessionChild::spawn(tokio::process::Command::new("sleep").arg("300")).unwrap();
+    let mut unrelated = SessionChild::spawn(
+        tokio::process::Command::new("sleep").arg("300"),
+        Duration::from_secs(5),
+    )
+    .unwrap();
     let pid = unrelated.pid();
 
     let mut runner = CommandRunnerImpl::new();

@@ -8,17 +8,11 @@ use jobworkerp_base::codec::{ProstMessageCodec, UseProstCodec};
 
 use super::CommandRunnerImpl;
 use super::session_tests::{finish, session, shell, start};
-use crate::jobworkerp::runner::command_runner_settings::EnvOptions;
+use crate::jobworkerp::runner::EnvOptions;
 use crate::jobworkerp::runner::{CommandArgs, CommandResult, CommandRunnerSettings};
+use crate::runner::env_policy::testing::{WORKER_ONLY, worker_value};
 use crate::runner::terminal_session::assert_invalid;
 use crate::runner::{RunnerSpec, RunnerTrait};
-
-/// Set by cargo on the test process, and not in the base set.
-const WORKER_ONLY: &str = "CARGO_MANIFEST_DIR";
-
-fn worker_value() -> String {
-    std::env::var(WORKER_ONLY).expect("cargo sets CARGO_MANIFEST_DIR on tests")
-}
 
 /// What the started process sees as `name`, bracketed so that an unset
 /// variable prints `[]`.

@@ -72,7 +72,8 @@ message DockerRunnerSettings {
     // # Default Stream Timeout (milliseconds)
     // Upper limit of the whole execution for the `run_stream` and
     // `run_with_client` methods when the job does not set
-    // DockerArgs.stream_timeout_ms. Must be positive; unset means no limit.
+    // DockerArgs.stream_timeout_ms. Must be positive (zero fails worker create and
+    // update); unset means no limit.
     // Lets operators bound how long a streaming execution or an interactive
     // session of this worker can run.
     optional uint64 default_stream_timeout_ms = 14;

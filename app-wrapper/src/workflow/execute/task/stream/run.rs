@@ -616,7 +616,7 @@ async fn prepare_streaming_job(
                 metadata.clone(),
                 timeout_sec,
                 normalized.runner_name,
-                None,
+                normalized.settings,
                 None,
                 normalized.arguments,
                 task_name,

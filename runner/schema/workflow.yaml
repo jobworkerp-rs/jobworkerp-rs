@@ -806,6 +806,13 @@ $defs:
             description: Environment variables for script execution
             additionalProperties:
               type: string
+          inheritEnvironmentNames: &inheritEnvironmentNames
+            type: array
+            title: InheritEnvironmentNames
+            description: "Names of further worker environment variables the process inherits besides the base set. A trailing `*` matches every name with that prefix. Not evaluated as runtime expressions. (jobworkerp extension)"
+            default: []
+            items:
+              type: string
         oneOf:
           - required: [code]
           - required: [source]
@@ -843,6 +850,13 @@ $defs:
           workingDir:
             type: string
             title: ShellWorkingDirectory
+          environment:
+            type: object
+            title: ShellEnvironmentVariables
+            description: "Environment variables set on the command. Values are evaluated as runtime expressions and must evaluate to strings; names are not evaluated."
+            additionalProperties:
+              type: string
+          inheritEnvironmentNames: *inheritEnvironmentNames
           withMemoryMonitoring:
             type: boolean
             title: ShellMemoryMonitoring

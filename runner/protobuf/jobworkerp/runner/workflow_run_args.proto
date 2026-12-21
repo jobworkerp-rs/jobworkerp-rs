@@ -67,8 +67,9 @@ message WorkflowRunArgs {
     }
 
     // # Checkpoint Data
-    // If specified, the run resumes from this data instead of the saved checkpoint.
-    // The data is used only for this run and is not saved.
+    // If specified, the run resumes from this data instead of the saved checkpoint: the
+    // task at position runs from this state. The data is used only for this run and is
+    // not saved.
     // If the settings specify workflow_source and allow_workflow_source_override is false,
     // setting it fails the job. To resume a run waiting for human input, use resume_output.
     optional CheckPointContext data = 1;
@@ -77,12 +78,16 @@ message WorkflowRunArgs {
     // The position as json pointer in the workflow where this checkpoint is defined
     // Must be a valid position string as defined in the workflow definition
     // Without data, the run resumes from the checkpoint saved at this position under
-    // execution_id (execution_id is required), and fails if there is none.
+    // execution_id (execution_id is required), and fails if there is none. For a wait,
+    // that is the position of the task that waited (WorkflowResult.position): the task
+    // counts as completed and the run continues after it.
+    // With data, it is the task to run, so to continue after a wait pass the next task.
     string position = 2;
 
     // # Resume Output
     // The value the run resumes with: it becomes the output of the checkpointed task, the
-    // flow continues with the next task, and the workflow reads it as `$user_input`.
+    // flow continues with the next task (which receives it as its input when resuming a
+    // wait), and the workflow reads it as `$user_input`.
     // Read like input: JSON if the string parses as JSON, otherwise the string itself
     // (pass "123" with the quotes to resume with a string that looks like JSON).
     // If the settings specify workflow_source and allow_workflow_source_override is false,

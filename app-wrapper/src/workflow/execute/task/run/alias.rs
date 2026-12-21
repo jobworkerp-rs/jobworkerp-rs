@@ -20,6 +20,8 @@ pub(crate) struct NormalizedRun {
     pub(crate) using: Option<String>,
     pub(crate) await_completion: bool,
     pub(crate) return_type: workflow::ProcessReturnType,
+    /// Settings of the runner worker; `None` keeps the runner's defaults.
+    pub(crate) settings: Option<Value>,
 }
 
 impl NormalizedRun {
@@ -81,7 +83,7 @@ pub(crate) fn interpret_run_alias<E: UseExpressionTransformer>(
         message: "Failed to serialize run alias".to_string(),
         detail: e.to_string(),
     })?;
-    let alias_map = match alias_value {
+    let mut alias_map = match alias_value {
         Value::Object(map) => map,
         other => {
             return Err(AliasError::Configuration {
@@ -90,14 +92,84 @@ pub(crate) fn interpret_run_alias<E: UseExpressionTransformer>(
             });
         }
     };
+    let settings = take_shell_settings::<E>(&mut alias_map, raw_input.clone(), expression)?;
     let (alias_map, preserved_workflow_data) = preserve_workflow_data(alias_map);
     let mut transformed =
         E::transform_map(raw_input, alias_map, expression).map_err(AliasError::Transform)?;
     restore_workflow_data(&mut transformed, preserved_workflow_data);
-    normalize_alias_value(transformed).map_err(|e| AliasError::Configuration {
-        message: "Failed to normalize run alias".to_string(),
-        detail: e.to_string(),
-    })
+    normalize_alias_value(transformed)
+        .map(|normalized| NormalizedRun {
+            settings,
+            ..normalized
+        })
+        .map_err(|e| AliasError::Configuration {
+            message: "Failed to normalize run alias".to_string(),
+            detail: e.to_string(),
+        })
+}
+
+/// COMMAND settings for the environment of `run.shell`, taken out of the alias
+/// before it is evaluated: names are never evaluated, so an inherited name
+/// cannot come from the task input and expose a worker variable, and the
+/// environment does not reach the COMMAND arguments.
+fn take_shell_settings<E: UseExpressionTransformer>(
+    alias_map: &mut Map<String, Value>,
+    raw_input: Arc<Value>,
+    expression: &ExpressionContext,
+) -> Result<Option<Value>, AliasError> {
+    let taken = alias_map
+        .get_mut("shell")
+        .and_then(Value::as_object_mut)
+        .map(|shell| {
+            (
+                shell.remove("environment"),
+                shell.remove("inheritEnvironmentNames"),
+            )
+        });
+    match taken {
+        None | Some((None, None)) => Ok(None),
+        Some((environment, inherit_names)) => {
+            let vars = match environment {
+                Some(Value::Object(environment)) => {
+                    evaluate_environment::<E>(environment, raw_input, expression)?
+                }
+                _ => Map::new(),
+            };
+            Ok(Some(json!({
+                "env_options": {
+                    "vars": vars,
+                    "inherit_names": inherit_names.unwrap_or_else(|| json!([])),
+                }
+            })))
+        }
+    }
+}
+
+fn evaluate_environment<E: UseExpressionTransformer>(
+    environment: Map<String, Value>,
+    raw_input: Arc<Value>,
+    expression: &ExpressionContext,
+) -> Result<Map<String, Value>, AliasError> {
+    let not_strings = |detail: String| AliasError::Configuration {
+        message: "run.shell.environment values must be strings".to_string(),
+        detail,
+    };
+    match E::transform_map(raw_input, environment, expression).map_err(AliasError::Transform)? {
+        Value::Object(vars) => vars
+            .into_iter()
+            .map(|(name, value)| match value {
+                Value::String(_) => Ok((name, value)),
+                other => Err(not_strings(format!(
+                    "{name} evaluated to {}",
+                    type_name(&other)
+                ))),
+            })
+            .collect(),
+        other => Err(not_strings(format!(
+            "environment evaluated to {}",
+            type_name(&other)
+        ))),
+    }
 }
 
 fn preserve_workflow_data(
@@ -280,6 +352,7 @@ fn normalize_shell(shell: Value, process_options: ProcessOptions) -> Result<Norm
         using: None,
         await_completion: process_options.await_completion,
         return_type: process_options.return_type,
+        settings: None,
     })
 }
 
@@ -309,6 +382,7 @@ fn normalize_container(container: Value, process_options: ProcessOptions) -> Res
         using: None,
         await_completion: process_options.await_completion,
         return_type: process_options.return_type,
+        settings: None,
     })
 }
 
@@ -339,6 +413,7 @@ fn normalize_workflow(workflow: Value, process_options: ProcessOptions) -> Resul
         using: Some("run".to_string()),
         await_completion: process_options.await_completion,
         return_type: workflow::ProcessReturnType::Stdout,
+        settings: None,
     })
 }
 
@@ -867,6 +942,109 @@ do:
         assert_eq!(
             normalized.arguments["input"],
             r#"{"child_value":"from-parent"}"#
+        );
+    }
+
+    fn shell_with_environment(
+        environment: &[(&str, &str)],
+        inherit: &[&str],
+    ) -> RunTaskConfiguration {
+        RunTaskConfiguration::Shell(RunShell {
+            await_: true,
+            return_: ProcessReturnType::Stdout,
+            shell: ShellConfiguration::Variant1 {
+                args: vec!["-c".to_string(), "env".to_string()],
+                command: "sh".to_string(),
+                environment: environment
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                inherit_environment_names: inherit.iter().map(|name| name.to_string()).collect(),
+                success_exit_codes: Vec::new(),
+                treat_nonzero_as_error: None,
+                with_memory_monitoring: None,
+                working_dir: None,
+            },
+        })
+    }
+
+    fn interpret_with_input(
+        run: &RunTaskConfiguration,
+        input: Value,
+    ) -> Result<NormalizedRun, AliasError> {
+        interpret_run_alias::<TestTransformer>(run, Arc::new(input), &ExpressionContext::new())
+    }
+
+    #[test]
+    fn shell_environment_becomes_command_settings_not_arguments() {
+        let run = shell_with_environment(&[("GREETING", "hello")], &["CARGO_*"]);
+
+        let normalized = interpret_with_input(&run, json!({})).unwrap();
+
+        assert_eq!(
+            normalized.settings,
+            Some(json!({
+                "env_options": { "vars": { "GREETING": "hello" }, "inherit_names": ["CARGO_*"] }
+            }))
+        );
+        assert_eq!(
+            normalized.arguments,
+            json!({ "command": "sh", "args": ["-c", "env"] })
+        );
+    }
+
+    #[test]
+    fn shell_without_environment_has_no_settings() {
+        for run in [
+            shell_with_environment(&[], &[]),
+            RunTaskConfiguration::Shell(RunShell {
+                await_: true,
+                return_: ProcessReturnType::Stdout,
+                shell: ShellConfiguration::Variant0("env".to_string()),
+            }),
+        ] {
+            assert_eq!(
+                interpret_with_input(&run, json!({})).unwrap().settings,
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn shell_environment_values_are_evaluated_but_not_names() {
+        let run = shell_with_environment(&[("${ .name }", "${ .value }")], &[]);
+
+        let normalized =
+            interpret_with_input(&run, json!({ "name": "N", "value": "from-input" })).unwrap();
+
+        assert_eq!(
+            normalized.settings.unwrap()["env_options"]["vars"],
+            json!({ "${ .name }": "from-input" })
+        );
+    }
+
+    #[test]
+    fn a_shell_environment_value_that_is_not_a_string_is_rejected() {
+        let run = shell_with_environment(&[("COUNT", "${ .count }")], &[]);
+
+        let err = interpret_with_input(&run, json!({ "count": 2 })).unwrap_err();
+
+        assert!(
+            matches!(&err, AliasError::Configuration { detail, .. } if detail.contains("COUNT")),
+            "{err:?}"
+        );
+    }
+
+    /// The inherited names come from the workflow alone, never from its input.
+    #[test]
+    fn shell_inherit_environment_names_are_not_evaluated() {
+        let run = shell_with_environment(&[], &["${ .name }"]);
+
+        let normalized = interpret_with_input(&run, json!({ "name": "SECRET_*" })).unwrap();
+
+        assert_eq!(
+            normalized.settings.unwrap()["env_options"]["inherit_names"],
+            json!(["${ .name }"])
         );
     }
 

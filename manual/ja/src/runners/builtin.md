@@ -57,7 +57,7 @@ COMMAND が起動するプロセスは、Worker の環境変数のうち次の�
 
 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`LANG`、`LANGUAGE`、`LC_*`、`TZ`、`TMPDIR`、`TERM`、`XDG_RUNTIME_DIR`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`、`XDG_DATA_HOME`、`SSL_CERT_FILE`、`SSL_CERT_DIR`
 
-ほかの変数は `worker.runner_settings`（`CommandRunnerSettings`）の `env_options` で指定します。job の args では指定できません。
+ほかの変数は `worker.runner_settings`（`CommandRunnerSettings`）の `env_options` で指定します。job の args では指定できません。PYTHON_COMMAND も同じ `env_options` を使います（[スクリプトと uv の環境変数](#スクリプトと-uv-の環境変数)）。
 
 | 項目 | 意味 |
 |---|---|
@@ -76,9 +76,9 @@ COMMAND が起動するプロセスは、Worker の環境変数のうち次の�
 
 - proxy の変数（`HTTP_PROXY` など）、`SSH_AUTH_SOCK`、`GIT_CONFIG_*` は認証情報を含むことがあるので、基本の集合に入れていません。必要なコマンドでは `inherit_names` に書いてください。
 - `vars` は Worker の settings として保存されます。秘密は Worker の環境変数に置き、`inherit_names` で名前だけを指定してください。
-- 空の名前、`*` だけの名前、`=` や NUL を含む名前、NUL を含む値を書いた settings を持つ Worker では、ジョブが入力パラメータのエラーで失敗します。Worker の作成・更新の時点では検査されません。
+- 空の名前、`*` だけの名前、`=` や NUL を含む名前、NUL を含む値を書いた settings は、Worker の作成・更新（一時 Worker を含む）が入力パラメータのエラーになります。すでに保存されている Worker では、ジョブが同じエラーで失敗します。
 - `run_with_client` は自分の端末でプロセスを起動するので、基本の集合の `TERM` は引き継ぎません。`TERM` は、`vars`、`inherit_names`、`inherit_all` で与えない限り `xterm` です。
-- workflow の `run.runner` では、`settings` に同じ `env_options` を書けます。`run.shell` には settings がないので、基本の集合以外の変数が要る場合は `run.runner` で COMMAND を使ってください。
+- workflow の `run.runner` では、`settings` に同じ `env_options` を書けます。`run.shell` では `environment` と `inheritEnvironmentNames` で指定します（[公式Open Workflow仕様との違い](../workflow.md#公式open-workflow仕様との違い)の「`run.shell` / `run.script` の環境変数」）。
 - これは起動したプロセスから Worker の環境変数を隠す機能で、信頼しない呼び出し側から Worker を守るものではありません。実行するコマンドは呼び出し側が決めますし、runner を直接実行する経路（FunctionService の `runner_name` など）では settings も呼び出し側が決めます。また、Worker の実行ユーザーが読めるファイル（トークンのファイル、`~/.docker/config.json`、`~/.git-credentials`、`XDG_RUNTIME_DIR` の下のソケットなど）は隠せません。
 
 ### run_with_client（Worker ホストの対話端末）
@@ -96,7 +96,7 @@ COMMAND が起動するプロセスは、Worker の環境変数のうち次の�
 - `run_with_client` のジョブは retry されません。また、workflow、function（LLM のツール呼び出し、MCP サーバーのツール）など `EnqueueWithClientStream` 以外の経路からは実行できず、ツールの一覧にも現れません（[ストリーミング](../streaming.md)を参照）。
 - Worker の停止は、開いているセッションの終了を待ちません。Worker のプロセスが強制終了（SIGKILL など）された場合は、セッションのプロセスが残ることがあります。
 
-`worker.runner_settings` は `CommandRunnerSettings` です。項目は `default_stream_timeout_ms`（`run_with_client` だけが使います）と、環境変数の `env_options`（[起動したプロセスの環境変数](#起動したプロセスの環境変数)）で、すべて省略できます。settings を持たない既存の Worker も動きますが、起動したプロセスが引き継ぐ環境変数は基本の集合だけになります。`CommandRunnerSettings` として読めない settings を持つ Worker は、作成・更新が入力パラメータのエラーになり、ジョブの実行も失敗します。古い形式の settings が残っている場合は、settings を空にしてください。
+`worker.runner_settings` は `CommandRunnerSettings` です。項目は `default_stream_timeout_ms`（`run_with_client` だけが使います）と、環境変数の `env_options`（[起動したプロセスの環境変数](#起動したプロセスの環境変数)）で、すべて省略できます。settings を持たない既存の Worker も動きますが、起動したプロセスが引き継ぐ環境変数は基本の集合だけになります。`CommandRunnerSettings` として読めない settings を持つ Worker は、作成・更新が入力パラメータのエラーになり、ジョブの実行も失敗します。`default_stream_timeout_ms` に 0 を書いた settings も、作成・更新が入力パラメータのエラーになります。古い形式の settings が残っている場合は、settings を空にしてください。
 
 セキュリティ上の注意: `run_with_client` では、Worker の実行ユーザーの権限を持ち、settings で引き継いだ環境変数を持つ、Worker ホストの対話シェルが得られます。権限は `run` と同じですが、任意のコマンドを対話的に続けて実行できます。COMMAND の Worker は専用のユーザーやホストで動かし、Worker を使える利用者を運用で制限してください。
 
@@ -113,7 +113,7 @@ COMMAND が起動するプロセスは、Worker の環境変数のうち次の�
 時間の上限:
 
 - `run_stream` では、`JobRequest.timeout`（`JobData.timeout`）は他のストリーミング実行と同じく出力の間隔の上限です。出力のないまま長く動くコマンドでは、0（上限なし）か十分な値を指定してください。
-- 実行全体の上限（`run_stream`、`run_with_client`）は `job.args.stream_timeout_ms`、未指定なら `worker.runner_settings.default_stream_timeout_ms` で指定します（ミリ秒、正の値。両方とも未指定なら上限なし）。超えるとプロセスを止めて `TIMEOUT` で終わります。`stream_timeout_ms` は `run` では指定できません。
+- 実行全体の上限（`run_stream`、`run_with_client`）は `job.args.stream_timeout_ms`、未指定なら `worker.runner_settings.default_stream_timeout_ms` で指定します（ミリ秒、正の値。両方とも未指定なら上限なし）。超えるとプロセスを止めて `TIMEOUT` で終わります。`stream_timeout_ms` は `run` では指定できません。`default_stream_timeout_ms` に 0 を書いた settings は、Worker の作成・更新が入力パラメータのエラーになります。
 - `timeout_sec` は Docker API の呼び出しのタイムアウトで、実行時間の上限ではありません。
 
 停止の動作:
@@ -150,6 +150,32 @@ DOCKER runner が作るコンテナには、所有者を表す label を付け�
 | `network_mode` | `docker run --network` と同じ値で、接続するネットワークを指定します。ユーザー定義ネットワーク名（例: compose プロジェクトの `<project>_default`）、`bridge`、`host`、`none`、`container:<name\|id>` を指定できます。空文字または未指定のときは Docker の既定ネットワークを使います。`network_disabled` が `true` のときは無視されます。 |
 
 `network_mode` にユーザー定義ネットワークを指定すると、同じネットワーク上の他のコンテナにサービス名で接続できます。たとえば、実行ごとに `docker compose -p <project> up -d` で起動したテスト用のサービスに、ジョブのコンテナから接続できます。
+
+## PYTHON_COMMAND runner のプロセス
+
+スクリプトも COMMAND の `run` と同じく新しいセッションで起動し、ジョブの取り消しや timeout ではスクリプトが起動したプロセス（孫以下を含む）も止めます。制御端末が無いこと、セッションを抜けたプロセス、孫が開いたままの標準出力、Ctrl-C の扱いは、[COMMAND runner のメソッド](#command-runner-のメソッド) の説明と同じです。違いは次のとおりです。
+
+- 猶予は、取り消しでも timeout でも 5 秒です（以前は、取り消しでは Python のプロセスにだけ即座に SIGKILL を、timeout では Python のプロセスにだけ SIGTERM を送っていました）。
+- Worker が runner を破棄したときは、猶予なしで止めます。
+
+### スクリプトと uv の環境変数
+
+スクリプトと、venv を用意する `uv`（`uv venv` と `uv pip install`）は、Worker の環境変数のうち COMMAND と同じ基本の集合だけを引き継ぎます（以前はすべて引き継いでいました）。ほかの変数は `worker.runner_settings`（`PythonCommandRunnerSettings`）の `env_options` で指定します。基本の集合、`env_options` の項目と注意は、COMMAND の [起動したプロセスの環境変数](#起動したプロセスの環境変数) と同じです。
+
+```json
+{
+  "python_version": "3.12",
+  "env_options": {
+    "inherit_names": ["HTTPS_PROXY", "UV_*"],
+    "vars": { "PYTHONIOENCODING": "utf-8" }
+  }
+}
+```
+
+- `uv` もスクリプトと同じ環境で動きます。proxy や `UV_*` の変数（private index の認証情報 `UV_INDEX_*` など）が要る環境では、`inherit_names` に足してください。足した変数はスクリプトにも見えます。
+- HOME に書き込めない環境では、`uv` のキャッシュの場所（`UV_CACHE_DIR`）も引き継ぐか `vars` で設定してください。
+- job の args の `env_vars` は、settings で決まる環境の上に設定します。同じ名前では `env_vars` が優先します。スクリプトを決めるのは呼び出し側なので、`env_vars` は呼び出し側が決める変数です。Worker の秘密は `env_vars` ではなく Worker の環境変数に置いてください。
+- workflow の `run.script` も PYTHON_COMMAND で動くので、スクリプトと `uv pip install` の環境が同じく変わります。基本の集合以外の Worker の変数は、`run.script` の `inheritEnvironmentNames` で指定します。
 
 ## GRPC runner の proto ソースについて
 

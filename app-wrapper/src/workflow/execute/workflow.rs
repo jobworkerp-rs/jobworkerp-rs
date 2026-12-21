@@ -187,7 +187,11 @@ impl WorkflowExecutor {
             // Checkpointing needs an execution id and a repository; without them the
             // run starts from the beginning.
             let cp_task_context = if execution_id.is_some() && checkpoint_repository.is_some() {
-                initial_wfc.write().await.restore_start_checkpoint()
+                initial_wfc
+                    .write()
+                    .await
+                    .restore_start_checkpoint()
+                    .map(|(task, _)| task)
             } else {
                 None
             };
@@ -2501,7 +2505,7 @@ mod tests {
         assert_eq!(display, "wait");
     }
 
-    /// Test wait directive with checkpoint - verifies checkpoint position points to next task
+    /// Test wait directive with checkpoint - verifies the checkpoint is saved at the waiting task
     #[test]
     fn test_workflow_wait_checkpoint_position() {
         infra_utils::infra::test::TEST_RUNTIME.block_on(async {
@@ -2615,13 +2619,13 @@ mod tests {
                 .as_ref()
                 .expect("Checkpoint repo");
 
-            // The checkpoint should be saved with position pointing to resume_task (index 2)
+            // The checkpoint is saved at the waiting task (index 1).
             // Key format: workflow_name:execution_id:position
             let checkpoint_key = format!(
                 "{}:{}:{}",
                 workflow.document.name.as_str(),
                 execution_id.value,
-                "/ROOT/do/2/resume_task" // Expected: next task after wait
+                "/ROOT/do/1/wait_task"
             );
 
             let saved_checkpoint = checkpoint_repo
@@ -2632,8 +2636,7 @@ mod tests {
 
             assert!(
                 saved_checkpoint.is_some(),
-                "Checkpoint should be saved at next task position: {}. \
-                 This verifies that on resume, workflow will continue from resume_task.",
+                "Checkpoint should be saved at the waiting task position: {}",
                 checkpoint_key
             );
 
@@ -2645,7 +2648,7 @@ mod tests {
                     .resume_position
                     .as_ref()
                     .map(|position| position.as_json_pointer()),
-                Some("/ROOT/do/2/resume_task".to_string()),
+                Some("/ROOT/do/1/wait_task".to_string()),
                 "Waiting workflow context should expose the saved resume position"
             );
 
@@ -2653,16 +2656,7 @@ mod tests {
             let pos_str = checkpoint.position.as_json_pointer();
 
             // Verify position structure
-            assert!(
-                pos_str.contains("resume_task"),
-                "Position should contain 'resume_task', got: {}",
-                pos_str
-            );
-            assert!(
-                pos_str.contains("/2/"),
-                "Position should contain index 2 for resume_task, got: {}",
-                pos_str
-            );
+            assert_eq!(pos_str, "/ROOT/do/1/wait_task");
 
             // Verify checkpoint contains workflow state from wait_task
             assert_eq!(
@@ -2671,6 +2665,64 @@ mod tests {
                 "Checkpoint should preserve original input"
             );
         });
+    }
+
+    /// Runs `workflow` once (from `checkpoint` when given) and returns its last
+    /// context with the executor, whose store holds the checkpoints the run saved.
+    async fn run_workflow_once(
+        app_wrapper_module: Arc<AppWrapperModule>,
+        app_module: Arc<AppModule>,
+        workflow: Arc<WorkflowSchema>,
+        execution_id: &ExecutionId,
+        checkpoint: Option<CheckPointContext>,
+    ) -> (Arc<WorkflowContext>, WorkflowExecutor) {
+        let executor = WorkflowExecutor::init(
+            app_wrapper_module,
+            app_module,
+            workflow,
+            Arc::new(serde_json::json!({})),
+            Some(execution_id.clone()),
+            Arc::new(serde_json::json!({})),
+            Arc::new(HashMap::new()),
+            checkpoint,
+        )
+        .await
+        .unwrap();
+        let contexts = collect_workflow_contexts(
+            executor.execute_workflow(Arc::new(opentelemetry::Context::current())),
+        )
+        .await;
+        let last = contexts.last().expect("workflow emits a context").clone();
+        (last, executor)
+    }
+
+    async fn saved_checkpoint(
+        executor: &WorkflowExecutor,
+        execution_id: &ExecutionId,
+        position: &str,
+    ) -> Option<CheckPointContext> {
+        executor
+            .checkpoint_repository
+            .as_ref()
+            .expect("checkpointing is enabled")
+            .get_checkpoint_with_id(
+                execution_id,
+                executor.workflow.document.name.as_str(),
+                position,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The position where the run waits, if it waits.
+    async fn resume_position_of(executor: &WorkflowExecutor) -> Option<String> {
+        executor
+            .workflow_context
+            .read()
+            .await
+            .resume_position
+            .as_ref()
+            .map(|position| position.as_json_pointer())
     }
 
     /// Run a workflow until it pauses and return its resume position with the
@@ -2682,39 +2734,19 @@ mod tests {
         execution_id: &ExecutionId,
         checkpoint: Option<CheckPointContext>,
     ) -> (String, Option<CheckPointContext>) {
-        let executor = WorkflowExecutor::init(
+        let (last, executor) = run_workflow_once(
             app_wrapper_module,
             app_module,
-            workflow.clone(),
-            Arc::new(serde_json::json!({})),
-            Some(execution_id.clone()),
-            Arc::new(serde_json::json!({})),
-            Arc::new(HashMap::new()),
+            workflow,
+            execution_id,
             checkpoint,
         )
-        .await
-        .unwrap();
-        let stream = executor.execute_workflow(Arc::new(opentelemetry::Context::current()));
-        pin_mut!(stream);
-        while let Some(result) = stream.next().await {
-            result.expect("workflow step should succeed");
-        }
-        let position = {
-            let workflow_context = executor.workflow_context.read().await;
-            assert_eq!(workflow_context.status, WorkflowStatus::Waiting);
-            workflow_context
-                .resume_position
-                .as_ref()
-                .expect("waiting workflow exposes its resume position")
-                .as_json_pointer()
-        };
-        let checkpoint = executor
-            .checkpoint_repository
-            .as_ref()
-            .expect("checkpointing is enabled")
-            .get_checkpoint_with_id(execution_id, workflow.document.name.as_str(), &position)
+        .await;
+        assert_eq!(last.status, WorkflowStatus::Waiting);
+        let position = resume_position_of(&executor)
             .await
-            .unwrap();
+            .expect("waiting workflow exposes its resume position");
+        let checkpoint = saved_checkpoint(&executor, execution_id, &position).await;
         (position, checkpoint)
     }
 
@@ -2753,7 +2785,7 @@ mod tests {
                 None,
             )
             .await;
-            assert_eq!(first_position, "/ROOT/do/1/second_wait");
+            assert_eq!(first_position, "/ROOT/do/0/first_wait");
 
             let (second_position, second_checkpoint) = run_until_wait(
                 app_wrapper_module,
@@ -2763,11 +2795,272 @@ mod tests {
                 Some(first_checkpoint.expect("first checkpoint is saved")),
             )
             .await;
-            assert_eq!(second_position, "/ROOT/do/2/publish");
+            assert_eq!(second_position, "/ROOT/do/1/second_wait");
             assert!(
                 second_checkpoint.is_some(),
                 "the second wait must save a checkpoint under its full position"
             );
+        });
+    }
+
+    /// The app modules of a test: the runs of one test share them and so share the
+    /// checkpoint store.
+    struct TestModules {
+        app_wrapper_module: Arc<AppWrapperModule>,
+        app_module: Arc<AppModule>,
+    }
+
+    impl TestModules {
+        async fn new() -> Self {
+            let app_module = Arc::new(create_hybrid_test_app().await.expect("Test app"));
+            let app_wrapper_module = Arc::new(create_test_app_wrapper_module(app_module.clone()));
+            Self {
+                app_wrapper_module,
+                app_module,
+            }
+        }
+
+        /// Runs `workflow` once (from `checkpoint` when given) and returns its last
+        /// context with the checkpoint saved where it waits, if it waits.
+        async fn run_once(
+            &self,
+            workflow: Arc<WorkflowSchema>,
+            execution_id: &str,
+            checkpoint: Option<CheckPointContext>,
+        ) -> (Arc<WorkflowContext>, Option<CheckPointContext>) {
+            let execution_id = ExecutionId::new(execution_id.to_string()).unwrap();
+            let (last, executor) = run_workflow_once(
+                self.app_wrapper_module.clone(),
+                self.app_module.clone(),
+                workflow,
+                &execution_id,
+                checkpoint,
+            )
+            .await;
+            let checkpoint = match resume_position_of(&executor).await {
+                Some(position) => saved_checkpoint(&executor, &execution_id, &position).await,
+                None => None,
+            };
+            (last, checkpoint)
+        }
+    }
+
+    fn wait_workflow(name: &str, tasks: serde_json::Value) -> Arc<WorkflowSchema> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "document": {"dsl": "1.0.0", "namespace": "test", "name": name, "version": "1.0.0"},
+                "input": {"schema": {"document": {"type": "object"}}},
+                "checkpointing": {"enabled": true, "storage": "memory"},
+                "do": tasks
+            }))
+            .expect("Valid workflow"),
+        )
+    }
+
+    fn output_of(context: &WorkflowContext) -> serde_json::Value {
+        context
+            .output
+            .as_deref()
+            .cloned()
+            .expect("workflow returns output")
+    }
+
+    /// `ask` shapes and exports its output before it waits; `answer` reads what
+    /// it receives and the exported count.
+    fn ask_answer_workflow(name: &str, ask_checkpoint: bool) -> Arc<WorkflowSchema> {
+        wait_workflow(
+            name,
+            serde_json::json!([
+                {"init": {"set": {"count": 0}}},
+                {"ask": {
+                    "set": {"asked": true},
+                    "output": {"as": "${ {asked: .asked, shaped: true} }"},
+                    "export": {"as": "${ {count: ($count + 1)} }"},
+                    "checkpoint": ask_checkpoint,
+                    "then": "wait"
+                }},
+                {"answer": {"set": {"seen": "${ . }", "count_seen": "${ $count }"}}}
+            ]),
+        )
+    }
+
+    #[test]
+    fn resume_completes_the_waiting_task_and_continues_with_its_output() {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let modules = TestModules::new().await;
+            let workflow = ask_answer_workflow("resume-as-completed", false);
+            let (waiting, checkpoint) = modules
+                .run_once(workflow.clone(), "resume-as-completed", None)
+                .await;
+            assert_eq!(waiting.status, WorkflowStatus::Waiting);
+            assert_eq!(
+                waiting.reported_position().as_json_pointer(),
+                "/ROOT/do/1/ask",
+                "the resume position is the task that waited"
+            );
+            let checkpoint = checkpoint.expect("the wait saves a checkpoint at its position");
+            assert!(checkpoint.completed && checkpoint.wait);
+
+            // Without a resume value the next task receives the saved output, and the
+            // output transformation and export are not applied again.
+            let (done, _) = modules
+                .run_once(
+                    workflow.clone(),
+                    "resume-as-completed",
+                    Some(checkpoint.clone()),
+                )
+                .await;
+            assert_eq!(done.status, WorkflowStatus::Completed);
+            assert_eq!(
+                output_of(&done),
+                serde_json::json!({"seen": {"asked": true, "shaped": true}, "count_seen": 1})
+            );
+
+            let (done, _) = modules
+                .run_once(
+                    workflow,
+                    "resume-as-completed",
+                    Some(checkpoint.with_resume_output(serde_json::json!({"ok": true}))),
+                )
+                .await;
+            assert_eq!(done.status, WorkflowStatus::Completed);
+            assert_eq!(
+                output_of(&done),
+                serde_json::json!({"seen": {"ok": true}, "count_seen": 1})
+            );
+        });
+    }
+
+    /// A task that also saves its own checkpoint keeps the wait checkpoint, which is
+    /// saved after it under the same position.
+    #[test]
+    fn wait_checkpoint_replaces_the_task_checkpoint_at_the_same_position() {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let modules = TestModules::new().await;
+            let workflow = ask_answer_workflow("wait-with-checkpoint", true);
+            let (waiting, checkpoint) = modules
+                .run_once(workflow.clone(), "wait-with-checkpoint", None)
+                .await;
+            assert_eq!(waiting.status, WorkflowStatus::Waiting);
+            let checkpoint = checkpoint.expect("a checkpoint is saved at the wait");
+            assert!(checkpoint.completed && checkpoint.wait);
+            let (done, _) = modules
+                .run_once(
+                    workflow,
+                    "wait-with-checkpoint",
+                    Some(checkpoint.with_resume_output(serde_json::json!("v"))),
+                )
+                .await;
+            assert_eq!(
+                output_of(&done),
+                serde_json::json!({"seen": "v", "count_seen": 1})
+            );
+        });
+    }
+
+    /// Waits saved before the waiting task's own position was used point at the next
+    /// task and still resume by running it from the saved state.
+    #[test]
+    fn wait_checkpoint_of_the_old_format_still_runs_the_task_at_its_position() {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let modules = TestModules::new().await;
+            let workflow = ask_answer_workflow("legacy-wait-checkpoint", false);
+            let (_, checkpoint) = modules
+                .run_once(workflow.clone(), "legacy-wait-checkpoint", None)
+                .await;
+            let mut legacy = checkpoint.expect("a checkpoint is saved at the wait");
+            legacy.completed = false;
+            legacy.position = WorkflowPosition::parse("/ROOT/do/2/answer").unwrap();
+
+            let (done, _) = modules
+                .run_once(workflow, "legacy-wait-checkpoint", Some(legacy))
+                .await;
+            assert_eq!(done.status, WorkflowStatus::Completed);
+            // As before: `answer` runs with the input of the task that waited.
+            assert_eq!(
+                output_of(&done),
+                serde_json::json!({"seen": {"count": 0}, "count_seen": 1})
+            );
+        });
+    }
+
+    /// A task's own checkpoint still resumes by running that task again.
+    #[test]
+    fn task_checkpoint_still_runs_its_task_again() {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let workflow = wait_workflow(
+                "task-checkpoint-reruns",
+                serde_json::json!([
+                    {"init": {"set": {"runs": 0}}},
+                    {"prep": {"set": {"runs": "${ $runs + 1 }"}, "checkpoint": true}},
+                    {"after": {"set": {"runs_seen": "${ $runs }"}}}
+                ]),
+            );
+            let modules = TestModules::new().await;
+            let execution_id = ExecutionId::new("task-checkpoint-reruns".to_string()).unwrap();
+            let (_, executor) = run_workflow_once(
+                modules.app_wrapper_module.clone(),
+                modules.app_module.clone(),
+                workflow.clone(),
+                &execution_id,
+                None,
+            )
+            .await;
+            let checkpoint = saved_checkpoint(&executor, &execution_id, "/ROOT/do/1/prep")
+                .await
+                .expect("prep saves its checkpoint");
+            assert!(!checkpoint.completed);
+
+            let (done, _) = modules
+                .run_once(workflow, "task-checkpoint-reruns", Some(checkpoint))
+                .await;
+            assert_eq!(done.status, WorkflowStatus::Completed);
+            assert_eq!(output_of(&done), serde_json::json!({"runs_seen": 2}));
+        });
+    }
+
+    /// A wait with no task after it in any enclosing list still waits, and the run
+    /// then ends with the resume value.
+    #[test]
+    fn wait_at_the_end_of_the_workflow_waits_and_ends_with_the_resume_value() {
+        infra_utils::infra::test::TEST_RUNTIME.block_on(async {
+            let modules = TestModules::new().await;
+            for (name, tasks, position) in [
+                (
+                    "root-last-wait",
+                    serde_json::json!([
+                        {"first": {"set": {"step": "first"}}},
+                        {"ask": {"set": {"step": "ask"}, "then": "wait"}}
+                    ]),
+                    "/ROOT/do/1/ask",
+                ),
+                (
+                    "nested-root-last-wait",
+                    serde_json::json!([
+                        {"outer": {"do": [
+                            {"first": {"set": {"step": "first"}}},
+                            {"ask": {"set": {"step": "ask"}, "then": "wait"}}
+                        ]}}
+                    ]),
+                    "/ROOT/do/0/outer/do/1/ask",
+                ),
+            ] {
+                let workflow = wait_workflow(name, tasks);
+                let (waiting, checkpoint) = modules.run_once(workflow.clone(), name, None).await;
+                assert_eq!(waiting.status, WorkflowStatus::Waiting, "{name}");
+                assert_eq!(waiting.reported_position().as_json_pointer(), position);
+                let checkpoint = checkpoint.expect("the wait saves a checkpoint");
+
+                let (done, _) = modules
+                    .run_once(
+                        workflow,
+                        name,
+                        Some(checkpoint.with_resume_output(serde_json::json!({"ok": true}))),
+                    )
+                    .await;
+                assert_eq!(done.status, WorkflowStatus::Completed, "{name}");
+                assert_eq!(output_of(&done), serde_json::json!({"ok": true}), "{name}");
+            }
         });
     }
 
@@ -2815,7 +3108,8 @@ mod tests {
                                 {
                                     "inner_resume": {
                                         "set": {
-                                            "inner_step": "resumed"
+                                            "inner_step": "resumed",
+                                            "inner_seen": "${ .inner_step }"
                                         }
                                     }
                                 }
@@ -2885,7 +3179,7 @@ mod tests {
                 "after_outer task should not have executed"
             );
 
-            let expected_resume_position = "/ROOT/do/0/outer_task/do/2/inner_resume";
+            let expected_resume_position = "/ROOT/do/0/outer_task/do/1/inner_wait";
             let reported_position = {
                 let workflow_context = executor.workflow_context.read().await;
                 assert_eq!(
@@ -2900,7 +3194,7 @@ mod tests {
             };
             assert_eq!(
                 reported_position, expected_resume_position,
-                "Reported position should point to the task after the inner wait"
+                "Reported position should point to the inner task that waited"
             );
 
             let resume_checkpoint = executor
@@ -2946,15 +3240,12 @@ mod tests {
                 "Resumed workflow should complete"
             );
             let saw_inner_resume = resumed_contexts.iter().any(|context| {
-                context
-                    .output
-                    .as_ref()
-                    .and_then(|output| output.get("inner_step"))
-                    == Some(&serde_json::json!("resumed"))
+                context.output.as_deref()
+                    == Some(&serde_json::json!({"inner_step": "resumed", "inner_seen": "waiting"}))
             });
             assert!(
                 saw_inner_resume,
-                "Resume stream should show inner_resume output"
+                "inner_resume should run with the output of inner_wait"
             );
             let resumed_output = resumed_context
                 .output
@@ -2968,7 +3259,8 @@ mod tests {
         });
     }
 
-    /// Test wait at last task of nested do - should save parent task position for resume
+    /// A wait at the last task of a nested do saves its own position; on resume the
+    /// nested list ends with its output, which the next outer task receives.
     #[test]
     fn test_workflow_wait_nested_last_task_position() {
         use crate::modules::test::create_test_app_wrapper_module;
@@ -2980,7 +3272,7 @@ mod tests {
             let app_wrapper_module = Arc::new(create_test_app_wrapper_module(app_module.clone()));
 
             // Create workflow: outer_task(inner_first -> inner_wait_last) -> after_outer
-            // A final nested wait resumes at the following outer task.
+            // A final nested wait reports its own position.
             let workflow_json = serde_json::json!({
                 "document": {
                     "dsl": "1.0.0",
@@ -3024,7 +3316,8 @@ mod tests {
                     {
                         "after_outer": {
                             "set": {
-                                "after": true
+                                "after": true,
+                                "seen": "${ . }"
                             }
                         }
                     }
@@ -3069,7 +3362,7 @@ mod tests {
                 "Workflow should be in Waiting status"
             );
 
-            let expected_resume_position = "/ROOT/do/1/after_outer";
+            let expected_resume_position = "/ROOT/do/0/outer_task/do/1/inner_wait_last";
             let reported_position = {
                 let workflow_context = executor.workflow_context.read().await;
                 assert_eq!(
@@ -3078,7 +3371,7 @@ mod tests {
                         .as_ref()
                         .map(|position| position.as_json_pointer()),
                     Some(expected_resume_position.to_string()),
-                    "Nested terminal wait should advance to the outer continuation"
+                    "Nested terminal wait should report its own position"
                 );
                 workflow_context.reported_position().as_json_pointer()
             };
@@ -3097,7 +3390,7 @@ mod tests {
                 )
                 .await
                 .expect("Checkpoint query should succeed")
-                .expect("Checkpoint should be saved at the outer continuation");
+                .expect("Checkpoint should be saved at the waiting task");
             assert_eq!(
                 resume_checkpoint.position.as_json_pointer(),
                 expected_resume_position
@@ -3123,18 +3416,15 @@ mod tests {
                 .expect("Resumed workflow should emit a context");
             assert_eq!(resumed_context.status, WorkflowStatus::Completed);
             assert_eq!(
-                resumed_context
-                    .output
-                    .as_ref()
-                    .expect("Resumed workflow should return output")
-                    .get("after"),
-                Some(&serde_json::json!(true)),
-                "Resume should execute after_outer"
+                resumed_context.output.as_deref(),
+                Some(&serde_json::json!({"after": true, "seen": {"inner_step": "wait_last"}})),
+                "after_outer should receive the output the nested list ended with"
             );
         });
     }
 
-    /// A three-level terminal wait should advance one level, then retain that descendant position.
+    /// A three-level terminal wait reports the deepest waiting task; on resume the
+    /// enclosing lists continue after it.
     #[test]
     fn test_workflow_wait_three_level_nested_last_position() {
         use crate::modules::test::create_test_app_wrapper_module;
@@ -3201,7 +3491,8 @@ mod tests {
                 .expect("Workflow should emit a context");
             assert_eq!(final_context.status, WorkflowStatus::Waiting);
 
-            let expected_resume_position = "/ROOT/do/0/outer_task/do/1/middle_resume";
+            let expected_resume_position =
+                "/ROOT/do/0/outer_task/do/0/inner_task/do/1/deep_wait_last";
             let reported_position = {
                 let workflow_context = executor.workflow_context.read().await;
                 assert_eq!(
@@ -3210,7 +3501,7 @@ mod tests {
                         .as_ref()
                         .map(|position| position.as_json_pointer()),
                     Some(expected_resume_position.to_string()),
-                    "Middle task should advance the deepest wait position"
+                    "The deepest waiting task is the resume position"
                 );
                 workflow_context.reported_position().as_json_pointer()
             };
@@ -3226,7 +3517,7 @@ mod tests {
                 )
                 .await
                 .expect("Checkpoint query should succeed")
-                .expect("Checkpoint should be saved at the middle continuation");
+                .expect("Checkpoint should be saved at the waiting task");
 
             let resumed_executor = WorkflowExecutor::init(
                 app_wrapper_module,

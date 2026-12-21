@@ -86,7 +86,7 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 |-----------|------|------|
 | `id` | string | ワークフロー実行の一意識別子（UUID v7） |
 | `output` | string | ワークフロー実行の結果（JSONまたはプレーン文字列） |
-| `position` | string | JSON Pointer形式の実行位置。`status` が `Waiting` のときは再開位置を返し、`from_checkpoint` の `position` に指定できます。この値だけではチェックポイントの保存成功を示しません |
+| `position` | string | JSON Pointer形式の実行位置。`status` が `Waiting` のときは待機したタスクの位置（再開位置）を返し、`from_checkpoint` の `position` に指定できます。この値だけではチェックポイントの保存成功を示しません |
 | `status` | WorkflowStatus | 実行ステータス: `Completed`, `Faulted`, `Cancelled`, `Running`, `Waiting`, `Pending`（通常は最終結果に出現しない内部ステータス） |
 | `error_message` | string (省略可) | ワークフローが失敗した場合のエラー詳細 |
 
@@ -102,12 +102,24 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 
 | 配置 | 動作 |
 |---|---|
-| トップレベルを含む `do` 内のタスク | タスクの後続に別のタスクがあれば、そのタスクを再開位置として待機します |
+| トップレベルを含む `do` 内のタスク | タスクが完了した後に待機します。再開位置はそのタスク自身です。後続のタスクが無くても待機します |
 | `for` 本体内のタスク | `then: wait` は実行時の `configuration` エラーになります。入れ子の `do` 内に置いてもこの制限は適用されます |
-| `for` タスク自身 | 全反復が完了した後に待機します |
-| `fork` 分岐内のタスク | 待機と再開は動作保証の対象外です。待機点は `fork` の外側に置いてください。分岐内で入れ子の `do` を使ってもこの扱いは変わりません |
+| `do`、`for`、`try` のタスク自身 | これらのタスク自身の `then` は適用されないため、待機しません。中のタスクに `then: wait` を指定してください |
+| `fork` 分岐内のタスク、`try` の `catch` 内のタスク | 待機と再開は動作保証の対象外です。待機点はその外側に置いてください。入れ子の `do` を使ってもこの扱いは変わりません |
 
-スキーマ検証に成功しても、その配置で待機と再開がサポートされるとは限りません。入れ子の `do` の末尾で待機した場合、再開位置はその外側にある次のタスクです。ワークフロー全体に後続タスクがなければ待機せず、`Completed` になります。
+スキーマ検証に成功しても、その配置で待機と再開がサポートされるとは限りません。
+
+再開すると、待機したタスクは、保存した出力（`resume_output` を指定した場合はその値）で完了したものとして扱い、続きを実行します。待機しなかった場合と同じ流れです。
+
+- 次のタスクの入力（`.`）は、その値になります。
+- 入れ子の `do` の末尾で待機した場合は、その `do` がその値で終わり、外側の次のタスクに進みます。
+- 後続のタスクが無ければ、その値を出力としてワークフローが完了します。
+- 待機したタスクの `output.as` と `export.as` は待機する前に適用済みで、再開しても適用し直しません。このため、`export` した context の値は待機前の値のままです。
+
+再開位置まで進む途中では、次の制限があります。
+
+- 再開位置を含む `do` などの祖先のタスクの `if` と `input.from` は、前のタスクの出力ではない値で評価されます。再開位置の祖先には `if` と `input.from` を置かないでください。
+- 再開した後に、`then` で再開位置より前のタスクへ戻ることはできません。
 
 チェックポイントを保存するには、ワークフロー定義で `checkpointing.enabled: true` とし、実行時に `execution_id` を指定してください。`execution_id` は自動生成されません。`Waiting` の結果にある `position` は再開位置を示しますが、チェックポイントが保存されたことまでは保証しません。再開には保存済みのチェックポイントが必要です。
 
@@ -118,10 +130,14 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 | フィールド | 説明 |
 |---|---|
 | `position` | 再開位置。`Waiting`の結果の`position`を指定する |
-| `resume_output` (省略可) | 再開時の値。チェックポイントのタスクの出力になり、フローは次のタスクに進む。ワークフローからは`$user_input`で読める。`input`と同じく、JSONとして読めればその値、読めなければ文字列のまま使う（`123`を文字列として渡すには`"123"`と引用符を付ける） |
-| `data` (省略可) | チェックポイントの内容。指定すると、保存済みのチェックポイントの代わりに使う。この実行でだけ使い、保存はしない |
+| `resume_output` (省略可) | 再開時の値。待機したタスクの出力になり、次のタスクの入力（`.`）になる。ワークフローからは`$user_input`でも読める。`input`と同じく、JSONとして読めればその値、読めなければ文字列のまま使う（`123`を文字列として渡すには`"123"`と引用符を付ける） |
+| `data` (省略可) | チェックポイントの内容。指定すると、保存済みのチェックポイントの代わりに使う。この実行でだけ使い、保存はしない。`position`のタスクを`data`の状態から実行する |
+
+`data`を指定するときの`position`は「実行するタスクの位置」で、`Waiting`の結果の`position`（待機したタスクの位置）とは意味が違います。待機の後のタスクから続けるには、そのタスクの位置を指定します。
 
 `data`を指定しない場合は、`execution_id`で保存済みのチェックポイントを読みます。`execution_id`が無い、ワークフローのcheckpointingが無効、または指定した位置にチェックポイントが無い場合は、不正なパラメータのエラーになり、ワークフローは始まりません。
+
+待機したタスクの位置で保存するようになる前の版が保存した待機のチェックポイント（位置が次のタスク）からは、以前と同じく、その位置のタスクを保存した状態から実行して再開します。逆に、以前の版のワーカーが新しい版の保存した待機を再開すると、待機したタスクを実行し直して、もう一度待機します。ワーカーの版を上げるときは、すべてのワーカーを上げてから待機中の実行を再開してください。版を戻すときも同じです。
 
 再開のジョブを受けたワーカーから、保存済みのチェックポイントが読める必要があります。チェックポイントは、`checkpointing.storage: redis`でストレージがScalableのときだけRedisに保存し、それ以外はプロセスのメモリに保存します。ワーカーが複数のプロセスに分かれる構成では、`storage: redis`とScalableが必要です。
 
@@ -130,6 +146,8 @@ Workflow Runnerは、定義された順序で複数のジョブを実行した�
 - `data`は指定できません。待機からの再開には`resume_output`を使います。
 - 再開できるのは、そのワーカーと同じ設定の実行が`then: wait`で保存したチェックポイントだけです。ほかのワーカーやランナーの直接実行が保存したもの、`checkpoint: true`のタスクが保存したもの、この制限が入る前の版で保存したものからは再開できません。
 - ワーカーの設定を更新すると、更新前から待機している実行は再開できなくなります。待機中の実行を終えてから設定を更新してください。この制限が入る版に上げるときも、上げる前から待機している実行は再開できないため、先に終えておいてください。
+
+信頼しない呼び出し元がジョブを投入できるワーカーで待機する場合、`resume_output`はジョブの入力と同じく信頼しない値として扱い、待機したタスクの次のタスクの`input.schema`で検査してください。待機したタスクの`output.as`と`export.as`は再開時に適用されないため、そこでは検査できません。ワークフローの末尾で待機した場合は、その値がそのままワークフローの出力になります。
 
 逆に、固定したワーカーが保存したチェックポイントには、そのワーカーの設定の`workflow_context`が入っているため、ワークフローを固定していないワーカーやランナーの直接実行からは再開できません。
 
@@ -514,7 +532,11 @@ jobworkerp-rsのワークフローDSLは、公式仕様のロジック構築部�
 
 `run.shell` / `run.container` / `run.workflow` は、公式タスク定義そのものではありません：
 
-- `run.shell`: `withMemoryMonitoring`、`treatNonzeroAsError`、`successExitCodes` は jobworkerp 拡張です。監視と、終了コードをタスク失敗として扱う条件に影響します。
+- `run.shell`: `withMemoryMonitoring`、`treatNonzeroAsError`、`successExitCodes`、`inheritEnvironmentNames` は jobworkerp 拡張です。前の 3 つは、監視と、終了コードをタスク失敗として扱う条件に影響します。
+- `run.shell` / `run.script` の環境変数: 起動するプロセスは、Worker の環境変数のうち基本の集合（[起動したプロセスの環境変数](runners/builtin.md#起動したプロセスの環境変数)）だけを引き継ぎます。`run.script` では `uv pip install` も同じです（[スクリプトと uv の環境変数](runners/builtin.md#スクリプトと-uv-の環境変数)）。
+  - `environment`（変数名と値の map）: 設定する変数です。`run.shell` では値をランタイム式として評価し、文字列にならなければ `configuration` エラーになります。名前は評価しません。`run.script` では値も評価しません。
+  - `inheritEnvironmentNames`（名前のリスト）: 基本の集合に加えて引き継ぐ Worker の変数の名前です。末尾の `*` は前方一致です。ランタイム式として評価しないので、名前はワークフローに書いた値だけで決まります。
+  - `run.shell` の 2 つは、COMMAND を実行する一時 Worker の settings（`env_options`）として保存されます。`run.script` の `environment` は job の args（`env_vars`）に、`inheritEnvironmentNames` は PYTHON_COMMAND の settings（`env_options.inherit_names`）になります。どちらも保存されるので、秘密を `environment` の値に入れないでください（`run.shell` では、`$_secrets` や jq の `env` で入れた値も評価後の値で保存されます）。秘密は Worker の環境変数に置き、`inheritEnvironmentNames` で名前を指定してください。
 - `run.container`: `timeoutSec`、`treatNonzeroAsError`、`successExitCodes` は jobworkerp 拡張です。ジョブタイムアウトと、終了コードをタスク失敗として扱う条件に影響します。
 - `await` は **すべての** `run.*` インスタンス（`run.runner` / `run.function` / `run.worker` / `run.script` / `run.workflow` / `run.shell` / `run.container`）で利用できる共通オプションです。`await: false` は完了を待たずジョブを fire-and-forget で投入し、現在のタスク入力をタスク出力にして続行します。デフォルトは `await: true` です。（`useStreaming: true` の場合、ストリーミングは runner result の収集を前提とするため `await: false` は拒否されます。）
 - `return` は process result `{code, stdout, stderr}` を生成する process タスク（`run.script` / `run.shell` / `run.container`）で利用できます。runner / function / worker / workflow は runner 定義の出力型を持つため `return` を拒否します。`return` は `stdout`、`stderr`、`code`、`all`、`none` を受け付け、デフォルトは `stdout`（**stdout の生文字列**）、`return: all` は `{code, stdout, stderr}` を出力します。`run.script` のデフォルト `stdout` は stdout のテキストをそのまま返します。Open Workflow v1.0.0 の process result 契約に合わせ、**JSON への自動パースは行いません**。構造化出力を扱うには、スクリプトで JSON を出力して返り値の文字列をパースするか、`return: all` を使用してください。
@@ -534,6 +556,9 @@ do:
         shell:
           command: echo
           args: ["hello"]
+          environment:
+            GREETING: ${ .greeting }
+          inheritEnvironmentNames: ["HTTPS_PROXY"]
   - boxed:
       run:
         container:
@@ -553,6 +578,7 @@ do:
 - **await / return の適用範囲**: `await` はすべての `run.*` インスタンスで利用できます（`await: false` = fire-and-forget）。`return` は process タスク（script / shell / container）で利用でき、runner / function / worker / workflow は拒否します。`useStreaming: true` の場合、すべてのインスタンスで `await: false` は拒否されます（`run.script` は `useStreaming: true` 自体が未対応）
 - **認証・シークレット管理**: `call: http` の endpoint 認証向けに `use.authentications`（`authentication: { use: <name> }` で参照する bearer/basic の名前付きポリシー）、`use.secrets`（secret 名の宣言）、公式の `secretBasedAuthenticationPolicy`（`bearer: { use: <name> }` / `basic: { use: <name> }`）、`$secrets` 変数に対応しています。secret 値は workflow 定義に平文で書きません。名前を `use.secrets` で宣言し、各値は環境変数 `WORKFLOW_SECRET_<大文字スネーク名>` で供給します（例 `github-token` → `WORKFLOW_SECRET_GITHUB_TOKEN`）。bearer の env 値は token 文字列（または `{"token": "..."}` JSON）、basic は `{"username": "...", "password": "..."}` JSON です。scheme 値への secret バインドは3通り: (1) 公式の `bearer: { use: <name> }` / `basic: { use: <name> }` 参照、(2) ランタイム式 `bearer: { token: "${ $secrets.<name> }" }`、(3) リテラルのインライン値（認証情報では非推奨）。`{ use }` と `$secrets` のどちらも宣言済みの名前のみ解決し、未宣言の参照は `authorization` エラーで環境変数を読みません（jq の `null`・Liquid の空文字へ静かに展開されることはありません）。`$secrets` は `call` タスクの評価時にのみ注入され、workflow context へは書き戻されません。`secrets` は予約名であり、ワークフロー入力に `{"secrets": {...}}` が含まれていても式評価時の `$secrets`（認証情報）を上書きできません。secret 由来の `Authorization` ヘッダー値は debug ログでマスクされます。`digest` / `oauth2` / `oidc` / `certificate` scheme は未対応です。（LLM の API キーなどその他の認証情報は引き続き Runner 設定や環境変数で管理します。）
 - **実行時に渡す secret（`_secrets`）**: `$secrets` を使えるのは `call` タスクだけです。CI の job token を COMMAND の `stdin` に渡す場合など、ほかのタスクに secret を渡すには、workflow context の予約キー `_secrets` に入れます（ジョブ引数またはランナー設定の `workflow_context`。例 `{"_secrets": {"token": "..."}}`）。タスクからは `${ $_secrets.token }` で参照します。`_secrets` の中の文字列はすべて、ログでマスクされます。対象は、エンジンが出すタスクの入力・出力・引数の debug ログ、エンジンが投入するジョブの引数とランナー設定の debug ログ、WORKFLOW ジョブの `workflow_context` の `_secrets` です。4 文字未満の値は、ログの文字列全体と一致するときだけマスクします（部分一致で置き換えると、ほとんどの文字列が崩れて読めなくなるため）。数値や真偽値はマスクしません。また、実行開始時（チェックポイントから再開する場合はその時点）の `_secrets` が対象で、実行中に `set` や `export` で書き換えた値は対象になりません。保存される場所や返される値ではマスクされません。ジョブの結果に残るジョブ引数、context の checkpoint、タスクの出力（OpenTelemetry の span の属性を含む）、コマンドが出力した内容がこれにあたります。式で加工した値も、元の値と一致しないためマスクされません。コマンドに secret を渡すときは、COMMAND ランナーが info レベルでログに出す `args` ではなく、`stdin` を使ってください。
+- **出力のスキーマ検証**: `output.schema`（タスクとワークフロー）はスキーマ上は受け付けますが、検証しません。値を検査するには、次のタスクの`input.schema`を使ってください
 - **カタログ・拡張**: `use.catalogs`（再利用可能コンポーネントの外部コレクション）、`use.extensions`（タスク前後の処理注入）、`use.functions`（外部関数定義）は未対応
 - **ライフサイクルイベント**: CloudEventsによるワークフロー/タスクの状態変更通知は未対応。代わりにgRPCストリーミングでリアルタイム監視が可能です
 
